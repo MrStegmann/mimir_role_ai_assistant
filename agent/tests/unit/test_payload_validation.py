@@ -1,0 +1,113 @@
+"""Unit tests for metadata assignment and strict payload validation (User Story 2 - T011)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from dmai_agent.rag.chunkers import chunk_manual_directory
+from dmai_agent.rag.metadata import (
+    build_validated_payload,
+    format_fuente,
+    infer_categoria,
+    infer_nivel_rango,
+    infer_tipo,
+)
+from dmai_agent.rag.schemas import VALID_CATEGORIAS, VALID_TIPOS, ChunkPayload
+
+
+def test_deterministic_metadata_inference_and_fallbacks() -> None:
+    assert infer_tipo("arcane_spells") == "hechizo"
+    assert infer_categoria("arcane_spells") == "magia_arcana"
+
+    assert infer_tipo("rasgos_positivos") == "rasgo"
+    assert infer_categoria("rasgos_positivos") == "rasgos"
+
+    assert infer_tipo("heroics_examples") == "heroica"
+    assert infer_categoria("heroics_examples") == "aptitudes_heroicas"
+
+    assert infer_tipo("sistema_de_profesiones_v1_0") == "profesion"
+    assert infer_categoria("sistema_de_profesiones_v1_0") == "profesiones"
+
+    assert infer_tipo("gu_a_de_armaduras_y_escudos_v1_0") == "equipo"
+    assert infer_categoria("gu_a_de_armaduras_y_escudos_v1_0") == "equipo"
+
+    assert infer_tipo("dex_skills") == "habilidad"
+    assert infer_categoria("dex_skills") == "habilidades"
+
+    # Unknown document falls back to "regla" and "general"
+    assert infer_tipo("documento_desconocido_xyz") == "regla"
+    assert infer_categoria("documento_desconocido_xyz") == "general"
+
+    # Nivel/rango inference with "general" fallback
+    assert infer_nivel_rango(row={"Tipo de hechizo": "Cataclismo"}) == "Cataclismo"
+    assert infer_nivel_rango(row={"Niveles": "3 niveles"}) == "3 niveles"
+    assert infer_nivel_rango(section_path="1. Iniciativa", text="Regla general de combate.") == "general"
+    assert format_fuente("arcane_spells.csv", "Fila 3 (Bola de fuego)") == "arcane_spells.csv :: Fila 3 (Bola de fuego)"
+
+
+def test_payload_validation_rejects_empty_fields_and_invalid_tipo() -> None:
+    with pytest.raises(ValidationError):
+        ChunkPayload(
+            doc_id="",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="Básico",
+            fuente="arcane_spells.csv :: Fila 4",
+        )
+
+    with pytest.raises(ValidationError):
+        ChunkPayload(
+            doc_id="arcane_spells",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="   ",
+            fuente="arcane_spells.csv :: Fila 4",
+        )
+
+    with pytest.raises(ValidationError):
+        ChunkPayload(
+            doc_id="arcane_spells",
+            tipo="monstruo_invalido",  # type: ignore[arg-type]
+            categoria="magia_arcana",
+            nivel_rango="Básico",
+            fuente="arcane_spells.csv :: Fila 4",
+        )
+
+    with pytest.raises(ValidationError):
+        build_validated_payload(
+            doc_id="Invalid-Doc-ID!",
+            tipo="regla",
+            categoria="combate",
+            nivel_rango="general",
+            fuente="file.md :: Sec",
+        )
+
+
+def test_100_percent_manual_corpus_metadata_compliance(manual_dir: Path) -> None:
+    corpus = chunk_manual_directory(manual_dir)
+    assert len(corpus) == 34
+
+    total_chunks = 0
+    seen_tipos: set[str] = set()
+    seen_categorias: set[str] = set()
+
+    for doc_id, chunks in corpus.items():
+        assert len(chunks) > 0, f"Document {doc_id} produced 0 chunks"
+        for chunk in chunks:
+            total_chunks += 1
+            p = chunk.payload
+            assert p.doc_id == doc_id
+            assert p.tipo in VALID_TIPOS
+            assert p.categoria in VALID_CATEGORIAS
+            assert p.nivel_rango.strip() != ""
+            assert "::" in p.fuente
+            seen_tipos.add(p.tipo)
+            seen_categorias.add(p.categoria)
+
+    assert total_chunks > 200
+    # Verify all 8 TipoContenido values are represented across the official manual
+    assert seen_tipos == set(VALID_TIPOS)
+    assert len(seen_categorias) >= 15

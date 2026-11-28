@@ -1,0 +1,422 @@
+"""Structural chunkers for Markdown (markdown-it-py) and CSV (csv.DictReader) manual files."""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from markdown_it import MarkdownIt
+
+from dmai_agent.rag.metadata import (
+    build_validated_payload,
+    format_fuente,
+    infer_categoria,
+    infer_nivel_rango,
+    infer_tipo,
+)
+from dmai_agent.rag.schemas import ChunkPayload, ChunkUnit, build_chunk_id
+
+NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+SEMANTIC_HEADER_PREFIX = "[Fuente:"
+
+
+def format_semantic_chunk_header(payload: ChunkPayload) -> str:
+    """Build a semantic and lexical metadata header line for BAAI/bge-m3 dense + sparse indexing."""
+    categoria_natural = payload.categoria.replace("_", " ")
+    if categoria_natural != payload.categoria:
+        categoria_label = f"{payload.categoria} ({categoria_natural})"
+    else:
+        categoria_label = payload.categoria
+
+    return (
+        f"[Fuente: {payload.fuente} | Tipo: {payload.tipo} | "
+        f"Categoría: {categoria_label} | Nivel/Rango: {payload.nivel_rango}]"
+    )
+
+
+def enrich_chunk_text(body_text: str, payload: ChunkPayload) -> str:
+    """Prepend the semantic metadata header to body_text idempotently."""
+    cleaned = body_text.strip()
+    if cleaned.startswith(SEMANTIC_HEADER_PREFIX):
+        return cleaned
+    header = format_semantic_chunk_header(payload)
+    return f"{header}\n{cleaned}"
+
+
+def normalize_doc_id(filename: str) -> str:
+    """Derive normalized ASCII lowercase doc_id ([a-z0-9_]+) from filename stem."""
+    stem = Path(filename.strip()).stem
+    normalized = unicodedata.normalize("NFKD", stem)
+    ascii_only = "".join(ch for ch in normalized if not unicodedata.combining(ch)).lower()
+    slug = NON_ALNUM_RE.sub("_", ascii_only).strip("_")
+    if not slug:
+        raise ValueError(f"No se pudo derivar un doc_id válido desde '{filename}'.")
+    return slug
+
+
+def _looks_like_csv_content(raw_text: str) -> bool:
+    """Detect files (such as lista_de_hechizos_de_nigromancia_csv.md) that store CSV tables."""
+    first_non_empty = next((line.strip() for line in raw_text.splitlines() if line.strip()), "")
+    if not first_non_empty or first_non_empty.startswith("#"):
+        return False
+    comma_count = first_non_empty.count(",")
+    if comma_count < 3:
+        return False
+    try:
+        reader = csv.reader(io.StringIO(raw_text))
+        header = next(reader, [])
+        second = next(reader, [])
+        return len(header) >= 4 and len(second) == len(header)
+    except csv.Error:
+        return False
+
+
+def _format_csv_rows_to_chunks(
+    raw_text: str,
+    *,
+    doc_id: str,
+    filename: str,
+) -> list[ChunkUnit]:
+    """Parse CSV text with csv.DictReader and convert each valid row into a validated ChunkUnit."""
+    reader = csv.DictReader(io.StringIO(raw_text))
+    chunks: list[ChunkUnit] = []
+    chunk_index = 0
+
+    for row_number, raw_row in enumerate(reader, start=2):
+        if not raw_row:
+            continue
+
+        cleaned_row: dict[str, str] = {}
+        for k, v in raw_row.items():
+            if k is None:
+                continue
+            key_clean = k.strip()
+            if not key_clean:
+                continue
+            val_clean = (v or "").strip()
+            cleaned_row[key_clean] = val_clean
+
+        # Skip completely empty rows
+        if not cleaned_row or all(val == "" for val in cleaned_row.values()):
+            continue
+
+        primary_label = (
+            cleaned_row.get("Nombre")
+            or cleaned_row.get("Rasgo")
+            or cleaned_row.get("Personaje")
+            or next((v for v in cleaned_row.values() if v), f"Fila {row_number}")
+        )
+
+        kv_lines = [f"Documento: {filename} ({doc_id}) | Entrada: {primary_label}"]
+        for key, value in cleaned_row.items():
+            display_val = value if value != "" else "-"
+            kv_lines.append(f"{key}: {display_val}")
+
+        raw_body = "\n".join(kv_lines)
+        section_ref = f"Fila {row_number} ({primary_label})"
+
+        tipo = infer_tipo(doc_id, section_path=primary_label, row=cleaned_row)
+        categoria = infer_categoria(doc_id, section_path=primary_label, row=cleaned_row)
+        nivel_rango = infer_nivel_rango(section_path=primary_label, text=raw_body, row=cleaned_row)
+        fuente = format_fuente(filename, section_ref)
+        payload = build_validated_payload(
+            doc_id=doc_id,
+            tipo=tipo,
+            categoria=categoria,
+            nivel_rango=nivel_rango,
+            fuente=fuente,
+        )
+        enriched_text = enrich_chunk_text(raw_body, payload)
+
+        chunks.append(
+            ChunkUnit(
+                chunk_id=build_chunk_id(doc_id, chunk_index),
+                chunk_index=chunk_index,
+                text=enriched_text,
+                payload=payload,
+            )
+        )
+        chunk_index += 1
+
+    return chunks
+
+
+def chunk_csv_file(file_path: Path) -> list[ChunkUnit]:
+    """Convert each valid UTF-8 CSV row into a self-contained key-value ChunkUnit."""
+    raw_text = file_path.read_text(encoding="utf-8-sig")
+    doc_id = normalize_doc_id(file_path.name)
+    return _format_csv_rows_to_chunks(raw_text, doc_id=doc_id, filename=file_path.name)
+
+
+@dataclass
+class _MarkdownBlock:
+    """A top-level structural block inside a heading section."""
+
+    kind: str  # "table" | "fence" | "prose"
+    text: str
+
+    @property
+    def is_protected(self) -> bool:
+        return self.kind in ("table", "fence")
+
+
+@dataclass
+class _MarkdownSection:
+    """A Markdown section associated with a full heading hierarchy path."""
+
+    heading_path: list[str]
+    blocks: list[_MarkdownBlock] = field(default_factory=list)
+
+
+def _extract_markdown_sections(raw_text: str, fallback_title: str) -> list[_MarkdownSection]:
+    """Parse Markdown AST via markdown-it-py (with GFM table enabled) into heading sections."""
+    md = MarkdownIt("commonmark").enable("table")
+    tokens = md.parse(raw_text)
+    lines = raw_text.splitlines()
+
+    heading_stack: list[tuple[int, str]] = []
+    sections: list[_MarkdownSection] = []
+    current_section = _MarkdownSection(heading_path=[fallback_title])
+
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        token = tokens[idx]
+
+        if token.type == "heading_open":
+            level = int(token.tag[1]) if token.tag.startswith("h") and token.tag[1:].isdigit() else 1
+            inline_tok = tokens[idx + 1] if (idx + 1) < total else None
+            heading_text = (inline_tok.content if inline_tok else "").strip()
+            # Clean markdown formatting markers in heading title for readable context path
+            heading_clean = re.sub(r"[*_`~]+", "", heading_text).strip() or fallback_title
+
+            if current_section.blocks:
+                sections.append(current_section)
+
+            while heading_stack and heading_stack[-1][0] >= level:
+                heading_stack.pop()
+            heading_stack.append((level, heading_clean))
+
+            current_section = _MarkdownSection(
+                heading_path=[title for _, title in heading_stack],
+            )
+            idx += 3  # heading_open, inline, heading_close
+            continue
+
+        if token.type == "hr":
+            idx += 1
+            continue
+
+        if token.level == 0 and token.map:
+            start_line, end_line = token.map
+            block_text = "\n".join(lines[start_line:end_line]).strip()
+            if block_text:
+                if token.type == "table_open":
+                    kind = "table"
+                elif token.type in ("fence", "code_block"):
+                    kind = "fence"
+                else:
+                    kind = "prose"
+                current_section.blocks.append(_MarkdownBlock(kind=kind, text=block_text))
+
+            # Advance past any nested tokens belonging to this top-level block
+            if token.nesting == 1:
+                close_type = token.type.replace("_open", "_close")
+                depth = 1
+                idx += 1
+                while idx < total and depth > 0:
+                    if tokens[idx].type == token.type:
+                        depth += 1
+                    elif tokens[idx].type == close_type:
+                        depth -= 1
+                    idx += 1
+                continue
+
+        idx += 1
+
+    if current_section.blocks:
+        sections.append(current_section)
+
+    return sections
+
+
+def _split_section_blocks(
+    section: _MarkdownSection,
+    max_chars: int,
+) -> list[str]:
+    """Assemble section blocks into chunk texts, never splitting tables or fenced stat blocks."""
+    header_prefix = " > ".join(section.heading_path)
+    prefix_line = f"[{header_prefix}]"
+
+    full_body = "\n\n".join(b.text for b in section.blocks).strip()
+    if not full_body:
+        return []
+
+    full_text = f"{prefix_line}\n\n{full_body}"
+    has_protected = any(b.is_protected for b in section.blocks)
+
+    # Per research.md Section 1: only pure narrative sections (no table or fence) are split when exceeding max_chars
+    if len(full_text) <= max_chars or has_protected:
+        return [full_text]
+
+    # Split oversized prose-only sections on paragraph boundaries (\n\n) repeating parent heading path
+    sub_texts: list[str] = []
+    current_parts: list[str] = []
+    current_len = len(prefix_line) + 2
+
+    for block in section.blocks:
+        para = block.text.strip()
+        if not para:
+            continue
+        addition = len(para) + (2 if current_parts else 0)
+        if current_parts and (current_len + addition) > max_chars:
+            sub_texts.append(f"{prefix_line}\n\n" + "\n\n".join(current_parts))
+            current_parts = [para]
+            current_len = len(prefix_line) + 2 + len(para)
+        else:
+            current_parts.append(para)
+            current_len += addition
+
+    if current_parts:
+        sub_texts.append(f"{prefix_line}\n\n" + "\n\n".join(current_parts))
+
+    return sub_texts
+
+
+def chunk_markdown_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUnit]:
+    """Split a Markdown manual file by heading hierarchy while keeping tables and stat blocks intact."""
+    raw_text = file_path.read_text(encoding="utf-8-sig")
+    doc_id = normalize_doc_id(file_path.name)
+
+    # Handle .md files in docs/manual/ that actually store raw CSV data
+    if _looks_like_csv_content(raw_text):
+        return _format_csv_rows_to_chunks(raw_text, doc_id=doc_id, filename=file_path.name)
+
+    sections = _extract_markdown_sections(raw_text, fallback_title=doc_id)
+    chunks: list[ChunkUnit] = []
+    chunk_index = 0
+
+    for section in sections:
+        section_path_str = " > ".join(section.heading_path)
+        chunk_texts = _split_section_blocks(section, max_chars=max_chars)
+        total_parts = len(chunk_texts)
+
+        for part_idx, text in enumerate(chunk_texts, start=1):
+            section_ref = (
+                section.heading_path[-1]
+                if total_parts == 1
+                else f"{section.heading_path[-1]} (Parte {part_idx}/{total_parts})"
+            )
+            tipo = infer_tipo(doc_id, section_path=section_path_str)
+            categoria = infer_categoria(doc_id, section_path=section_path_str)
+            nivel_rango = infer_nivel_rango(section_path=section_path_str, text=text)
+            fuente = format_fuente(file_path.name, section_ref)
+            payload = build_validated_payload(
+                doc_id=doc_id,
+                tipo=tipo,
+                categoria=categoria,
+                nivel_rango=nivel_rango,
+                fuente=fuente,
+            )
+            enriched_text = enrich_chunk_text(text, payload)
+
+            chunks.append(
+                ChunkUnit(
+                    chunk_id=build_chunk_id(doc_id, chunk_index),
+                    chunk_index=chunk_index,
+                    text=enriched_text,
+                    payload=payload,
+                )
+            )
+            chunk_index += 1
+
+    return chunks
+
+
+def chunk_text_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUnit]:
+    """Split a plain-text (.txt) manual file by headings or paragraph boundaries into validated ChunkUnits."""
+    raw_text = file_path.read_text(encoding="utf-8-sig")
+    doc_id = normalize_doc_id(file_path.name)
+
+    if _looks_like_csv_content(raw_text):
+        return _format_csv_rows_to_chunks(raw_text, doc_id=doc_id, filename=file_path.name)
+
+    # If the .txt file uses Markdown-style headings, reuse structural Markdown chunking
+    if any(line.lstrip().startswith("#") for line in raw_text.splitlines()):
+        return chunk_markdown_file(file_path, max_chars=max_chars)
+
+    paragraphs = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", raw_text) if p.strip()]
+    if not paragraphs:
+        return []
+
+    grouped_texts: list[str] = []
+    current_parts: list[str] = []
+    current_len = 0
+    for para in paragraphs:
+        addition = len(para) + (2 if current_parts else 0)
+        if current_parts and (current_len + addition) > max_chars:
+            grouped_texts.append("\n\n".join(current_parts))
+            current_parts = [para]
+            current_len = len(para)
+        else:
+            current_parts.append(para)
+            current_len += addition
+    if current_parts:
+        grouped_texts.append("\n\n".join(current_parts))
+
+    chunks: list[ChunkUnit] = []
+    total_parts = len(grouped_texts)
+    tipo = infer_tipo(doc_id, section_path=doc_id)
+    categoria = infer_categoria(doc_id, section_path=doc_id)
+
+    for chunk_index, text in enumerate(grouped_texts):
+        section_ref = doc_id if total_parts == 1 else f"{doc_id} (Parte {chunk_index + 1}/{total_parts})"
+        nivel_rango = infer_nivel_rango(section_path=doc_id, text=text)
+        fuente = format_fuente(file_path.name, section_ref)
+        payload = build_validated_payload(
+            doc_id=doc_id,
+            tipo=tipo,
+            categoria=categoria,
+            nivel_rango=nivel_rango,
+            fuente=fuente,
+        )
+        enriched_text = enrich_chunk_text(text, payload)
+        chunks.append(
+            ChunkUnit(
+                chunk_id=build_chunk_id(doc_id, chunk_index),
+                chunk_index=chunk_index,
+                text=enriched_text,
+                payload=payload,
+            )
+        )
+
+    return chunks
+
+
+def chunk_manual_directory(manual_dir: Path, max_chars: int = 1800) -> dict[str, list[ChunkUnit]]:
+    """Process all .md, .txt, and .csv files in manual_dir, returning validated chunks grouped by doc_id."""
+    if not manual_dir.exists() or not manual_dir.is_dir():
+        raise FileNotFoundError(f"El directorio del manual no existe: {manual_dir}")
+
+    grouped: dict[str, list[ChunkUnit]] = {}
+    files = sorted(
+        [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() in (".md", ".txt", ".csv")],
+        key=lambda p: p.name.lower(),
+    )
+
+    for file_path in files:
+        doc_id = normalize_doc_id(file_path.name)
+        ext = file_path.suffix.lower()
+        if ext == ".csv":
+            grouped[doc_id] = chunk_csv_file(file_path)
+        elif ext == ".txt":
+            grouped[doc_id] = chunk_text_file(file_path, max_chars=max_chars)
+        else:
+            grouped[doc_id] = chunk_markdown_file(file_path, max_chars=max_chars)
+
+    return grouped

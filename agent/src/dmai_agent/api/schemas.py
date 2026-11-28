@@ -1,0 +1,312 @@
+"""Pydantic v2 HTTP request/response schemas for the FastAPI agent endpoints."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from dmai_agent.graph.state import DecisionType, IntentType
+from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, CharacterSheet
+
+
+class AgentQueryRequest(BaseModel):
+    """Request payload for POST /agent/query (uniform player profile)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str = Field(
+        ...,
+        description="Clave única de sesión: discord:thread:<id>, discord:dm:<id> o admin:<session_id>.",
+    )
+    query: str = Field(..., min_length=1, max_length=4000, description="Consulta del jugador.")
+
+    @field_validator("session_key", mode="before")
+    @classmethod
+    def _validate_session_key(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("session_key debe ser una cadena.")
+        cleaned = value.strip()
+        if not SESSION_KEY_PATTERN.match(cleaned):
+            raise ValueError(
+                "session_key debe cumplir el patrón discord:thread:<id>, discord:dm:<id> o admin:<session_id>."
+            )
+        return cleaned
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _validate_query(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("query debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("query no puede estar vacía.")
+        return cleaned
+
+
+class AgentQueryResponse(BaseModel):
+    """Response payload for POST /agent/query."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str
+    response: str
+    intent: IntentType
+    decision: DecisionType
+    sources: list[str] = Field(default_factory=list)
+    max_score: float | None = None
+    llm_invoked: bool
+    persistence_available: bool = True
+    character_sheet: CharacterSheet | None = None
+    next_suggested_step: str | None = None
+
+
+class CharacterSheetResponse(BaseModel):
+    """Response payload for GET /agent/sessions/{session_key}/character."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str
+    character_sheet: CharacterSheet
+    next_suggested_step: str
+    persistence_available: bool = True
+
+
+ComponentReasonType = Literal[
+    "ok",
+    "not_loaded",
+    "unreachable",
+    "collection_missing",
+    "timeout",
+    "error",
+]
+
+
+class ComponentHealth(BaseModel):
+    """Per-component health state and generic reason code (never contains URIs or exception messages)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["healthy", "unhealthy"]
+    reason: ComponentReasonType
+
+
+class HealthComponentsMap(BaseModel):
+    """Fixed four critical components reported by GET /health."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model: ComponentHealth
+    storage: ComponentHealth
+    database: ComponentHealth
+    vector: ComponentHealth
+
+
+class HealthResponse(BaseModel):
+    """Response payload for GET /health."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ok", "unavailable"]
+    model_loaded: bool
+    model_id: str
+    quantization_active: str
+    qdrant_connected: bool
+    mongodb_connected: bool
+    components: HealthComponentsMap
+
+
+class LivenessResponse(BaseModel):
+    """Response payload for GET /health/live."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["alive"] = "alive"
+
+
+# ---------------------------------------------------------------------------
+# Backoffice Admin Schemas (contracts/openapi.yaml)
+# ---------------------------------------------------------------------------
+
+
+class LoginRequest(BaseModel):
+    """Request payload for POST /admin/auth/login."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def _clean_username(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("username debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("username no puede estar vacío.")
+        return cleaned
+
+
+class AuthStatusResponse(BaseModel):
+    """Response payload for /admin/auth/* endpoints."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    authenticated: bool
+    username: str | None = None
+    expires_at: datetime | None = None
+
+
+class DocumentSummary(BaseModel):
+    """Summary metadata for a manual document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str = Field(..., pattern=r"^[a-z0-9_]+$")
+    filename: str
+    file_type: Literal["md", "txt", "csv"]
+    status: Literal["indexed", "error"]
+    chunk_count: int = Field(..., ge=0)
+    updated_at: datetime
+    error_message: str | None = None
+    size_bytes: int | None = Field(default=None, ge=0)
+
+
+class DocumentDetailResponse(DocumentSummary):
+    """Document metadata plus full UTF-8 content for the Backoffice editor."""
+
+    content: str
+
+
+class DocumentUpdateRequest(BaseModel):
+    """Request payload for PUT /admin/documents/{doc_id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+
+
+class AdminSession(BaseModel):
+    """Persistent Backoffice test chat session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    title: str = Field(..., min_length=1, max_length=120)
+    created_at: datetime
+    updated_at: datetime
+
+
+class CreateSessionRequest(BaseModel):
+    """Request payload for POST /admin/sessions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_optional_title(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("title debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title no puede estar vacío.")
+        return cleaned
+
+
+class RenameSessionRequest(BaseModel):
+    """Request payload for PATCH /admin/sessions/{session_id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(..., min_length=1, max_length=120)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_title(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("title debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("title no puede estar vacío.")
+        return cleaned
+
+
+class RetrievedChunkDebug(BaseModel):
+    """Retrieved chunk debug info for Backoffice RAG inspector."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str
+    fuente: str
+    score: float
+    text: str
+
+
+class ChatDebugMetadata(BaseModel):
+    """RAG, LangGraph, and agent_query latency/timeout telemetry attached to assistant messages."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    intent: str
+    decision: str
+    llm_invoked: bool
+    max_score: float | None = None
+    sources: list[str] = Field(default_factory=list)
+    retrieved_chunks: list[RetrievedChunkDebug] = Field(default_factory=list)
+    latency_ms: float | None = None
+    queue_wait_ms: float | None = None
+    generation_ms: float | None = None
+    retrieval_scores: list[float] = Field(default_factory=list)
+    guardrail_triggered: bool = False
+    generation_timeout_budget_ms: float | None = None
+    queue_timeout_budget_ms: float | None = None
+    generation_timeout_ratio: float | None = None
+    queue_timeout_ratio: float | None = None
+    timeout_risk: Literal["ok", "warning", "critical"] = "ok"
+
+
+class AdminChatMessage(BaseModel):
+    """Message stored in MongoDB 'messages' collection for a Backoffice chat session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: str
+    session_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime
+    debug: ChatDebugMetadata | None = None
+
+
+class AdminChatRequest(BaseModel):
+    """Request payload for POST /admin/sessions/{session_id}/chat."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=4000)
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _clean_query(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("query debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("query no puede estar vacía.")
+        return cleaned
+
+
+class AdminChatResponse(BaseModel):
+    """Response payload for POST /admin/sessions/{session_id}/chat."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session: AdminSession
+    user_message: AdminChatMessage
+    assistant_message: AdminChatMessage

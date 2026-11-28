@@ -1,0 +1,123 @@
+openapi: 3.0.3
+info:
+  title: DMAI api-agent — Health & Concurrency contracts (Sprint 5)
+  version: 0.5.0
+paths:
+  /health/live:
+    get:
+      summary: Liveness (proceso vivo). Usado por el healthcheck de Docker Compose.
+      security: []
+      responses:
+        "200":
+          description: Proceso operativo.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [alive] }
+  /health:
+    get:
+      summary: Readiness por componente. Público (sin autenticación).
+      description: >
+        Comprueba en paralelo modelo, almacenamiento, base de datos y base vectorial,
+        con timeout por componente. 200 solo si los cuatro están sanos; 503 en caso contrario.
+        Nunca expone URIs ni credenciales.
+      security: []
+      responses:
+        "200":
+          description: Todos los componentes sanos.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthReport" }
+              example:
+                status: ok
+                model_loaded: true
+                model_id: Qwen/Qwen2.5-0.5B-Instruct
+                quantization_active: fp32
+                qdrant_connected: true
+                mongodb_connected: true
+                components:
+                  model: { status: healthy, reason: ok }
+                  storage: { status: healthy, reason: ok }
+                  database: { status: healthy, reason: ok }
+                  vector: { status: healthy, reason: ok }
+        "503":
+          description: Al menos un componente no disponible.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthReport" }
+              example:
+                status: unavailable
+                model_loaded: false
+                model_id: Qwen/Qwen2.5-0.5B-Instruct
+                quantization_active: fp32
+                qdrant_connected: false
+                mongodb_connected: true
+                components:
+                  model: { status: unhealthy, reason: not_loaded }
+                  storage: { status: healthy, reason: ok }
+                  database: { status: healthy, reason: ok }
+                  vector: { status: unhealthy, reason: collection_missing }
+  /agent/query:
+    post:
+      summary: Consulta del agente (contrato existente; se amplía `decision`).
+      description: >
+        Cuando la espera en la cola de inferencia supera INFERENCE_QUEUE_TIMEOUT_SECONDS
+        responde 200 con decision=system_busy, llm_invoked=false y un mensaje fijo de
+        "sistema ocupado, inténtalo de nuevo". Sin cambios en request.
+      responses:
+        "200":
+          description: Respuesta normal o system_busy.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  decision:
+                    type: string
+                    enum:
+                      - help_template
+                      - out_of_domain_cutoff
+                      - no_data_cutoff
+                      - llm_generated
+                      - llm_timeout_fallback
+                      - sheet_action
+                      - system_busy
+components:
+  schemas:
+    ComponentHealth:
+      type: object
+      required: [status, reason]
+      properties:
+        status: { type: string, enum: [healthy, unhealthy] }
+        reason:
+          type: string
+          enum: [ok, not_loaded, unreachable, collection_missing, timeout, error]
+    HealthReport:
+      type: object
+      required: [status, components]
+      properties:
+        status: { type: string, enum: [ok, unavailable] }
+        model_loaded: { type: boolean }
+        model_id: { type: string }
+        quantization_active: { type: string }
+        qdrant_connected: { type: boolean }
+        mongodb_connected: { type: boolean }
+        components:
+          type: object
+          required: [model, storage, database, vector]
+          properties:
+            model: { $ref: "#/components/schemas/ComponentHealth" }
+            storage: { $ref: "#/components/schemas/ComponentHealth" }
+            database: { $ref: "#/components/schemas/ComponentHealth" }
+            vector: { $ref: "#/components/schemas/ComponentHealth" }
+x-discord-contract:
+  rate-limit-notice: >
+    Mensaje breve en el mismo canal (DM o hilo) con los segundos restantes, p. ej.
+    "⏳ Espera {n} s antes de enviar otra consulta." No genera petición al backend.
+x-log-contract:
+  event: agent_query
+  fields: [source, session_key, latency_ms, retrieval_scores, guardrail_triggered, decision, queue_wait_ms]
+  forbidden: [query_text, response_text, credentials, tokens, uris]

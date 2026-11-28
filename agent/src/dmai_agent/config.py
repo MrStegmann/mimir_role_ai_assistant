@@ -1,0 +1,247 @@
+"""Application settings configured via pydantic-settings."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed environment settings for the DMAI RAG corpus, Qdrant, LLM, and MongoDB loaded from .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=(".env", "../.env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        populate_by_name=True,
+    )
+
+    # Qdrant & Corpus (Sprint 1 — URI-only, no TinyDB)
+    qdrant_uri: str = Field(
+        ...,
+        validation_alias=AliasChoices("QDRANT_URI", "qdrant_uri", "QDRANT_URL", "qdrant_url"),
+    )
+    qdrant_api: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("QDRANT_API", "qdrant_api", "QDRANT_API_KEY", "qdrant_api_key"),
+    )
+    qdrant_collection: str = Field(
+        default="dmai_manual",
+        validation_alias=AliasChoices("QDRANT_COLLECTION", "qdrant_collection"),
+    )
+    manual_dir: Path = Field(
+        default=Path("docs/manual"),
+        validation_alias=AliasChoices("MANUAL_DIR", "manual_dir"),
+    )
+    embedding_model_name: str = Field(
+        default="BAAI/bge-m3",
+        validation_alias=AliasChoices("EMBEDDING_MODEL_NAME", "embedding_model_name"),
+    )
+    embedding_device: str = Field(
+        default="cpu",
+        validation_alias=AliasChoices("EMBEDDING_DEVICE", "embedding_device"),
+    )
+    chunk_max_chars: int = Field(
+        default=1800,
+        ge=100,
+        validation_alias=AliasChoices("CHUNK_MAX_CHARS", "chunk_max_chars"),
+    )
+    rag_top_k: int = Field(
+        default=3,
+        ge=1,
+        validation_alias=AliasChoices("RAG_TOP_K", "rag_top_k"),
+    )
+    rag_score_threshold: float | None = Field(
+        default=0.015,
+        validation_alias=AliasChoices("RAG_SCORE_THRESHOLD", "rag_score_threshold"),
+    )
+    qdrant_upsert_batch_size: int = Field(
+        default=64,
+        ge=1,
+        validation_alias=AliasChoices("QDRANT_UPSERT_BATCH_SIZE", "qdrant_upsert_batch_size"),
+    )
+
+    # External MongoDB & Conversational Session (URI-only, unified persistence)
+    mongo_uri: str = Field(
+        ...,
+        validation_alias=AliasChoices("MONGO_URI", "mongo_uri", "MONGODB_URI", "mongodb_uri"),
+    )
+    mongodb_db: str = Field(
+        default="dmai_characters",
+        validation_alias=AliasChoices("MONGODB_DB", "mongodb_db"),
+    )
+    session_history_window: int = Field(
+        default=10,
+        ge=1,
+        validation_alias=AliasChoices("SESSION_HISTORY_WINDOW", "session_history_window"),
+    )
+
+    # Local LLM Inference (Sprint 2)
+    llm_model_id: Literal["Qwen/Qwen2.5-0.5B-Instruct"] = Field(
+        default="Qwen/Qwen2.5-0.5B-Instruct",
+        validation_alias=AliasChoices("LLM_MODEL_ID", "llm_model_id"),
+    )
+    llm_quantization: Literal["auto", "4bit", "8bit", "fp16", "bf16", "fp32"] = Field(
+        default="auto",
+        validation_alias=AliasChoices("LLM_QUANTIZATION", "llm_quantization"),
+    )
+    llm_device: Literal["auto", "cuda", "cpu"] = Field(
+        default="auto",
+        validation_alias=AliasChoices("LLM_DEVICE", "llm_device"),
+    )
+    llm_max_new_tokens: int = Field(
+        default=256,
+        ge=32,
+        validation_alias=AliasChoices("LLM_MAX_NEW_TOKENS", "llm_max_new_tokens"),
+    )
+    llm_generation_timeout_seconds: float = Field(
+        default=90.0,
+        gt=0.0,
+        validation_alias=AliasChoices("LLM_GENERATION_TIMEOUT_SECONDS", "llm_generation_timeout_seconds"),
+        description="Presupuesto de generacion LLM; MUST ser menor que AGENT_API_TIMEOUT_SECONDS del bot.",
+    )
+    rag_context_max_chars: int = Field(
+        default=3000,
+        ge=200,
+        validation_alias=AliasChoices("RAG_CONTEXT_MAX_CHARS", "rag_context_max_chars"),
+        description="Presupuesto de caracteres del contexto recuperado enviado al LLM.",
+    )
+
+    # Concurrency Control & Observability (Sprint 5)
+    inference_max_concurrency: int = Field(
+        default=1,
+        ge=1,
+        validation_alias=AliasChoices("INFERENCE_MAX_CONCURRENCY", "inference_max_concurrency"),
+        description="Numero maximo de inferencias del modelo local ejecutadas simultaneamente (>= 1).",
+    )
+    inference_queue_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0.0,
+        validation_alias=AliasChoices(
+            "INFERENCE_QUEUE_TIMEOUT_SECONDS", "inference_queue_timeout_seconds"
+        ),
+        description="Tiempo maximo de espera en la cola de inferencia (> 0).",
+    )
+    health_component_timeout_seconds: float = Field(
+        default=2.0,
+        gt=0.0,
+        validation_alias=AliasChoices(
+            "HEALTH_COMPONENT_TIMEOUT_SECONDS", "health_component_timeout_seconds"
+        ),
+        description="Timeout maximo por componente en /health (> 0).",
+    )
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(
+        default="INFO",
+        validation_alias=AliasChoices("LOG_LEVEL", "log_level"),
+        description="Nivel de registro estructurado del servicio.",
+    )
+
+    # Backoffice Admin Authentication & CORS
+    admin_username: str = Field(
+        default="admin",
+        validation_alias=AliasChoices("ADMIN_USERNAME", "admin_username"),
+    )
+    admin_password_hash: str = Field(
+        default="",
+        validation_alias=AliasChoices("ADMIN_PASSWORD_HASH", "admin_password_hash"),
+    )
+    jwt_secret: str = Field(
+        default="replace_with_random_secret_at_least_32_characters",
+        validation_alias=AliasChoices("JWT_SECRET", "jwt_secret"),
+    )
+    jwt_expire_minutes: int = Field(
+        default=480,
+        ge=1,
+        validation_alias=AliasChoices("JWT_EXPIRE_MINUTES", "jwt_expire_minutes"),
+    )
+    cookie_secure: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("COOKIE_SECURE", "cookie_secure"),
+    )
+    backoffice_cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://localhost:3000"],
+        validation_alias=AliasChoices("BACKOFFICE_CORS_ORIGINS", "backoffice_cors_origins"),
+    )
+
+    @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_db", mode="before")
+    @classmethod
+    def _validate_non_empty_str(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("El valor de configuración no puede estar vacío.")
+        return value.strip()
+
+    @field_validator("backoffice_cors_origins", mode="before")
+    @classmethod
+    def _parse_cors_origins(cls, value: Any) -> list[str]:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ["http://localhost:5173", "http://localhost:3000"]
+            if stripped.startswith("["):
+                import json
+
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
+            return [item.strip() for item in stripped.split(",") if item.strip()]
+        if isinstance(value, list):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return ["http://localhost:5173", "http://localhost:3000"]
+
+    @field_validator("admin_password_hash", mode="before")
+    @classmethod
+    def _normalize_bcrypt_hash(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        cleaned = value.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+            cleaned = cleaned[1:-1].strip()
+        if cleaned.startswith("$$2"):
+            cleaned = cleaned.replace("$$", "$")
+        return cleaned
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: Any) -> str:
+        if isinstance(value, str) and value.strip():
+            return value.strip().upper()
+        return "INFO"
+
+    @property
+    def INFERENCE_MAX_CONCURRENCY(self) -> int:
+        return self.inference_max_concurrency
+
+    @property
+    def INFERENCE_QUEUE_TIMEOUT_SECONDS(self) -> float:
+        return self.inference_queue_timeout_seconds
+
+    @property
+    def HEALTH_COMPONENT_TIMEOUT_SECONDS(self) -> float:
+        return self.health_component_timeout_seconds
+
+    @property
+    def LOG_LEVEL(self) -> str:
+        return self.log_level
+
+    @property
+    def qdrant_url(self) -> str:
+        return self.qdrant_uri
+
+    @property
+    def mongodb_uri(self) -> str:
+        return self.mongo_uri
+
+    @field_validator("rag_score_threshold", "qdrant_api", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+
+def get_settings() -> Settings:
+    """Return a fresh Settings instance loaded from environment / .env."""
+    return Settings()

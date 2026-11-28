@@ -1,0 +1,299 @@
+"""Protected /admin/documents/* endpoints for manual CRUD and atomic Qdrant/MongoDB sync."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+
+from dmai_agent.api.admin_auth import get_current_admin
+from dmai_agent.api.schemas import (
+    DocumentDetailResponse,
+    DocumentSummary,
+    DocumentUpdateRequest,
+)
+from dmai_agent.rag.chunkers import (
+    chunk_csv_file,
+    chunk_markdown_file,
+    chunk_text_file,
+    normalize_doc_id,
+)
+from dmai_agent.rag.schemas import ChunkUnit, DocumentRecord
+
+MAX_DOCUMENT_BYTES = 5 * 1024 * 1024  # 5 MB
+ALLOWED_EXTENSIONS = {".md", ".txt", ".csv"}
+
+router = APIRouter(
+    prefix="/admin/documents",
+    tags=["admin-documents"],
+    dependencies=[Depends(get_current_admin)],
+)
+
+
+def _sanitize_filename(raw_name: str | None) -> tuple[str, Literal["md", "txt", "csv"]]:
+    if not raw_name or not raw_name.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Nombre de archivo vacío o inválido.",
+        )
+    if "\x00" in raw_name or any(ord(ch) < 32 for ch in raw_name):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El nombre de archivo contiene caracteres no permitidos.",
+        )
+    if ".." in raw_name or "/" in raw_name or "\\" in raw_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El nombre de archivo no puede contener rutas relativas ni separadores.",
+        )
+
+    cleaned = Path(raw_name.strip()).name
+    if not cleaned or cleaned.startswith("."):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Nombre de archivo inválido.",
+        )
+
+    ext = Path(cleaned).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Formato no permitido. Solo se aceptan archivos .md, .txt o .csv.",
+        )
+
+    file_type: Literal["md", "txt", "csv"] = ext.lstrip(".")  # type: ignore[assignment]
+    return cleaned, file_type
+
+
+def _decode_utf8(raw_bytes: bytes) -> str:
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El archivo debe estar codificado en UTF-8 válido.",
+        ) from exc
+
+
+def _chunk_file(
+    file_path: Path,
+    file_type: Literal["md", "txt", "csv"],
+    max_chars: int,
+) -> list[ChunkUnit]:
+    if file_type == "csv":
+        return chunk_csv_file(file_path)
+    if file_type == "txt":
+        return chunk_text_file(file_path, max_chars=max_chars)
+    return chunk_markdown_file(file_path, max_chars=max_chars)
+
+
+def _to_summary(record: DocumentRecord, manual_dir: Path) -> DocumentSummary:
+    file_path = manual_dir / record.filename
+    size_bytes = file_path.stat().st_size if file_path.exists() and file_path.is_file() else None
+    return DocumentSummary(
+        doc_id=record.doc_id,
+        filename=record.filename,
+        file_type=record.file_type,
+        status=record.status,
+        chunk_count=record.chunk_count,
+        updated_at=record.updated_at,
+        error_message=record.error_message,
+        size_bytes=size_bytes,
+    )
+
+
+@router.get("", response_model=list[DocumentSummary])
+async def list_documents(request: Request) -> list[DocumentSummary]:
+    """List manual documents with Qdrant/MongoDB synchronization status."""
+    runtime = request.app.state.runtime
+    manual_dir: Path = runtime.settings.manual_dir
+    records = await runtime.corpus_sync.registry.list_records()
+    summaries_by_id: dict[str, DocumentSummary] = {
+        rec.doc_id: _to_summary(rec, manual_dir) for rec in records
+    }
+
+    # Include any untracked valid manual files present on disk
+    if manual_dir.exists() and manual_dir.is_dir():
+        for file_path in manual_dir.iterdir():
+            if not file_path.is_file() or file_path.suffix.lower() not in ALLOWED_EXTENSIONS:
+                continue
+            try:
+                doc_id = normalize_doc_id(file_path.name)
+            except ValueError:
+                continue
+            if doc_id not in summaries_by_id:
+                ext: Literal["md", "txt", "csv"] = file_path.suffix.lower().lstrip(".")  # type: ignore[assignment]
+                stat = file_path.stat()
+                summaries_by_id[doc_id] = DocumentSummary(
+                    doc_id=doc_id,
+                    filename=file_path.name,
+                    file_type=ext,
+                    status="error",
+                    chunk_count=0,
+                    updated_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
+                    error_message="Pendiente de indexación",
+                    size_bytes=stat.st_size,
+                )
+
+    return sorted(summaries_by_id.values(), key=lambda item: item.filename.lower())
+
+
+@router.post("/upload", response_model=DocumentSummary, status_code=status.HTTP_201_CREATED)
+async def upload_document(
+    request: Request,
+    file: UploadFile = File(...),
+) -> DocumentSummary:
+    """Upload a new .md, .txt, or .csv file (<= 5 MB), reject duplicates (409), and index into Qdrant."""
+    runtime = request.app.state.runtime
+    manual_dir: Path = runtime.settings.manual_dir
+
+    filename, file_type = _sanitize_filename(file.filename)
+    try:
+        doc_id = normalize_doc_id(filename)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    raw_bytes = await file.read(MAX_DOCUMENT_BYTES + 1)
+    if len(raw_bytes) > MAX_DOCUMENT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="El archivo supera el límite máximo de 5 MB.",
+        )
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El archivo está vacío.",
+        )
+
+    decoded_text = _decode_utf8(raw_bytes)
+    if not decoded_text.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="El archivo no contiene texto indexable.",
+        )
+
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    target_path = manual_dir / filename
+    existing_record = await runtime.corpus_sync.registry.get_record(doc_id)
+    if target_path.exists() or existing_record is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"El documento '{filename}' ({doc_id}) ya existe. Edítelo desde el listado.",
+        )
+
+    target_path.write_text(decoded_text, encoding="utf-8")
+    try:
+        chunks = _chunk_file(target_path, file_type, runtime.settings.chunk_max_chars)
+    except Exception as exc:
+        target_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"No se pudo procesar el archivo: {exc}",
+        ) from exc
+
+    try:
+        record = await runtime.corpus_sync.reindex_document(
+            doc_id=doc_id,
+            filename=filename,
+            file_type=file_type,
+            chunks=chunks,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Archivo guardado, pero falló la indexación en Qdrant: {exc}",
+        ) from exc
+
+    return _to_summary(record, manual_dir)
+
+
+@router.get("/{doc_id}", response_model=DocumentDetailResponse)
+async def get_document_detail(doc_id: str, request: Request) -> DocumentDetailResponse:
+    """Retrieve document metadata and UTF-8 content for the Backoffice editor."""
+    runtime = request.app.state.runtime
+    manual_dir: Path = runtime.settings.manual_dir
+    record = await runtime.corpus_sync.registry.get_record(doc_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Documento '{doc_id}' no encontrado.",
+        )
+
+    file_path = manual_dir / record.filename
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Archivo físico '{record.filename}' no encontrado en el manual.",
+        )
+
+    content = file_path.read_text(encoding="utf-8-sig")
+    summary = _to_summary(record, manual_dir)
+    return DocumentDetailResponse(**summary.model_dump(), content=content)
+
+
+@router.put("/{doc_id}", response_model=DocumentSummary)
+async def update_document(
+    doc_id: str,
+    payload: DocumentUpdateRequest,
+    request: Request,
+) -> DocumentSummary:
+    """Save edited document content and atomically reindex in Qdrant without duplicate vectors."""
+    runtime = request.app.state.runtime
+    manual_dir: Path = runtime.settings.manual_dir
+    record = await runtime.corpus_sync.registry.get_record(doc_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Documento '{doc_id}' no encontrado.",
+        )
+
+    if len(payload.content.encode("utf-8")) > MAX_DOCUMENT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="El contenido supera el límite máximo de 5 MB.",
+        )
+
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    file_path = manual_dir / record.filename
+    file_path.write_text(payload.content, encoding="utf-8")
+
+    try:
+        chunks = _chunk_file(file_path, record.file_type, runtime.settings.chunk_max_chars)
+        updated = await runtime.corpus_sync.reindex_document(
+            doc_id=record.doc_id,
+            filename=record.filename,
+            file_type=record.file_type,
+            chunks=chunks,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Error al reindexar '{record.filename}' en Qdrant: {exc}",
+        ) from exc
+
+    return _to_summary(updated, manual_dir)
+
+
+@router.delete("/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_document(doc_id: str, request: Request) -> Response:
+    """Delete physical file, MongoDB record, and Qdrant points for doc_id."""
+    runtime = request.app.state.runtime
+    manual_dir: Path = runtime.settings.manual_dir
+    record = await runtime.corpus_sync.registry.get_record(doc_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Documento '{doc_id}' no encontrado.",
+        )
+
+    await runtime.corpus_sync.delete_document(doc_id)
+    file_path = manual_dir / record.filename
+    if file_path.exists() and file_path.is_file():
+        file_path.unlink()
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

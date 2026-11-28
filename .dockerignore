@@ -1,0 +1,40 @@
+# Git & Docs
+.git/
+.github/
+.specify/
+.agents/
+specs/
+docs/
+
+# Python & Node caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+node_modules/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage/
+htmlcov/
+.dockerignore
+
+# Environment & Local Storage
+.env
+.env.*
+!.env.example
+qdrant_storage/
+mongodb_storage/
+data/
+agent/data/
+*.log*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,352 @@
+openapi: 3.1.0
+info:
+  title: DMAI Backoffice Admin API
+  version: 0.4.0
+  description: Endpoints administrativos (/admin/*) protegidos por cookie HttpOnly JWT con persistencia en MongoDB por URI y búsqueda en Qdrant por URI.
+
+servers:
+  - url: http://localhost:8000
+    description: api-agent local
+
+components:
+  securitySchemes:
+    AdminCookieAuth:
+      type: apiKey
+      in: cookie
+      name: dmai_admin_session
+  schemas:
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1 }
+        password: { type: string, minLength: 1 }
+    AuthStatusResponse:
+      type: object
+      additionalProperties: false
+      required: [authenticated, username]
+      properties:
+        authenticated: { type: boolean }
+        username: { type: string, nullable: true }
+        expires_at: { type: string, format: date-time, nullable: true }
+    DocumentSummary:
+      type: object
+      additionalProperties: false
+      required: [doc_id, filename, file_type, status, chunk_count, updated_at]
+      properties:
+        doc_id: { type: string, pattern: "^[a-z0-9_]+$" }
+        filename: { type: string }
+        file_type: { type: string, enum: [md, txt, csv] }
+        status: { type: string, enum: [indexed, error] }
+        chunk_count: { type: integer, minimum: 0 }
+        updated_at: { type: string, format: date-time }
+        error_message: { type: string, nullable: true }
+        size_bytes: { type: integer, minimum: 0, nullable: true }
+    DocumentDetailResponse:
+      allOf:
+        - $ref: "#/components/schemas/DocumentSummary"
+        - type: object
+          required: [content]
+          properties:
+            content: { type: string }
+    DocumentUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [content]
+      properties:
+        content: { type: string }
+    AdminSession:
+      type: object
+      additionalProperties: false
+      required: [session_id, title, created_at, updated_at]
+      properties:
+        session_id: { type: string }
+        title: { type: string, minLength: 1, maxLength: 120 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateSessionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120, nullable: true }
+    RenameSessionRequest:
+      type: object
+      additionalProperties: false
+      required: [title]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120 }
+    RetrievedChunkDebug:
+      type: object
+      additionalProperties: false
+      required: [chunk_id, fuente, score, text]
+      properties:
+        chunk_id: { type: string }
+        fuente: { type: string }
+        score: { type: number }
+        text: { type: string }
+    ChatDebugMetadata:
+      type: object
+      additionalProperties: false
+      required: [intent, decision, llm_invoked, sources, retrieved_chunks]
+      properties:
+        intent: { type: string }
+        decision: { type: string }
+        llm_invoked: { type: boolean }
+        max_score: { type: number, nullable: true }
+        sources:
+          type: array
+          items: { type: string }
+        retrieved_chunks:
+          type: array
+          items: { $ref: "#/components/schemas/RetrievedChunkDebug" }
+    AdminChatMessage:
+      type: object
+      additionalProperties: false
+      required: [message_id, session_id, role, content, created_at]
+      properties:
+        message_id: { type: string }
+        session_id: { type: string }
+        role: { type: string, enum: [user, assistant] }
+        content: { type: string }
+        created_at: { type: string, format: date-time }
+        debug:
+          $ref: "#/components/schemas/ChatDebugMetadata"
+          nullable: true
+    AdminChatRequest:
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query: { type: string, minLength: 1, maxLength: 4000 }
+    AdminChatResponse:
+      type: object
+      additionalProperties: false
+      required: [session, user_message, assistant_message]
+      properties:
+        session: { $ref: "#/components/schemas/AdminSession" }
+        user_message: { $ref: "#/components/schemas/AdminChatMessage" }
+        assistant_message: { $ref: "#/components/schemas/AdminChatMessage" }
+
+paths:
+  /admin/auth/login:
+    post:
+      summary: Iniciar sesión como administrador único contra MongoDB users (emite cookie HttpOnly)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoginRequest" }
+      responses:
+        "200":
+          description: Sesión iniciada con cookie HttpOnly
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthStatusResponse" }
+        "401":
+          description: Credenciales inválidas
+  /admin/auth/logout:
+    post:
+      summary: Cerrar sesión y limpiar cookie HttpOnly
+      responses:
+        "200":
+          description: Sesión cerrada
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthStatusResponse" }
+  /admin/auth/me:
+    get:
+      summary: Verificar sesión activa de administrador
+      security: [{ AdminCookieAuth: [] }]
+      responses:
+        "200":
+          description: Sesión válida
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthStatusResponse" }
+        "401":
+          description: No autenticado o sesión expirada
+  /admin/documents:
+    get:
+      summary: Listar documentos del manual registrados en MongoDB y estado de sincronización
+      security: [{ AdminCookieAuth: [] }]
+      responses:
+        "200":
+          description: Listado de documentos
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/DocumentSummary" }
+        "401": { description: Unauthorized }
+  /admin/documents/upload:
+    post:
+      summary: Subir nuevo documento (.md, .txt, .csv <= 5 MB), registrar en MongoDB e indexar en Qdrant
+      security: [{ AdminCookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "201":
+          description: Documento guardado e indexado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentSummary" }
+        "400": { description: Formato no permitido o archivo vacío/no UTF-8 }
+        "401": { description: Unauthorized }
+        "409": { description: El archivo o doc_id ya existe }
+        "413": { description: Archivo supera el límite de 5 MB }
+  /admin/documents/{doc_id}:
+    get:
+      summary: Obtener metadatos y contenido textual del documento para edición
+      security: [{ AdminCookieAuth: [] }]
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Detalle del documento
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentDetailResponse" }
+        "401": { description: Unauthorized }
+        "404": { description: Documento no encontrado }
+    put:
+      summary: Guardar contenido editado y reindexar en Qdrant y MongoDB sin duplicados
+      security: [{ AdminCookieAuth: [] }]
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DocumentUpdateRequest" }
+      responses:
+        "200":
+          description: Documento actualizado y reindexado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DocumentSummary" }
+        "401": { description: Unauthorized }
+        "404": { description: Documento no encontrado }
+    delete:
+      summary: Eliminar documento físico, registro en MongoDB y vectores en Qdrant
+      security: [{ AdminCookieAuth: [] }]
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Documento eliminado }
+        "401": { description: Unauthorized }
+        "404": { description: Documento no encontrado }
+  /admin/sessions:
+    get:
+      summary: Listar sesiones de chat administrativas en MongoDB ordenadas por actualización
+      security: [{ AdminCookieAuth: [] }]
+      responses:
+        "200":
+          description: Listado de sesiones
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AdminSession" }
+    post:
+      summary: Crear nueva sesión de chat administrativa en MongoDB
+      security: [{ AdminCookieAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateSessionRequest" }
+      responses:
+        "201":
+          description: Sesión creada
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSession" }
+  /admin/sessions/{session_id}:
+    patch:
+      summary: Renombrar una sesión de chat en MongoDB
+      security: [{ AdminCookieAuth: [] }]
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RenameSessionRequest" }
+      responses:
+        "200":
+          description: Sesión renombrada
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminSession" }
+        "404": { description: Sesión no encontrada }
+        "422": { description: Título vacío o inválido }
+    delete:
+      summary: Eliminar sesión de chat y todo su historial de MongoDB
+      security: [{ AdminCookieAuth: [] }]
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204": { description: Sesión eliminada }
+        "404": { description: Sesión no encontrada }
+  /admin/sessions/{session_id}/messages:
+    get:
+      summary: Obtener historial ordenado de mensajes de la sesión desde MongoDB
+      security: [{ AdminCookieAuth: [] }]
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Mensajes de la sesión
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AdminChatMessage" }
+        "404": { description: Sesión no encontrada }
+  /admin/sessions/{session_id}/chat:
+    post:
+      summary: Enviar consulta de prueba al motor RAG/LangGraph (Qwen/Qwen2.5-0.5B-Instruct) y guardar intercambio en MongoDB
+      security: [{ AdminCookieAuth: [] }]
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminChatRequest" }
+      responses:
+        "200":
+          description: Respuesta del asistente con metadatos de depuración
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminChatResponse" }
+        "404": { description: Sesión no encontrada }

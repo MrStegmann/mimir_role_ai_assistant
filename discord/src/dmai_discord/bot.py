@@ -1,0 +1,323 @@
+"""Discord bot client with /asistente private thread command, DM and thread guards, queue, and splitter."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+from loguru import logger
+
+from dmai_discord.agent_client import AgentClient, AgentClientError
+from dmai_discord.auth import check_player_authorization
+from dmai_discord.config import DiscordBotSettings
+from dmai_discord.rate_limiter import UserRateLimiter
+from dmai_discord.session_queue import SessionQueueManager
+from dmai_discord.splitter import split_discord_message
+from dmai_discord.thread_store import ThreadSessionStore
+
+RATE_LIMIT_NOTICE_TEMPLATE = "⏳ Espera {n} s antes de enviar otra consulta."
+DM_ACCESS_DENIED_MESSAGE = "Acceso denegado. No tienes permisos para usar este asistente."
+THREAD_ACCESS_DENIED_MESSAGE = (
+    "⛔ No tienes permisos activos para consultar al asistente en este hilo."
+)
+SLASH_WRONG_CHANNEL_MESSAGE = (
+    "⛔ Este comando solo puede utilizarse en el canal habilitado para el asistente."
+)
+SLASH_UNAUTHORIZED_MESSAGE = "⛔ Acceso denegado. No tienes permisos para iniciar una sesión con el asistente."
+THREAD_WELCOME_TEMPLATE = (
+    "¡Hola {mention}! Bienvenido a tu sesión privada con el asistente de rol **DMAI**.\n"
+    "Aquí puedes consultar reglas del manual o crear y gestionar tu ficha de personaje paso a paso. "
+    "¿En qué puedo ayudarte hoy?"
+)
+
+
+def create_discord_intents() -> discord.Intents:
+    """Create Discord Intents with default plus privileged members and message_content intents enabled."""
+    intents = discord.Intents.default()
+    intents.members = True
+    intents.message_content = True
+    return intents
+
+
+class DMAIDiscordBot(commands.Bot):
+    """DMAI Discord Bot integrating security guards, private thread persistence, FIFO queue, and splitter."""
+
+    def __init__(
+        self,
+        settings: DiscordBotSettings,
+        agent_client: AgentClient,
+        thread_store: ThreadSessionStore,
+        session_queue: SessionQueueManager | None = None,
+        rate_limiter: UserRateLimiter | None = None,
+    ) -> None:
+        super().__init__(
+            command_prefix=commands.when_mentioned,
+            intents=create_discord_intents(),
+            help_command=None,
+        )
+        self.settings = settings
+        self.agent_client = agent_client
+        self.thread_store = thread_store
+        self.session_queue = session_queue or SessionQueueManager()
+        self.rate_limiter = rate_limiter or UserRateLimiter(
+            cooldown_seconds=settings.user_cooldown_seconds
+        )
+        self._register_slash_commands()
+
+    def _register_slash_commands(self) -> None:
+        """Register the /asistente application command on the bot CommandTree."""
+
+        @self.tree.command(
+            name="asistente",
+            description="Inicia una sesión privada con el asistente de rol",
+        )
+        async def asistente_command(interaction: discord.Interaction) -> None:
+            await self.handle_asistente_command(interaction)
+
+    async def setup_hook(self) -> None:
+        """Initialize MongoDB thread indexes and sync application commands to GUILD_ID."""
+        await self.thread_store.ensure_indexes()
+        guild_obj = discord.Object(id=self.settings.guild_id)
+        self.tree.copy_global_to(guild=guild_obj)
+        await self.tree.sync(guild=guild_obj)
+        logger.info(
+            f"Comandos slash sincronizados con el servidor GUILD_ID={self.settings.guild_id}"
+        )
+
+    async def on_ready(self) -> None:
+        """Log bot readiness when connected to Discord gateway."""
+        user_tag = f"{self.user} (ID: {self.user.id})" if self.user else "desconocido"
+        logger.info(f"Bot DMAI conectado en Discord como {user_tag}")
+
+    def _resolve_authorized_guild(self) -> Any | None:
+        """Return the configured Guild object from cache."""
+        return self.get_guild(self.settings.guild_id)
+
+    async def handle_asistente_command(self, interaction: Any) -> None:
+        """Handle /asistente execution: verify guild, channel, and player role before creating a private thread."""
+        if interaction.guild_id != self.settings.guild_id:
+            await interaction.response.send_message(
+                SLASH_UNAUTHORIZED_MESSAGE,
+                ephemeral=True,
+            )
+            return
+
+        if interaction.channel_id != self.settings.specialized_channel_id:
+            await interaction.response.send_message(
+                SLASH_WRONG_CHANNEL_MESSAGE,
+                ephemeral=True,
+            )
+            return
+
+        guild = interaction.guild or self._resolve_authorized_guild()
+        auth_result = await check_player_authorization(
+            guild=guild,
+            user_id=interaction.user.id,
+            player_role_id=self.settings.player_role_id,
+        )
+        if not auth_result.authorized:
+            logger.info(
+                f"Rechazo de /asistente para user_id={interaction.user.id}: {auth_result.reason}"
+            )
+            await interaction.response.send_message(
+                SLASH_UNAUTHORIZED_MESSAGE,
+                ephemeral=True,
+            )
+            return
+
+        channel = interaction.channel
+        if channel is None or not hasattr(channel, "create_thread"):
+            await interaction.response.send_message(
+                "⚠️ No se pudo crear el hilo privado en este canal.",
+                ephemeral=True,
+            )
+            return
+
+        display_name = getattr(interaction.user, "display_name", None) or getattr(
+            interaction.user, "name", str(interaction.user.id)
+        )
+        thread_name = f"asistente-{display_name}"[:100]
+
+        try:
+            thread = await channel.create_thread(
+                name=thread_name,
+                type=discord.ChannelType.private_thread,
+                invitable=False,
+                auto_archive_duration=1440,
+            )
+            await thread.add_user(interaction.user)
+            await self.thread_store.register_thread(
+                thread_id=thread.id,
+                owner_user_id=interaction.user.id,
+                guild_id=self.settings.guild_id,
+                channel_id=self.settings.specialized_channel_id,
+            )
+            welcome_text = THREAD_WELCOME_TEMPLATE.format(
+                mention=getattr(interaction.user, "mention", f"<@{interaction.user.id}>")
+            )
+            await thread.send(welcome_text)
+
+            thread_mention = getattr(thread, "mention", f"<#{thread.id}>")
+            await interaction.response.send_message(
+                f"✅ Tu sesión privada con el asistente está lista en {thread_mention}.",
+                ephemeral=True,
+            )
+            logger.info(
+                f"Hilo privado creado thread_id={thread.id} para owner_user_id={interaction.user.id}"
+            )
+        except Exception as exc:
+            logger.error(
+                f"Error creando hilo privado en /asistente para user_id={interaction.user.id}: {exc}"
+            )
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "⚠️ Ocurrió un error al crear tu hilo privado. Por favor, inténtalo de nuevo.",
+                    ephemeral=True,
+                )
+
+    async def on_message(self, message: Any) -> None:
+        """Route incoming messages from authorized DMs or registered private threads in SPECIALIZED_CHANNEL_ID."""
+        if getattr(message.author, "bot", False):
+            return
+
+        content = (getattr(message, "content", "") or "").strip()
+        channel = message.channel
+
+        if self._is_dm_channel(channel):
+            await self._handle_dm_message(message, content)
+            return
+
+        if self._is_thread_channel(channel):
+            await self._handle_thread_message(message, content)
+            return
+
+    @staticmethod
+    def _is_dm_channel(channel: Any) -> bool:
+        """Return True if channel is a Discord DMChannel (or duck-typed DM test double)."""
+        if isinstance(channel, discord.DMChannel):
+            return True
+        channel_type = getattr(channel, "type", None)
+        if channel_type == discord.ChannelType.private:
+            return True
+        return channel.__class__.__name__ == "FakeDMChannel"
+
+    @staticmethod
+    def _is_thread_channel(channel: Any) -> bool:
+        """Return True if channel is a Discord Thread (or duck-typed Thread test double)."""
+        if isinstance(channel, discord.Thread):
+            return True
+        channel_type = getattr(channel, "type", None)
+        if channel_type in (
+            discord.ChannelType.private_thread,
+            discord.ChannelType.public_thread,
+            discord.ChannelType.news_thread,
+        ):
+            return True
+        return hasattr(channel, "parent_id")
+
+    async def _handle_dm_message(self, message: Any, content: str) -> None:
+        """Enforce DM security guard locally and dispatch authorized player DMs."""
+        if not content:
+            return
+
+        guild = self._resolve_authorized_guild()
+        auth_result = await check_player_authorization(
+            guild=guild,
+            user_id=message.author.id,
+            player_role_id=self.settings.player_role_id,
+        )
+        if not auth_result.authorized:
+            await message.channel.send(DM_ACCESS_DENIED_MESSAGE)
+            return
+
+        session_key = f"discord:dm:{message.author.id}"
+        await self._dispatch_authorized_query(
+            channel=message.channel,
+            session_key=session_key,
+            query_text=content,
+            user_id=message.author.id,
+        )
+
+    async def _handle_thread_message(self, message: Any, content: str) -> None:
+        """Enforce private thread ownership and active role before dispatching to api-agent."""
+        channel = message.channel
+        if getattr(channel, "parent_id", None) != self.settings.specialized_channel_id:
+            return
+
+        thread_session = await self.thread_store.get_by_thread_id(channel.id)
+        if thread_session is None:
+            # Unregistered thread in the specialized channel: ignore silently
+            return
+
+        if message.author.id != thread_session.owner_user_id:
+            # Non-owner (including moderators/other users): ignore silently without calling api-agent
+            return
+
+        if not content:
+            return
+
+        guild = getattr(message, "guild", None) or self._resolve_authorized_guild()
+        auth_result = await check_player_authorization(
+            guild=guild,
+            user_id=message.author.id,
+            player_role_id=self.settings.player_role_id,
+        )
+        if not auth_result.authorized:
+            await channel.send(THREAD_ACCESS_DENIED_MESSAGE)
+            return
+
+        await self.thread_store.touch_activity(channel.id)
+        await self._dispatch_authorized_query(
+            channel=channel,
+            session_key=thread_session.session_key,
+            query_text=content,
+            user_id=message.author.id,
+        )
+
+    async def _dispatch_authorized_query(
+        self,
+        channel: Any,
+        session_key: str,
+        query_text: str,
+        user_id: int | None = None,
+    ) -> None:
+        """Check per-user rate limit, serialize queries per session_key, show typing() during inference, split and send response."""
+        if user_id is not None and self.rate_limiter is not None:
+            rl_result = self.rate_limiter.check_and_register(user_id)
+            if not rl_result.allowed:
+                await channel.send(
+                    RATE_LIMIT_NOTICE_TEMPLATE.format(n=rl_result.retry_after_seconds)
+                )
+                return
+
+        async with self.session_queue.session_lock(session_key):
+            try:
+                async with channel.typing():
+                    agent_response = await self.agent_client.query(
+                        session_key=session_key,
+                        query_text=query_text,
+                    )
+            except AgentClientError as exc:
+                await channel.send(exc.user_message)
+                return
+            except Exception as exc:
+                logger.exception(
+                    f"Error inesperado procesando consulta en sesión {session_key}: {exc}"
+                )
+                await channel.send(
+                    "⚠️ Ocurrió un error inesperado al procesar tu consulta. Por favor, inténtalo de nuevo."
+                )
+                return
+
+            response_text = (agent_response.response or "").strip()
+            if not response_text:
+                response_text = "No se obtuvo respuesta del asistente."
+
+            chunks = split_discord_message(
+                response_text,
+                max_len=self.settings.discord_max_message_len,
+            )
+            for chunk in chunks:
+                await channel.send(chunk)

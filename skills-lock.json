@@ -1,0 +1,61 @@
+{
+  "version": 2,
+  "skills": {
+    "alterlab-transformers": {
+      "source": "AlterLab-IEU/AlterLab-Academic-Skills",
+      "commit": "3ab6d034385ec4fedc3f6f4099292d4e91f60300",
+      "sourceType": "github",
+      "skillPath": "skills/data-science/alterlab-transformers/SKILL.md",
+      "computedHash": "f117f00497b63fc2c5bd3d312803da27e37970f4f0cdc49a4864e0859f80df66"
+    },
+    "assessing-vector-and-embedding-weaknesses": {
+      "source": "mukul975/Anthropic-Cybersecurity-Skills",
+      "commit": "54a798831d2266a3ca61ce68a7acb80b81160d57",
+      "sourceType": "github",
+      "skillPath": "skills/assessing-vector-and-embedding-weaknesses/SKILL.md",
+      "computedHash": "458424ff7c501498e1e44976cea5d74ea1c136434c143d92e92673ea67941d81"
+    },
+    "discord-bot": {
+      "source": "claude-office-skills/skills",
+      "commit": "9c4c7d5cd2813a8936bf2c9fdb174ea883b85a11",
+      "sourceType": "github",
+      "skillPath": "discord-bot/SKILL.md",
+      "computedHash": "93778b6b21e45d3b812d218be85cb12f59c36c5cc8c9500ee09f6f84b65fe8b4"
+    },
+    "fastapi-pro": {
+      "source": "aicodedecode/awesome-muse-skills",
+      "commit": "faf37c0859ebf627bfcb5225e8057d088691e0ae",
+      "sourceType": "github",
+      "skillPath": "skills/fastapi-pro/SKILL.md",
+      "computedHash": "614224587915a12263179080ec55918a2840c861b5acb6aec4f770d62e693cd1"
+    },
+    "langgraph-fundamentals": {
+      "source": "langchain-ai/langchain-skills",
+      "commit": "9002566fcf20fb3df65f42da4d316f5643f71c9e",
+      "sourceType": "github",
+      "skillPath": "skills/.legacy/langgraph-fundamentals/SKILL.md",
+      "computedHash": "96685d0e58c75ad2be40981e298218ef773b49f6359936d9e8e36be3fe5a6e9d"
+    },
+    "mastering-pytorch-rl-nlp": {
+      "source": "SpillwaveSolutions/mastering-pytorch-rl-nlp-agentic-skill",
+      "commit": "520d1f0f56b1b09b2ca510fa4117e43e723717a2",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "2d0e35d21a6addf8a7ef1e53b3ce24efb790c0055db9f907002684df3c97b339"
+    },
+    "qdrant": {
+      "source": "giuseppe-trisciuoglio/developer-kit",
+      "commit": "fe73fb33a09ee6562eeec7415a3f9a3bcf795177",
+      "sourceType": "github",
+      "skillPath": "plugins/developer-kit-java/skills/qdrant/SKILL.md",
+      "computedHash": "518f89a672652cab8ada5e4038cc4676b74900eded4eec51319f5d9bed2e3b8b"
+    },
+    "rag-implementation": {
+      "source": "wshobson/agents",
+      "commit": "c96b5f6552dba32e4492307493ee613581430715",
+      "sourceType": "github",
+      "skillPath": "plugins/llm-application-dev/skills/rag-implementation/SKILL.md",
+      "computedHash": "f488cd68c88657f8e0fb6476b4b6acf0142ab4aa17ceb036f0106829a94935ab"
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "skills": {
+    "mongodb-connection": {
+      "source": "mongodb/agent-skills",
+      "commit": "967cbea1a51e6b9387304e1e88ebf57151207c70",
+      "sourceType": "github",
+      "skillPath": "skills/mongodb-connection/SKILL.md",
+      "computedHash": "448e267d2b0802eef24b2fdda250d5e2f4ab181033d2861c043cc347be41d448"
+    }
+  }
+}

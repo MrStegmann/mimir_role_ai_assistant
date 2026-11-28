@@ -1,0 +1,220 @@
+"""Deterministic metadata inference and strict pre-indexing validation (User Story 2 - T012)."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Mapping
+
+from dmai_agent.rag.schemas import (
+    VALID_CATEGORIAS,
+    CategoriaDominio,
+    ChunkPayload,
+    TipoContenido,
+)
+
+# Exact document-level overrides for the 34 manual files
+DOC_TIPO_MAP: dict[str, TipoContenido] = {
+    "arcane_spells": "hechizo",
+    "grimorio_de_hechizos_de_elune": "hechizo",
+    "hechizos_de_chi": "hechizo",
+    "shadow_spells": "hechizo",
+    "lista_de_hechizos_de_nigromancia_csv": "hechizo",
+    "gu_a_de_creaci_n_y_balance_de_hechizos_v1_0": "hechizo",
+    "constitution_skills": "habilidad",
+    "dex_skills": "habilidad",
+    "strength_skills": "habilidad",
+    "rasgos_negativos": "rasgo",
+    "rasgos_positivos": "rasgo",
+    "heroics_examples": "heroica",
+    "gu_a_oficial_de_aptitudes_heroicas_v1_0": "heroica",
+    "gu_a_de_armaduras_y_escudos_v1_0": "equipo",
+    "gu_a_de_armas_y_munici_n_v1_0": "equipo",
+    "sistema_de_profesiones_v1_0": "profesion",
+    "gu_a_oficial_para_usuarios_de_elune_v1_0": "clase",
+    "gu_a_oficial_para_usuarios_de_la_luz_sagrada_v2_0": "clase",
+    "gu_a_oficial_para_usuarios_de_la_naturaleza_versi_n_1_0": "clase",
+    "gu_a_oficial_para_usuarios_de_lo_arcano_versi_n_1_0": "clase",
+    "gu_a_oficial_para_usuarios_de_nigromancia_v1_0": "clase",
+    "gu_a_oficial_para_usuarios_de_sombras_v1_0": "clase",
+    "gu_a_para_usuarios_de_chi_v1_0": "clase",
+    "gu_a_para_usuarios_elementalistas_v1_0": "clase",
+    "gu_a_oficial_de_atributos_y_talentos_v1_0": "regla",
+    "gu_a_oficial_de_caracter_sticas_especiales_de_raza_v1_0": "regla",
+    "gu_a_oficial_de_combate_v1_0": "regla",
+    "gu_a_oficial_de_estados_alterados_v1_0": "regla",
+    "gu_a_oficial_de_heridas_y_sanaci_n_v1_0": "regla",
+    "gu_a_oficial_de_mascotas_compa_eros_e_invocaciones_versi_n_1_0": "regla",
+    "gu_a_oficial_de_progresi_n_y_niveles_versi_n_1_0": "regla",
+    "gu_a_oficial_de_razas_y_linajes_v1_0": "regla",
+    "gu_a_oficial_de_recursos_del_sistema_v1_0": "regla",
+    "gu_a_oficial_de_reglas_del_sistema_versi_n_1_0": "regla",
+}
+
+DOC_CATEGORIA_MAP: dict[str, CategoriaDominio] = {
+    "arcane_spells": "magia_arcana",
+    "gu_a_oficial_para_usuarios_de_lo_arcano_versi_n_1_0": "magia_arcana",
+    "gu_a_de_creaci_n_y_balance_de_hechizos_v1_0": "magia_arcana",
+    "grimorio_de_hechizos_de_elune": "elune",
+    "gu_a_oficial_para_usuarios_de_elune_v1_0": "elune",
+    "gu_a_oficial_para_usuarios_de_la_luz_sagrada_v2_0": "luz_sagrada",
+    "gu_a_oficial_para_usuarios_de_la_naturaleza_versi_n_1_0": "naturaleza",
+    "shadow_spells": "sombras",
+    "gu_a_oficial_para_usuarios_de_sombras_v1_0": "sombras",
+    "lista_de_hechizos_de_nigromancia_csv": "nigromancia",
+    "gu_a_oficial_para_usuarios_de_nigromancia_v1_0": "nigromancia",
+    "hechizos_de_chi": "chi",
+    "gu_a_para_usuarios_de_chi_v1_0": "chi",
+    "gu_a_para_usuarios_elementalistas_v1_0": "elemental",
+    "constitution_skills": "habilidades",
+    "dex_skills": "habilidades",
+    "strength_skills": "habilidades",
+    "rasgos_negativos": "rasgos",
+    "rasgos_positivos": "rasgos",
+    "heroics_examples": "aptitudes_heroicas",
+    "gu_a_oficial_de_aptitudes_heroicas_v1_0": "aptitudes_heroicas",
+    "gu_a_de_armaduras_y_escudos_v1_0": "equipo",
+    "gu_a_de_armas_y_munici_n_v1_0": "equipo",
+    "sistema_de_profesiones_v1_0": "profesiones",
+    "gu_a_oficial_de_combate_v1_0": "combate",
+    "gu_a_oficial_de_estados_alterados_v1_0": "estados_heridas",
+    "gu_a_oficial_de_heridas_y_sanaci_n_v1_0": "estados_heridas",
+    "gu_a_oficial_de_mascotas_compa_eros_e_invocaciones_versi_n_1_0": "mascotas_invocaciones",
+    "gu_a_oficial_de_progresi_n_y_niveles_versi_n_1_0": "progresion",
+    "gu_a_oficial_de_razas_y_linajes_v1_0": "razas_linajes",
+    "gu_a_oficial_de_caracter_sticas_especiales_de_raza_v1_0": "razas_linajes",
+    "gu_a_oficial_de_atributos_y_talentos_v1_0": "atributos_talentos",
+    "gu_a_oficial_de_recursos_del_sistema_v1_0": "reglas_sistema",
+    "gu_a_oficial_de_reglas_del_sistema_versi_n_1_0": "reglas_sistema",
+}
+
+NIVEL_RANGO_RE = re.compile(
+    r"\b(Truco|Rápido|Básico|Potente|Cataclismo|Nivel\s+\d+|Novato|Aprendiz|Artesano|Experto|Maestro|Gran\s+Maestro|Élite|Jefe|Mítico)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_accents(value: str) -> str:
+    normalized = unicodedata.normalize("NFKD", value)
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch)).lower()
+
+
+def infer_tipo(doc_id: str, section_path: str = "", row: Mapping[str, str] | None = None) -> TipoContenido:
+    """Deterministically infer TipoContenido from doc_id, section headings, or CSV columns."""
+    if doc_id in DOC_TIPO_MAP:
+        return DOC_TIPO_MAP[doc_id]
+
+    probe = _strip_accents(f"{doc_id} {section_path}")
+    if row:
+        row_keys = {_strip_accents(k) for k in row.keys() if k}
+        if "rasgo" in row_keys:
+            return "rasgo"
+        if "tipo de hechizo" in row_keys or "ranuras de hechizo" in row_keys:
+            return "hechizo"
+        if "personaje" in row_keys:
+            return "heroica"
+        if "coste de ranuras" in row_keys:
+            return "habilidad"
+
+    if any(k in probe for k in ("spell", "hechizo", "grimorio", "conjuro")):
+        return "hechizo"
+    if any(k in probe for k in ("skill", "habilidad")):
+        return "habilidad"
+    if "rasgo" in probe:
+        return "rasgo"
+    if any(k in probe for k in ("heroic", "heroica")):
+        return "heroica"
+    if any(k in probe for k in ("profesion", "oficio")):
+        return "profesion"
+    if any(k in probe for k in ("armadura", "escudo", "arma", "municion", "equipo")):
+        return "equipo"
+    if any(k in probe for k in ("usuarios_de", "usuarios_elementalistas", "clase")):
+        return "clase"
+    return "regla"
+
+
+def infer_categoria(doc_id: str, section_path: str = "", row: Mapping[str, str] | None = None) -> CategoriaDominio:
+    """Deterministically assign CategoriaDominio from controlled vocabulary with 'general' fallback."""
+    if doc_id in DOC_CATEGORIA_MAP:
+        return DOC_CATEGORIA_MAP[doc_id]
+
+    probe = _strip_accents(f"{doc_id} {section_path}")
+    if row:
+        probe += " " + _strip_accents(" ".join(str(v) for v in row.values() if v))
+
+    keyword_rules: tuple[tuple[tuple[str, ...], CategoriaDominio], ...] = (
+        (("arcano", "arcane", "kirin tor"), "magia_arcana"),
+        (("luz_sagrada", "luz sagrada"), "luz_sagrada"),
+        (("elune", "lunar", "estelar"), "elune"),
+        (("nigromancia", "necrot", "plaga"), "nigromancia"),
+        (("sombra", "shadow", "vacio"), "sombras"),
+        (("chi", "monje"), "chi"),
+        (("elemental", "chaman"), "elemental"),
+        (("naturaleza", "druida"), "naturaleza"),
+        (("heroic", "heroica"), "aptitudes_heroicas"),
+        (("rasgo",), "rasgos"),
+        (("profesion", "artesano"), "profesiones"),
+        (("armadura", "escudo", "arma", "municion", "equipo"), "equipo"),
+        (("skill", "habilidad"), "habilidades"),
+        (("raza", "linaje"), "razas_linajes"),
+        (("atributo", "talento"), "atributos_talentos"),
+        (("mascota", "invocacion", "esbirro"), "mascotas_invocaciones"),
+        (("herida", "sanacion", "estado"), "estados_heridas"),
+        (("progresion", "experiencia"), "progresion"),
+        (("combate", "iniciativa", "defensa"), "combate"),
+        (("recurso", "sistema", "regla"), "reglas_sistema"),
+    )
+
+    for keywords, cat in keyword_rules:
+        if any(kw in probe for kw in keywords):
+            return cat
+
+    return "general"
+
+
+def infer_nivel_rango(
+    *,
+    section_path: str = "",
+    text: str = "",
+    row: Mapping[str, str] | None = None,
+) -> str:
+    """Infer nivel_rango from CSV row fields or Markdown heading/text with 'general' fallback."""
+    if row:
+        for col in ("Tipo de hechizo", "Niveles", "Nivel", "Rango", "Tipo"):
+            val = row.get(col)
+            if val and val.strip() and val.strip() != "-":
+                return val.strip()
+
+    for source in (section_path, text):
+        if source:
+            match = NIVEL_RANGO_RE.search(source)
+            if match:
+                return match.group(1).strip()
+
+    return "general"
+
+
+def format_fuente(filename: str, section_or_row: str) -> str:
+    """Build traceable source reference '{filename} :: {section_or_row}'."""
+    clean_file = filename.strip()
+    clean_ref = section_or_row.strip() or "General"
+    return f"{clean_file} :: {clean_ref}"
+
+
+def build_validated_payload(
+    *,
+    doc_id: str,
+    tipo: TipoContenido,
+    categoria: CategoriaDominio,
+    nivel_rango: str,
+    fuente: str,
+) -> ChunkPayload:
+    """Construct and validate a ChunkPayload against the 5-field metadata contract."""
+    resolved_categoria: CategoriaDominio = categoria if categoria in VALID_CATEGORIAS else "general"
+    return ChunkPayload(
+        doc_id=doc_id,
+        tipo=tipo,
+        categoria=resolved_categoria,
+        nivel_rango=nivel_rango,
+        fuente=fuente,
+    )

@@ -11,10 +11,10 @@ from tests.conftest import DeterministicFakeLLMClient, FakeHybridRetriever
 
 
 @pytest.mark.asyncio
-async def test_mandatory_qdrant_retrieval_before_llm_and_source_citations(
+async def test_mandatory_qdrant_retrieval_before_llm_and_no_visible_sources(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """US1: Valid rules query MUST query Qdrant before invoking LLM and append 'Fuentes del manual:'."""
+    """US1: Valid rules query MUST query Qdrant before invoking LLM and respond grounded without exposing sources."""
     call_order: list[str] = []
 
     class OrderTrackingRetriever(FakeHybridRetriever):
@@ -44,8 +44,9 @@ async def test_mandatory_qdrant_retrieval_before_llm_and_source_citations(
     assert state["llm_invoked"] is True
     assert state["max_score"] == pytest.approx(0.032)
     assert state["sources"] == ["gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos"]
-    assert "Fuentes del manual:" in state["response"]
-    assert "- gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos" in state["response"]
+    assert state["response"] == "La iniciativa se calcula lanzando 1d10 y sumando el modificador de Agilidad."
+    assert "Fuentes del manual:" not in state["response"]
+    assert "- gu_a_oficial_de_combate_v1_0.md" not in state["response"]
     assert "[CONTEXTO DEL MANUAL]" in llm.calls[0]["user_prompt"]
 
 
@@ -82,7 +83,7 @@ async def test_ambiguous_query_anti_contamination_prompt_and_deterministic_sourc
     llm = DeterministicFakeLLMClient(
         canned_response=(
             "Según el manual, Bola de Fuego es de Rango 2, cuesta 15 de maná e inflige 2d6 de daño de fuego "
-            "sin usar componentes materiales.\n\nFuentes del manual:\n- cita_antigua_reemplazada"
+            "sin usar componentes materiales."
         )
     )
     workflow = AgentWorkflow(retriever=retriever, llm_client=llm, score_threshold=0.015)
@@ -100,9 +101,9 @@ async def test_ambiguous_query_anti_contamination_prompt_and_deterministic_sourc
     assert "Pathfinder" in system_prompt_sent
     assert "World of Warcraft" in system_prompt_sent
     assert "EXCLUSIVAMENTE" in system_prompt_sent
-    assert state["response"].endswith(
-        "Fuentes del manual:\n- grimorio_de_hechizos_v1_0.md :: Hechizos de Fuego"
-    )
+    assert "mentor" in system_prompt_sent.lower()
+    assert state["response"].endswith("sin usar componentes materiales.")
+    assert "Fuentes del manual:" not in state["response"]
     assert "cita_antigua_reemplazada" not in state["response"]
 
 
@@ -204,10 +205,10 @@ async def test_out_of_domain_and_help_cutoffs_skip_qdrant_and_llm() -> None:
     assert len(llm.calls) == 0
 
 @pytest.mark.asyncio
-async def test_slow_llm_returns_degraded_fallback_with_sources_within_budget(
+async def test_slow_llm_returns_degraded_fallback_within_budget(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """agent-query-timeout-cpu: a slow LLM yields a deterministic fallback with readable titles, literal text notice, and sources."""
+    """agent-query-timeout-cpu: a slow LLM yields a deterministic fallback with readable titles, literal text notice, and no visible sources."""
     enriched_chunk = SearchResult(
         chunk_id="chunk-karma-1",
         text=(
@@ -240,7 +241,7 @@ async def test_slow_llm_returns_degraded_fallback_with_sources_within_budget(
     assert "### 1. Iniciativa y Orden de Turnos" in state["response"]
     assert "[Fuente:" not in state["response"]
     assert "El Karma mide la resonancia espiritual" in state["response"]
-    assert "Fuentes del manual:" in state["response"]
+    assert "Fuentes del manual:" not in state["response"]
     assert state["sources"]
 
 

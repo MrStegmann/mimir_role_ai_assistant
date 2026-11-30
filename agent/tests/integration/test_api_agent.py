@@ -102,7 +102,7 @@ async def test_lifespan_single_load_and_non_blocking_health_during_slow_inferenc
             assert query_resp.status_code == 200
             qdata = query_resp.json()
             assert qdata["llm_invoked"] is True
-            assert "Fuentes del manual:" in qdata["response"]
+            assert "Fuentes del manual:" not in qdata["response"]
 
     # After lifespan exit, resources were cleaned up and model was loaded only once
     assert load_count == 1

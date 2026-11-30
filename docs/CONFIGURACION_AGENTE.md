@@ -146,7 +146,7 @@ flowchart TD
     V -->|"intent == out_of_domain"| O["fixed_out_of_domain_response<br/>decision = out_of_domain_cutoff<br/>llm_invoked = False"]
     V -->|"intent in (rules_query, character_creation)"| R["retrieve_from_qdrant<br/>HybridRetriever.search(top_k)"]
 
-    R --> E["evaluate_threshold<br/>Filtra doc.score >= score_threshold (0.015)<br/>Extrae fuentes únicas"]
+    R --> E["evaluate_threshold<br/>Filtra doc.score >= score_threshold (0.015)<br/>Extrae fuentes únicas (uso interno; no se exponen al jugador)"]
 
     E -->|"valid_docs vacío<br/>(y no es acción pura de ficha)"| N["fixed_no_data_response<br/>decision = no_data_cutoff<br/>llm_invoked = False"]
     E -->|"valid_docs >= 1<br/>O acción pura de ficha"| G["generate_response"]
@@ -160,7 +160,7 @@ flowchart TD
         G4 -->|"Timeout en cola (>60s)"| G_BUSY["decision = system_busy<br/>llm_invoked = False"]
         G4 -->|"Slot adquirido"| G5["llm_client.generate()<br/>con timeout (90s + 10s)"]
         G5 -->|"Timeout de generación"| G_FALLBACK["decision = llm_timeout_fallback<br/>Extractos top-2 + Fuentes"]
-        G5 -->|"Éxito"| G_OK["decision = llm_generated<br/>Anexa resumen de ficha (si aplica)<br/>Garantiza bloque 'Fuentes del manual:'"]
+        G5 -->|"Éxito"| G_OK["decision = llm_generated<br/>Anexa resumen de ficha (si aplica)<br/>Entrega respuesta limpia sin fuentes visibles"]
     end
 
     H --> END((END))
@@ -259,22 +259,18 @@ Todo punto en Qdrant incluye un `ChunkPayload` validado con `extra="forbid"`:
 ### 7.2. Ejecución Determinista ([`chat_model.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/llm/chat_model.py))
 - [`LocalLLMClient`](file:///d:/Github/DMAI/agent/src/dmai_agent/llm/chat_model.py#L29-L101) envuelve un pipeline `text-generation` de Transformers en `HuggingFacePipeline` y `ChatHuggingFace` con:
   - `do_sample=False`, `temperature=None`, `top_p=None` (decodificación greedy 100% determinista).
-  - `max_new_tokens=settings.llm_max_new_tokens` (`256`).
+  - `max_new_tokens=settings.llm_max_new_tokens` (`512`).
   - `max_time=settings.llm_generation_timeout_seconds` (`90.0` s).
-- **Fallback por Timeout**: Si la generación supera `llm_generation_timeout_seconds + 10.0` en `AgentWorkflow`, el agente no falla con error 500, sino que devuelve una respuesta degradada determinista (`decision = "llm_timeout_fallback"`) que incluye un aviso indicando que se muestra el texto literal del manual por tiempo de generación, los extractos limpios de los 2 fragmentos más relevantes formateados con títulos legibles y el bloque de fuentes citadas.
+- **Fallback por Timeout**: Si la generación supera `llm_generation_timeout_seconds + 10.0` en `AgentWorkflow`, el agente no falla con error 500, sino que devuelve una respuesta degradada determinista (`decision = "llm_timeout_fallback"`) que incluye un aviso indicando que se muestra el texto literal del manual por tiempo de generación, los extractos limpios de los 2 fragmentos más relevantes formateados con títulos legibles y **sin bloques de fuentes visibles al jugador**.
 
-### 7.3. Prompt Anti-Contaminación y Citas Deterministas ([`prompts.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/prompts.py))
+### 7.3. Prompt Anti-Contaminación, Persona de Mentor y Citas Internas ([`prompts.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/prompts.py))
 - **`ANTI_CONTAMINATION_SYSTEM_PROMPT`**: Prohíbe explícitamente inventar reglas o usar conocimientos de D&D 5e/3.5, Pathfinder o World of Warcraft, obligando a responder exclusivamente con `[CONTEXTO DEL MANUAL]`.
 - **Estructura del User Prompt (`build_user_context_prompt`)**:
   1. `[CONTEXTO DEL MANUAL]`: Fragmentos numerados con sus metadatos (`Fuente`, `Tipo`, `Categoría`, `Nivel/Rango`), truncados según `RAG_CONTEXT_MAX_CHARS` (`3000`).
   2. `[ESTADO ACTUAL DE LA FICHA DE PERSONAJE]`: Solo se inyecta cuando `intent == "character_creation"`.
   3. `[HISTORIAL RECIENTE DE LA SESIÓN]`: Últimos turnos recuperados de MongoDB.
   4. `[CONSULTA DEL JUGADOR]`: Pregunta actual.
-- **Citas Obligatorias (`ensure_sources_appended`)**: Antes de entregar cualquier respuesta generada por el LLM, el código garantiza de forma programática que termine con el bloque:
-  ```markdown
-  Fuentes del manual:
-  - archivo.md :: Sección
-  ```
+- **Citas Internas / Fuente Invisible al Jugador**: Las fuentes (`sources`) se extraen de los metadatos de los fragmentos recuperados y se persisten para trazabilidad interna (logs estructurados, estado del grafo, `ChatDebugMetadata` del Backoffice), pero **nunca se anexan a la respuesta final visible al jugador**. La respuesta entregada al usuario es el texto generado limpio (o el fallback con aviso), manteniendo la experiencia de un Dungeon Master real sin citar bibliografía.
 
 ---
 
@@ -342,7 +338,7 @@ Protegidos mediante la dependencia [`get_current_admin`](file:///d:/Github/DMAI/
   - `DELETE /admin/documents/{doc_id}`: Elimina los puntos de Qdrant, el registro en MongoDB y el archivo físico en `docs/manual`.
 - **Chat de Pruebas con Inspector RAG y Telemetría de Latencia ([`admin_chat.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/api/admin_chat.py), [`ChatPage.tsx`](file:///d:/Github/DMAI/backoffice/src/pages/ChatPage.tsx))**:
   - `GET /admin/sessions`, `POST /admin/sessions`, `PATCH /admin/sessions/{session_id}`, `DELETE /admin/sessions/{session_id}`, `GET /admin/sessions/{session_id}/messages`.
-  - `POST /admin/sessions/{session_id}/chat`: Ejecuta `workflow.ainvoke(session_key=f"admin:{session_id}", query=...)` y adjunta `ChatDebugMetadata` con todos los campos de `"agent_query"` (`intent`, `decision`, `guardrail_triggered`, `llm_invoked`, `max_score`, `retrieval_scores`, `latency_ms`, `queue_wait_ms`, `generation_ms`, ratios de consumo frente a `90.0` s / `60.0` s, `timeout_risk`, fuentes y chunks recuperados), mostrando alertas visuales en el Backoffice cuando el ajuste de `RAG_TOP_K` o `LLM_MAX_NEW_TOKENS` acerca peligrosamente la generación al timeout.
+  - `POST /admin/sessions/{session_id}/chat`: Ejecuta `workflow.ainvoke(session_key=f"admin:{session_id}", query=...)` y adjunta `ChatDebugMetadata` con todos los campos de `"agent_query"` (`intent`, `decision`, `guardrail_triggered`, `llm_invoked`, `max_score`, `retrieval_scores`, `latency_ms`, `queue_wait_ms`, `generation_ms`, ratios de consumo frente a `90.0` s / `60.0` s, `timeout_risk`, fuentes y chunks recuperados), mostrando alertas visuales en el Backoffice cuando el ajuste de `RAG_TOP_K` o `LLM_MAX_NEW_TOKENS` acerca peligrosamente la generación al timeout; las fuentes visibles al jugador **no** se incluyen en la respuesta final (uso interno de metadatos de debug).
 
 ### 10.3. CLI de Ingesta y Verificación ([`ingest.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/ingest.py))
 El paquete incluye una herramienta CLI para indexar el directorio `docs/manual` completo o probar búsquedas híbridas desde terminal:

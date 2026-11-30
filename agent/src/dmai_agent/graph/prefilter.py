@@ -15,7 +15,7 @@ OUT_OF_DOMAIN_MESSAGE = (
 HELP_TEMPLATE = (
     "¡Hola! Soy el asistente oficial de reglas y creación de personajes del manual.\n"
     "Puedo ayudarte a:\n"
-    "1. Resolver dudas sobre reglas, combate, magia, razas, rasgos, profesiones y aptitudes heroicas citando la fuente exacta del manual.\n"
+    "1. Resolver dudas sobre reglas, combate, magia, razas, rasgos, profesiones y aptitudes heroicas.\n"
     "2. Guiarte paso a paso en la creación o modificación de tu ficha de personaje en cualquier orden (raza/linaje, atributos, talentos, rasgos, profesión, hechizos y aptitudes heroicas)."
 )
 PERSISTENCE_UNAVAILABLE_SUFFIX = (

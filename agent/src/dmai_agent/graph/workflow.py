@@ -22,7 +22,6 @@ from dmai_agent.graph.prefilter import (
 from dmai_agent.graph.prompts import (
     ANTI_CONTAMINATION_SYSTEM_PROMPT,
     build_user_context_prompt,
-    ensure_sources_appended,
     extract_unique_sources,
 )
 from dmai_agent.graph.state import AgentGraphState
@@ -340,7 +339,7 @@ class AgentWorkflow:
         return title, cleaned_body
 
     @classmethod
-    def _build_timeout_fallback(cls, docs: list[Any], sources: list[str]) -> str:
+    def _build_timeout_fallback(cls, docs: list[Any]) -> str:
         """Deterministic degraded answer: formatted top-2 manual excerpts with readable titles and timeout notice."""
         top_docs = docs[:2]
         extracted = [
@@ -369,7 +368,7 @@ class AgentWorkflow:
             "correspondiente a los fragmentos más relevantes:"
         )
         body = f"{notice}\n\n{excerpts_section}" if excerpts_section else notice
-        return ensure_sources_appended(body, sources)
+        return body
 
     async def _node_generate_response(self, state: AgentGraphState) -> dict[str, Any]:
         session_key = state.get("session_key", "admin:default")
@@ -464,7 +463,7 @@ class AgentWorkflow:
             )
             return {
                 "decision": "llm_timeout_fallback",
-                "response": self._build_timeout_fallback(prompt_docs, sources),
+                "response": self._build_timeout_fallback(prompt_docs),
                 "llm_invoked": True,
                 "sources": sources,
                 "character_sheet": current_sheet,
@@ -490,7 +489,7 @@ class AgentWorkflow:
             combined_output = raw_llm_output.strip()
             next_step = compute_next_suggested_step(current_sheet) if current_sheet is not None else None
 
-        final_response = ensure_sources_appended(combined_output, sources)
+        final_response = combined_output.strip()
 
         return {
             "decision": "llm_generated",

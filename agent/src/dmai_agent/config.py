@@ -50,7 +50,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CHUNK_MAX_CHARS", "chunk_max_chars"),
     )
     rag_top_k: int = Field(
-        default=3,
+        default=5,
         ge=1,
         validation_alias=AliasChoices("RAG_TOP_K", "rag_top_k"),
     )
@@ -93,7 +93,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("LLM_DEVICE", "llm_device"),
     )
     llm_max_new_tokens: int = Field(
-        default=256,
+        default=512,
         ge=32,
         validation_alias=AliasChoices("LLM_MAX_NEW_TOKENS", "llm_max_new_tokens"),
     )

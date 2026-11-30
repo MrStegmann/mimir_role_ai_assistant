@@ -80,7 +80,13 @@ class Settings(BaseSettings):
     )
 
     # Local LLM Inference (Sprint 2)
-    llm_model_id: Literal["Qwen/Qwen2.5-0.5B-Instruct"] = Field(
+
+    llm_model_id: Literal[
+    "Qwen/Qwen2.5-0.5B-Instruct",
+    "Qwen/Qwen2.5-1.5B-Instruct",
+    "Qwen/Qwen2.5-3B-Instruct",
+    "Qwen/Qwen2.5-7B-Instruct",
+]= Field(
         default="Qwen/Qwen2.5-0.5B-Instruct",
         validation_alias=AliasChoices("LLM_MODEL_ID", "llm_model_id"),
     )

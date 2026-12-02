@@ -156,9 +156,9 @@ function MessageDebugPanel({ message }: { message: AdminChatMessage }) {
                     : "Aviso: La consulta consume más del 70% del presupuesto de timeout"}
                 </p>
                 <p className="mt-0.5 text-[11px] opacity-90">
-                  Revisa si un aumento en <code>LLM_MAX_NEW_TOKENS</code>, <code>RAG_TOP_K</code> o{" "}
+                  Revisa si un aumento en <code>RAG_TOP_K</code> o{" "}
                   <code>RAG_CONTEXT_MAX_CHARS</code> está acercando peligrosamente el turno a{" "}
-                  <code>LLM_GENERATION_TIMEOUT_SECONDS</code> ({(genBudgetMs / 1000).toFixed(1)} s) o{" "}
+                  <code>OLLAMA_TIMEOUT_SECONDS</code> ({(genBudgetMs / 1000).toFixed(1)} s) o{" "}
                   <code>INFERENCE_QUEUE_TIMEOUT_SECONDS</code> ({(queueBudgetMs / 1000).toFixed(1)} s).
                 </p>
               </div>

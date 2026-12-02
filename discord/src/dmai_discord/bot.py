@@ -1,17 +1,21 @@
-"""Discord bot client with /asistente private thread command, DM and thread guards, queue, and splitter."""
+"""Discord bot client with /asistente private threads, DM/thread guards, isolated history, Ollama client, queue, and splitter."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 from loguru import logger
 
-from dmai_discord.agent_client import AgentClient, AgentClientError
 from dmai_discord.auth import check_player_authorization
 from dmai_discord.config import DiscordBotSettings
+from dmai_discord.history_store import SessionHistoryStore
+from dmai_discord.ollama_client import (
+    OllamaClient,
+    OllamaClientError,
+    OllamaEmptyResponseError,
+)
 from dmai_discord.rate_limiter import UserRateLimiter
 from dmai_discord.session_queue import SessionQueueManager
 from dmai_discord.splitter import split_discord_message
@@ -42,15 +46,17 @@ def create_discord_intents() -> discord.Intents:
 
 
 class DMAIDiscordBot(commands.Bot):
-    """DMAI Discord Bot integrating security guards, private thread persistence, FIFO queue, and splitter."""
+    """DMAI Discord Bot integrating security guards, private thread persistence, isolated history, Ollama, queue, and splitter."""
 
     def __init__(
         self,
         settings: DiscordBotSettings,
-        agent_client: AgentClient,
+        ollama_client: OllamaClient,
         thread_store: ThreadSessionStore,
+        history_store: SessionHistoryStore,
         session_queue: SessionQueueManager | None = None,
         rate_limiter: UserRateLimiter | None = None,
+        mongo_client: Any | None = None,
     ) -> None:
         super().__init__(
             command_prefix=commands.when_mentioned,
@@ -58,12 +64,14 @@ class DMAIDiscordBot(commands.Bot):
             help_command=None,
         )
         self.settings = settings
-        self.agent_client = agent_client
+        self.ollama_client = ollama_client
         self.thread_store = thread_store
+        self.history_store = history_store
         self.session_queue = session_queue or SessionQueueManager()
         self.rate_limiter = rate_limiter or UserRateLimiter(
             cooldown_seconds=settings.user_cooldown_seconds
         )
+        self._mongo_client = mongo_client
         self._register_slash_commands()
 
     def _register_slash_commands(self) -> None:
@@ -77,8 +85,9 @@ class DMAIDiscordBot(commands.Bot):
             await self.handle_asistente_command(interaction)
 
     async def setup_hook(self) -> None:
-        """Initialize MongoDB thread indexes and sync application commands to GUILD_ID."""
+        """Initialize MongoDB thread/history indexes and sync application commands to GUILD_ID."""
         await self.thread_store.ensure_indexes()
+        await self.history_store.ensure_indexes()
         guild_obj = discord.Object(id=self.settings.guild_id)
         self.tree.copy_global_to(guild=guild_obj)
         await self.tree.sync(guild=guild_obj)
@@ -90,6 +99,16 @@ class DMAIDiscordBot(commands.Bot):
         """Log bot readiness when connected to Discord gateway."""
         user_tag = f"{self.user} (ID: {self.user.id})" if self.user else "desconocido"
         logger.info(f"Bot DMAI conectado en Discord como {user_tag}")
+
+    def close_resources(self) -> None:
+        """Close shared or store-owned MongoDB clients cleanly."""
+        self.thread_store.close()
+        self.history_store.close()
+        if self._mongo_client is not None:
+            try:
+                self._mongo_client.close()
+            except Exception:
+                pass
 
     def _resolve_authorized_guild(self) -> Any | None:
         """Return the configured Guild object from cache."""
@@ -241,7 +260,7 @@ class DMAIDiscordBot(commands.Bot):
         )
 
     async def _handle_thread_message(self, message: Any, content: str) -> None:
-        """Enforce private thread ownership and active role before dispatching to api-agent."""
+        """Enforce private thread ownership and active role before dispatching to local Ollama."""
         channel = message.channel
         if getattr(channel, "parent_id", None) != self.settings.specialized_channel_id:
             return
@@ -252,7 +271,7 @@ class DMAIDiscordBot(commands.Bot):
             return
 
         if message.author.id != thread_session.owner_user_id:
-            # Non-owner (including moderators/other users): ignore silently without calling api-agent
+            # Non-owner (including moderators/other users): ignore silently without calling Ollama
             return
 
         if not content:
@@ -283,7 +302,7 @@ class DMAIDiscordBot(commands.Bot):
         query_text: str,
         user_id: int | None = None,
     ) -> None:
-        """Check per-user rate limit, serialize queries per session_key, show typing() during inference, split and send response."""
+        """Check rate limit, serialize per session_key, load isolated history, call Ollama under typing(), persist exchange, and split response."""
         if user_id is not None and self.rate_limiter is not None:
             rl_result = self.rate_limiter.check_and_register(user_id)
             if not rl_result.allowed:
@@ -293,13 +312,50 @@ class DMAIDiscordBot(commands.Bot):
                 return
 
         async with self.session_queue.session_lock(session_key):
+            history = await self.history_store.get_recent_messages(
+                session_key=session_key,
+                limit=self.settings.session_history_window,
+            )
+
+            guarded_sources: list[str] = []
             try:
                 async with channel.typing():
-                    agent_response = await self.agent_client.query(
-                        session_key=session_key,
-                        query_text=query_text,
-                    )
-            except AgentClientError as exc:
+                    context_api_url = getattr(self.settings, "rag_context_api_url", None)
+                    if context_api_url and hasattr(self.ollama_client, "fetch_guarded_context"):
+                        guarded = await self.ollama_client.fetch_guarded_context(
+                            context_api_url=context_api_url,
+                            session_key=session_key,
+                            query=query_text,
+                        )
+                        if not guarded.allow_llm:
+                            cutoff_text = (guarded.cutoff_message or "").strip()
+                            if cutoff_text:
+                                await self.history_store.append_exchange(
+                                    session_key=session_key,
+                                    user_content=query_text,
+                                    assistant_content=cutoff_text,
+                                )
+                                for chunk in split_discord_message(
+                                    cutoff_text,
+                                    max_len=self.settings.discord_max_message_len,
+                                ):
+                                    await channel.send(chunk)
+                            return
+
+                        guarded_sources = list(guarded.sources or [])
+                        ollama_response = await self.ollama_client.chat(
+                            session_key=session_key,
+                            user_message=guarded.user_prompt or query_text,
+                            history=(),
+                            system_prompt_override=guarded.system_prompt,
+                        )
+                    else:
+                        ollama_response = await self.ollama_client.chat(
+                            session_key=session_key,
+                            user_message=query_text,
+                            history=history,
+                        )
+            except OllamaClientError as exc:
                 await channel.send(exc.user_message)
                 return
             except Exception as exc:
@@ -311,9 +367,20 @@ class DMAIDiscordBot(commands.Bot):
                 )
                 return
 
-            response_text = (agent_response.response or "").strip()
+            response_text = (ollama_response.message.content or "").strip()
             if not response_text:
-                response_text = "No se obtuvo respuesta del asistente."
+                await channel.send(OllamaEmptyResponseError().user_message)
+                return
+
+            if guarded_sources and "Fuentes del manual:" not in response_text:
+                sources_lines = "\n".join(f"- {src}" for src in guarded_sources)
+                response_text = f"{response_text}\n\nFuentes del manual:\n{sources_lines}"
+
+            await self.history_store.append_exchange(
+                session_key=session_key,
+                user_content=query_text,
+                assistant_content=response_text,
+            )
 
             chunks = split_discord_message(
                 response_text,

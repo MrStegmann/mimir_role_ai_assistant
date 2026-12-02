@@ -1,28 +1,34 @@
-# Contracts: Agente Conversacional con Guardrails y Creación Guiada
+# Contracts: Agente Conversacional con Guardrails, RAG para Ollama y Creación Guiada
 
-**Feature**: `002-rag-agent-guardrails` | **Date**: 2026-11-27
+**Feature**: `002-rag-agent-guardrails` | **Date**: 2026-12-02
 
 ## 1. Endpoints HTTP FastAPI (`api-agent`)
 
-Todos los endpoints tratan a los usuarios bajo un **único perfil uniforme de jugador**, sin rutas, parámetros ni comandos de Máster (Principio II, FR-012).
+Todos los endpoints operan bajo un **único perfil uniforme de jugador**, sin rutas, parámetros ni comandos de Máster (Principio II, FR-013).
 
 ### `GET /health`
-- **Propósito**: Comprobación de disponibilidad no bloqueante (debe responder en `< 500 ms` tanto durante el calentamiento en segundo plano como durante una inferencia LLM en curso, SC-005).
+- **Propósito**: Comprobación de disponibilidad no bloqueante (`< 500 ms` incluso durante inferencias activas hacia Ollama, FR-003, SC-006).
 - **Response `200 OK`** (`HealthResponse`):
   ```json
   {
     "status": "ok",
     "model_loaded": true,
-    "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
-    "quantization_active": "fp32",
+    "model_id": "<OLLAMA_MODEL>",
+    "quantization_active": "ollama",
     "qdrant_connected": true,
-    "mongodb_connected": true
+    "mongodb_connected": true,
+    "components": {
+      "model": { "status": "healthy", "reason": "ok" },
+      "storage": { "status": "healthy", "reason": "ok" },
+      "database": { "status": "healthy", "reason": "ok" },
+      "vector": { "status": "healthy", "reason": "ok" }
+    }
   }
   ```
-- Mientras `DeferredLocalLLMClient` completa la carga inicial en segundo plano (`model_loaded: false`) o si MongoDB/Qdrant no responden temporalmente por URI, `status` es `"degraded"`. Si solo MongoDB falla, el servicio sigue respondiendo consultas de reglas en modo *stateless*.
+- Si Ollama (`OLLAMA_BASE_URL`), Qdrant (`QDRANT_URI`) o MongoDB (`MONGO_URI`) no responden dentro de `HEALTH_COMPONENT_TIMEOUT_SECONDS`, el componente afectado reporta `"unhealthy"` sin exponer URIs ni credenciales.
 
 ### `POST /agent/query`
-- **Propósito**: Procesar una consulta de reglas o turno de creación guiada de personaje a través del grafo determinista *Tool-First*.
+- **Propósito**: Ejecutar el flujo completo de chat RAG + guardrails invocando a **Ollama** (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`) desde `api-agent` (Modo A de FR-001).
 - **Request Body** (`AgentQueryRequest`):
   ```json
   {
@@ -34,12 +40,10 @@ Todos los endpoints tratan a los usuarios bajo un **único perfil uniforme de ju
   ```json
   {
     "session_key": "discord:thread:smoke-1",
-    "response": "...\n\nFuentes del manual:\n- gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos",
+    "response": "...\n\nFuentes del manual:\n- guia_combate.md :: 1. Iniciativa",
     "intent": "rules_query",
     "decision": "llm_generated",
-    "sources": [
-      "gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos"
-    ],
+    "sources": ["guia_combate.md :: 1. Iniciativa"],
     "max_score": 0.032,
     "llm_invoked": true,
     "persistence_available": true,
@@ -47,68 +51,70 @@ Todos los endpoints tratan a los usuarios bajo un **único perfil uniforme de ju
     "next_suggested_step": null
   }
   ```
-- **Error Responses**:
-  - `422 Unprocessable Entity`: `session_key` inválido o `query` vacía.
+- **Comportamiento por intención**:
+  - Saludo puro (`intent="greeting"`): invoca a Ollama sin Qdrant para responder con naturalidad (`decision="greeting_llm"`, `llm_invoked=true`).
+  - Fuera de dominio (`intent="out_of_domain"`): no invoca a Ollama y devuelve el rechazo estricto (`decision="out_of_domain_cutoff"`, `llm_invoked=false`).
+  - Consulta informativa sin respaldo en Qdrant ni MongoDB: no invoca a Ollama y devuelve `"No tengo datos sobre esa consulta en el manual"` (`decision="no_data_cutoff"`, `llm_invoked=false`).
+  - Consulta con respaldo en Qdrant/MongoDB: invoca a Ollama con el contexto validado, prohibiendo rellenar vacíos y garantizando citas (`decision="llm_generated"`, `llm_invoked=true`).
+- **Error Responses**: `422 Unprocessable Entity` si `session_key` es inválido o `query` está vacía.
+
+### `POST /agent/context`
+- **Propósito**: Exponer la recuperación validada de Qdrant/MongoDB y la evaluación de guardrails para consumidores directos de Ollama como `discord-bot` (Modo B de FR-001).
+- **Request Body** (`AgentQueryRequest`): `{ "session_key": "...", "query": "..." }`
+- **Response `200 OK`** (`GuardedContextResponse`):
+  ```json
+  {
+    "session_key": "discord:thread:smoke-1",
+    "intent": "rules_query",
+    "decision": "ready_for_ollama",
+    "allow_llm": true,
+    "cutoff_message": null,
+    "system_prompt": "...",
+    "user_prompt": "[CONTEXTO DEL MANUAL]\n...",
+    "sources": ["guia_combate.md :: 1. Iniciativa"],
+    "max_score": 0.032,
+    "persistence_available": true,
+    "character_sheet": null,
+    "next_suggested_step": null
+  }
+  ```
+- Cuando `allow_llm` es `false` (`out_of_domain_cutoff`, `no_data_cutoff` o `sheet_action`), el consumidor **no debe invocar a Ollama** y debe devolver `cutoff_message` directamente.
 
 ### `GET /agent/sessions/{session_key}/character`
-- **Propósito**: Recuperar el estado actual de la ficha activa de personaje y el siguiente paso sugerido para una sesión desde MongoDB conectado por URI (solo lectura, sin LLM).
-- **Response `200 OK`**: `CharacterSheetResponse` (`session_key`, `character_sheet`, `next_suggested_step`, `persistence_available`).
-- **Response `404 Not Found`**: Si MongoDB está disponible (`persistence_available=True`) pero no existe ficha activa para `session_key`.
-- **Response `503 Service Unavailable`**: Si MongoDB no responde temporalmente (`persistence_available=False`), devolviendo un mensaje controlado sin exponer detalles internos de `MONGO_URI`.
-- **Response `422 Unprocessable Entity`**: Si `session_key` no cumple el patrón de origen permitido.
+- **Propósito**: Recuperar la ficha activa 1:1 y el siguiente paso sugerido desde MongoDB (solo lectura, sin LLM).
+- **Responses**: `200 OK` (`CharacterSheetResponse`), `404 Not Found` (sin ficha activa), `503 Service Unavailable` (MongoDB no disponible), `422 Unprocessable Entity` (`session_key` inválido).
 
 ---
 
-## 2. Plantillas Fijas Deterministas (Sin Invocación de LLM)
+## 2. Plantillas y Reglas de Guardrails
 
-1. **Ausencia de Datos / Umbral no alcanzado (`no_data_cutoff`)**:
-   - Mensaje exacto requerido por FR-005 / US2-AS1:
+1. **Saludo puro (`greeting`)**:
+   - **Sin plantilla rígida**: Se delega a Ollama con `GREETING_SYSTEM_PROMPT` para responder con naturalidad y cercanía (FR-005).
+2. **Saludo + Fuera de dominio (`mixed_greeting=True`, `intent="out_of_domain"`)**:
+   - Saludo breve y natural seguido del rechazo de alcance sin responder nunca al tema externo (US2-AS2).
+3. **Ausencia de Datos / Umbral no alcanzado (`no_data_cutoff`)**:
+   - Mensaje exacto sin invocar a Ollama (FR-007):
      `"No tengo datos sobre esa consulta en el manual"`
-2. **Consulta Fuera de Dominio / Sistema Externo (`out_of_domain_cutoff`)**:
-   - Plantilla fija indicando el alcance exclusivo:
-     `"Solo puedo responder preguntas sobre las reglas oficiales del manual de este sistema de rol y ayudarte a crear tu personaje."`
-3. **Saludo o Consulta de Capacidades (`help_template`)**:
-   - Plantilla fija de bienvenida y capacidades indicando que puede resolver dudas de reglas del manual (con citas) y guiar la creación paso a paso de un personaje en cualquier orden.
-4. **Aviso de Degradación de Persistencia (`persistence_available=False`)**:
-   - Sufijo claro añadido cuando MongoDB no responde (sin revelar nunca la `MONGO_URI`):
-     `"\n\n[Aviso: El almacenamiento temporal de sesiones y fichas no está disponible en este momento; esta respuesta se generó sin guardar tu historial ni cambios de personaje.]"`
+4. **Consulta Fuera de Dominio / Sistema Externo / Prompt Injection (`out_of_domain_cutoff`)**:
+   - Rechazo sin invocar a Ollama (FR-006):
+     `"Solo puedo responder preguntas sobre las reglas del manual almacenado y sobre tu sesión o ficha de personaje."`
+5. **Vacíos Parciales en Contexto Recuperado (FR-008)**:
+   - `ANTI_CONTAMINATION_SYSTEM_PROMPT` prohíbe usar conocimiento previo o rellenar vacíos y obliga a indicar explícitamente que no se dispone de la información faltante.
+6. **Aviso de Degradación de Persistencia (`persistence_available=False`)**:
+   - `"\n\n[Aviso: El almacenamiento temporal de sesiones y fichas no está disponible en este momento; esta respuesta se generó sin guardar tu historial ni cambios de personaje.]"`
 
 ---
 
 ## 3. Contratos Internos de Servicio (Python)
 
-### `LLMClient` / `DeferredLocalLLMClient` (Inferencia Determinista Serializada con `Qwen/Qwen2.5-0.5B-Instruct`)
-- `async def ensure_loaded(self) -> LLMClient`
-  - Inicializa una única vez `Qwen/Qwen2.5-0.5B-Instruct` en un hilo de trabajo bajo `asyncio.Lock` usando `dtype=` nativo.
-- `async def generate(self, system_prompt: str, user_prompt: str) -> str`
-  - Espera la carga única si aún está calentando, adquiere `asyncio.Lock` de inferencia y ejecuta el modelo mediante `asyncio.to_thread(...)` con `do_sample=False` y `max_new_tokens` configurable.
-- `def close(self) -> None`
-  - Libera referencias del modelo/tokenizador y limpia caché CUDA si aplica.
+### `OllamaLLMClient` (`agent/src/dmai_agent/llm/ollama_client.py`)
+- Carga `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS` y `OLLAMA_TEMPERATURE` exclusivamente desde `Settings` (`.env`, cero defaults para URL/modelo).
+- `async def generate(self, system_prompt: str, user_prompt: str) -> str`: invoca `POST ${OLLAMA_BASE_URL}/api/chat` con `model=OLLAMA_MODEL`, `stream=False` y `options={"temperature": temperature}` mediante `httpx.AsyncClient`.
+- `async def check_health(self) -> bool`: comprobación ligera no bloqueante contra Ollama.
+- `async def aclose(self) -> None`: cierra el pool `httpx.AsyncClient`.
 
-### `DomainPreFilter`
-- `def classify(self, query: str) -> Literal["greeting_help", "out_of_domain", "character_creation", "rules_query"]`
-  - Ejecución puramente determinista en `< 5 ms`.
+### `DomainPreFilter` (`agent/src/dmai_agent/graph/prefilter.py`)
+- `def classify_with_flags(self, query: str) -> tuple[IntentType, bool]`: clasifica en `< 5 ms` devolviendo `(intent, mixed_greeting)`.
 
-### `MongoPersistenceService` (Conexión siempre por `MONGO_URI`)
-- `async def ping(self) -> bool`
-- `async def ensure_indexes(self) -> bool`
-- `async def load_session_context(self, session_key: str, window: int) -> tuple[list[ConversationTurn], CharacterSheet | None, bool, bool]`
-  - Retorna `(recent_messages, active_character, pending_reset_confirmation, persistence_available)`.
-- `async def save_turn(self, session_key: str, user_query: str, assistant_response: str, sources: list[str], character_sheet: CharacterSheet | None, pending_reset_confirmation: bool) -> bool`
-- `async def archive_and_reset_character(self, session_key: str) -> CharacterSheet | None`
-
----
-
-## 4. Contrato de Trazabilidad (`loguru`)
-
-Cada ejecución del grafo DEBE emitir un evento estructurado (sin exponer URIs ni claves secretas) con:
-- `session_key`: identificador de sesión
-- `intent`: clasificación del pre-filtro
-- `decision`: `help_template` | `out_of_domain_cutoff` | `no_data_cutoff` | `llm_generated` | `sheet_action`
-- `evaluated_scores`: lista de *scores* evaluados en Qdrant
-- `max_score`: puntuación máxima (`None` si no se consultó Qdrant)
-- `score_threshold`: umbral aplicado
-- `sources`: lista de `fuente` citadas
-- `llm_invoked`: booleano
-- `persistence_available`: booleano
-- `latency_ms`: duración total del turno en milisegundos
+### `MongoPersistenceService` (`agent/src/dmai_agent/persistence/mongo_store.py`)
+- Conexión exclusiva por `MONGO_URI` y `MONGODB_DB`; todas las consultas filtran estrictamente por `session_key` (nunca accede a `users` ni a otras sesiones).

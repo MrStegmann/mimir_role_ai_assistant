@@ -1,31 +1,42 @@
-"""Anti-contamination system prompt, user context builder, and deterministic source citations."""
+"""Anti-contamination system prompts, greeting prompt, user context builder, and deterministic source citations."""
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from dmai_agent.persistence.schemas import CharacterSheet, ConversationTurn, compute_next_suggested_step
 from dmai_agent.rag.schemas import SearchResult
 
+OUT_OF_DOMAIN_MESSAGE = (
+    "Solo puedo responder preguntas sobre las reglas del manual almacenado y sobre tu sesión o ficha de personaje."
+)
+
+GREETING_SYSTEM_PROMPT = """Eres DM-AI, el asistente de rol del juego.
+El jugador acaba de saludarte. Responde siempre en español de forma natural, cercana y cordial (en 1 a 3 frases breves), ofreciéndote a ayudarle con las reglas del manual o con su ficha de personaje.
+No inventes reglas, datos del manual ni menciones sistemas de rol externos."""
+
 ANTI_CONTAMINATION_SYSTEM_PROMPT = """Eres DM-AI, un asistente Dungeon Máster con rol de mentor.
 Responde siempre en español con un tono claro, cercano y didáctico para un perfil uniforme de jugador.
 
-REGLAS OBLIGATORIAS DE CERO INVENCIÓN Y MENTORÍA:
-1. Usa EXCLUSIVAMENTE la información presente en [CONTEXTO DEL MANUAL], y cuando aplique, en [ESTADO ACTUAL DE LA FICHA DE PERSONAJE] e [HISTORIAL RECIENTE DE LA SESIÓN].
-2. Está PROHIBIDO usar conocimientos o reglas de D&D (5e/3.5), Pathfinder, World of Warcraft u otros sistemas externos.
-3. Si el contexto no incluye un dato (coste, requisito, tirada, duración, efecto o límite), dilo con claridad sin inventar cifras ni mecánicas.
+REGLAS OBLIGATORIAS DE CERO INVENCIÓN Y CERO RELLENO DE VACÍOS:
+1. Usa EXCLUSIVAMENTE la información presente en [CONTEXTO DEL MANUAL], y cuando aplique, en [ESTADO ACTUAL DE LA FICHA DE PERSONAJE], [DOCUMENTOS DISPONIBLES DEL MANUAL] e [HISTORIAL RECIENTE DE LA SESIÓN].
+2. Está ESTRICTAMENTE PROHIBIDO usar conocimiento previo del modelo o reglas de D&D (5e/3.5), Pathfinder, World of Warcraft u otros sistemas externos.
+3. NUNCA rellenes vacíos, detalles ausentes, cifras, costes, requisitos, duraciones, efectos ni límites que no aparezcan explícitamente en el contexto recuperado. Si falta cualquier información para responder parcial o totalmente, declara de forma explícita que no dispones de esa información en el manual o en los datos de la sesión.
 4. Al listar opciones (razas, linajes, atributos, talentos, rasgos, profesiones, hechizos o aptitudes heroicas), incluye ÚNICAMENTE las que aparezcan en el contexto y explica cada una en su propia viñeta sin mezclar reglas de distintos elementos o estados.
-5. NO muestres nunca al jugador qué fuentes, documentos o fragmentos has consultado. Responde siempre como si realmente fueras el Dungeon Master del juego.
-6. No truncas la respuesta final ni el contexto relevante: si el contexto se agota, resume lo que hay sin inventar y sin cortar información relevante.
+5. Cita siempre de forma clara la fuente del manual (`Fuente`) de los fragmentos utilizados.
+6. No truncas la respuesta final ni el contexto relevante: si el contexto se agota, resume únicamente lo que consta sin inventar nada.
 
 ESTRUCTURA DE RESPUESTA (SIN ENCABEZADOS VACÍOS NI VIÑETAS ANIDADAS):
 - **Respuesta directa**: Explica en 1 o 2 frases qué es el elemento o regla consultada y para qué sirve según el manual.
 - **Funcionamiento y condiciones**: Detalla requisitos, costes, efectos, límites o estados en viñetas cortas y claras, separando cada elemento en su propia viñeta.
 - **Aplicación y ficha**: Si hay ejemplo o caso de uso en el contexto, explícalo sin añadir datos nuevos. Solo cuando estés guiando creación o modificación de ficha o cuando el jugador pregunte por su personaje, relaciona la respuesta con [ESTADO ACTUAL DE LA FICHA DE PERSONAJE] y con el siguiente paso sugerido.
-- **Vacíos del manual**: Si falta algún detalle en los fragmentos recuperados, indica qué sí consta y qué no aparece en el manual."""
+- **Vacíos de información**: Si falta algún detalle solicitado, indica explícitamente qué sí consta y que no dispones de la información faltante."""
 
-# Nota: los helpers de fuentes (format_sources_block / ensure_sources_appended / extract_unique_sources)
-# se mantienen como utilería interna para observabilidad/debug, pero ya NO se anexan a la respuesta visible del jugador."""
+
+def build_mixed_greeting_out_of_domain_response() -> str:
+    """Build a brief cordial greeting followed by the strict out-of-domain cutoff without answering external topics."""
+    return f"¡Hola! {OUT_OF_DOMAIN_MESSAGE}"
+
 
 def extract_unique_sources(docs: Sequence[SearchResult]) -> list[str]:
     """Return deduplicated list of payload.fuente values preserving retrieval rank order."""
@@ -66,6 +77,22 @@ def ensure_sources_appended(response_text: str, sources: Sequence[str]) -> str:
     return f"{base_text}\n\n{block}"
 
 
+def build_greeting_user_prompt(
+    query: str,
+    history: Sequence[ConversationTurn] | None = None,
+) -> str:
+    """Build user prompt for a pure natural greeting delegated to Ollama without Qdrant."""
+    sections: list[str] = []
+    if history:
+        hist_lines = ["[HISTORIAL RECIENTE DE LA SESIÓN]"]
+        for turn in history[-4:]:
+            role_label = "Jugador" if turn.role == "user" else "Asistente"
+            hist_lines.append(f"{role_label}: {turn.content}")
+        sections.append("\n".join(hist_lines))
+    sections.append(f"[SALUDO DEL JUGADOR]\n{query.strip()}")
+    return "\n\n".join(sections)
+
+
 def build_user_context_prompt(
     query: str,
     valid_docs: Sequence[SearchResult],
@@ -73,16 +100,29 @@ def build_user_context_prompt(
     character_sheet: CharacterSheet | None = None,
     sheet_updates_summary: str | None = None,
     sheet_consultation_notes: Sequence[str] | None = None,
+    document_catalog: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
-    """Assemble the user prompt with [CONTEXTO DEL MANUAL], optional history, and active character sheet."""
+    """Assemble the user prompt with [CONTEXTO DEL MANUAL], optional authorized MongoDB context, and query."""
     sections: list[str] = []
 
-    manual_lines = ["[CONTEXTO DEL MANUAL]"]
-    for idx, doc in enumerate(valid_docs, start=1):
-        manual_lines.append(
-            f"--- Fragmento {idx} (Fuente: {doc.payload.fuente} | Tipo: {doc.payload.tipo} | Categoría: {doc.payload.categoria} | Nivel/Rango: {doc.payload.nivel_rango}) ---\n{doc.text}"
-        )
-    sections.append("\n\n".join(manual_lines))
+    if valid_docs:
+        manual_lines = ["[CONTEXTO DEL MANUAL]"]
+        for idx, doc in enumerate(valid_docs, start=1):
+            manual_lines.append(
+                f"--- Fragmento {idx} (Fuente: {doc.payload.fuente} | Tipo: {doc.payload.tipo} | Categoría: {doc.payload.categoria} | Nivel/Rango: {doc.payload.nivel_rango}) ---\n{doc.text}"
+            )
+        sections.append("\n\n".join(manual_lines))
+    else:
+        sections.append("[CONTEXTO DEL MANUAL]\n(Sin fragmentos adicionales recuperados de Qdrant para este turno.)")
+
+    if document_catalog:
+        catalog_lines = ["[DOCUMENTOS DISPONIBLES DEL MANUAL]"]
+        for entry in document_catalog:
+            parts = [f"{k}: {v}" for k, v in entry.items() if v]
+            if parts:
+                catalog_lines.append("- " + " | ".join(parts))
+        if len(catalog_lines) > 1:
+            sections.append("\n".join(catalog_lines))
 
     if character_sheet is not None:
         next_step = compute_next_suggested_step(character_sheet)

@@ -1,6 +1,6 @@
 # Configuración y Arquitectura del Agente DMAI (`dmai-agent`)
 
-Este documento detalla cómo está configurado, estructurado y orquestado el agente conversacional **DMAI** (`agent/src/dmai_agent`), incluyendo su grafo de decisión **Tool-First** en LangGraph, el motor de recuperación híbrida sobre **Qdrant**, la inferencia local determinista con **Hugging Face Transformers**, el sistema de persistencia en **MongoDB**, el control de concurrencia y su integración con el bot de **Discord** y el **Backoffice Web**.
+Este documento detalla cómo está configurado, estructurado y orquestado el agente conversacional **DMAI** (`agent/src/dmai_agent`), incluyendo su grafo de decisión **Tool-First** en LangGraph, el motor de recuperación híbrida sobre **Qdrant**, la inferencia local mediante **Ollama** (`OllamaLLMClient`), el sistema de persistencia en **MongoDB**, el control de concurrencia y su integración con el bot de **Discord** y el **Backoffice Web**.
 
 ---
 
@@ -21,12 +21,12 @@ flowchart TB
 
     subgraph AgentService["Servicio api-agent (FastAPI :8000)"]
         API["Endpoints FastAPI<br/>/agent/* | /admin/* | /health*"]
-        Lifespan["AgentRuntime (Carga Única)<br/>DeferredLocalLLMClient + Warmup"]
+        Lifespan["AgentRuntime (Carga Única)<br/>OllamaLLMClient + Qdrant + MongoDB"]
         Workflow["AgentWorkflow (LangGraph)<br/>Flujo Determinista Tool-First"]
         PreFilter["DomainPreFilter (<5 ms)<br/>Regex & Normalización NFD"]
         CharFlow["CharacterFlow<br/>Extracción No Lineal & Reinicio"]
         Gate["InferenceGate (FIFO Semaphore)<br/>& WriteSerializer (asyncio.Lock)"]
-        LLM["LocalLLMClient<br/>Qwen/Qwen2.5-0.5B-Instruct"]
+        LLM["OllamaLLMClient<br/>POST {OLLAMA_BASE_URL}/api/chat"]
         Embed["BgeM3EmbeddingProvider<br/>BAAI/bge-m3 (Dense + Sparse)"]
     end
 
@@ -77,15 +77,14 @@ La configuración del agente está centralizada en [`Settings`](file:///d:/Githu
 | `RAG_SCORE_THRESHOLD` | `rag_score_threshold` | `0.015` | Umbral mínimo de puntuación RRF para considerar válido un chunk. |
 | `RAG_CONTEXT_MAX_CHARS` | `rag_context_max_chars` | `3000` | Presupuesto máximo de caracteres del contexto RAG enviado al LLM ($\ge 200$). |
 
-### 2.3. Inferencia Local del LLM
+### 2.3. Inferencia Local del LLM (Ollama)
 | Variable | Propiedad en `Settings` | Valor por Defecto | Descripción |
 | :--- | :--- | :--- | :--- |
-| `LLM_MODEL_ID` | `llm_model_id` | `"Qwen/Qwen2.5-0.5B-Instruct"` | Identificador fijo (`Literal`) del modelo causal generativo. |
-| `LLM_QUANTIZATION` | `llm_quantization` | `"auto"` | Modo de cuantización (`auto`, `4bit`, `8bit`, `fp16`, `bf16`, `fp32`). |
-| `LLM_DEVICE` | `llm_device` | `"auto"` | Dispositivo de ejecución (`auto`, `cuda`, `cpu`). |
-| `LLM_MAX_NEW_TOKENS` | `llm_max_new_tokens` | `256` | Límite de tokens generados por respuesta ($\ge 32$). |
-| `LLM_GENERATION_TIMEOUT_SECONDS`| `llm_generation_timeout_seconds`| `90.0` | Presupuesto máximo de tiempo para generación del LLM (segundos). |
-| `HF_TOKEN` | *(Entorno Docker/HF)* | `""` | Token opcional de Hugging Face para descargas sin límite de tasa. |
+| `OLLAMA_BASE_URL` | `ollama_base_url` | *(Obligatorio)* | URL base HTTP/HTTPS de la instancia local de Ollama. |
+| `OLLAMA_MODEL` | `ollama_model` | *(Obligatorio)* | Nombre exacto del modelo disponible en Ollama (`ollama list`). |
+| `OLLAMA_TIMEOUT_SECONDS` | `ollama_timeout_seconds` | `120.0` | Timeout HTTP máximo por consulta hacia Ollama (segundos, $> 0$). |
+| `OLLAMA_TEMPERATURE` | `ollama_temperature` | `0.0` | Temperatura de generación para Ollama (`0.0` a `1.0`). |
+| `LLM_GENERATION_TIMEOUT_SECONDS`| `llm_generation_timeout_seconds`| `90.0` | Presupuesto de referencia de generación en observabilidad (segundos). |
 
 ### 2.4. Persistencia (MongoDB), Sesiones y Concurrencia
 | Variable | Propiedad en `Settings` | Valor por Defecto | Descripción |
@@ -126,9 +125,9 @@ Al iniciar la aplicación FastAPI en [`create_app()`](file:///d:/Github/DMAI/age
 2. **Aseguramiento de Índices y Usuario Admin**:
    - Crea de forma idempotente los índices únicos en MongoDB (`character_sessions`, `characters`, `users`, `sessions`, `messages`, `documents`).
    - Sincroniza las credenciales `ADMIN_USERNAME` y `ADMIN_PASSWORD_HASH` en la colección `users` ([`sync_admin_user`](file:///d:/Github/DMAI/agent/src/dmai_agent/api/admin_auth.py#L43-L50)).
-3. **Warmup en Segundo Plano (`DeferredLocalLLMClient`)**:
-   - [`DeferredLocalLLMClient`](file:///d:/Github/DMAI/agent/src/dmai_agent/api/app.py#L44-L114) lanza una tarea asíncrona (`runtime.start_background_warmup()`) que carga el tokenizador y el modelo `Qwen/Qwen2.5-0.5B-Instruct` en un hilo de trabajo (`asyncio.to_thread`) protegido por un `asyncio.Lock`.
-   - Esto permite que el contenedor responda inmediatamente `200 OK` en `GET /health/live` mientras descarga o inicializa los pesos del modelo en memoria, sin bloquear el arranque de Docker Compose (`start_period: 300s`). Si entra una consulta antes de que termine el warmup, `generate()` espera de forma segura en `ensure_loaded()`.
+3. **Cliente HTTP Ollama (`OllamaLLMClient`)**:
+   - [`OllamaLLMClient`](file:///c:/Users/pjste/Documents/GitHub/dm_ai_assistant/agent/src/dmai_agent/llm/ollama_client.py) se conecta directamente a la instancia local de Ollama (`POST {OLLAMA_BASE_URL}/api/chat` con `stream=False`) sin cargar pesos de modelos causales en el proceso de `api-agent`.
+   - En el cierre del lifespan (`runtime.aclose()`), cierra limpiamente el pool HTTP asíncrono (`httpx.AsyncClient`).
 
 ---
 
@@ -245,23 +244,14 @@ Todo punto en Qdrant incluye un `ChunkPayload` validado con `extra="forbid"`:
 
 ---
 
-## 7. Configuración del LLM Local y Guardrails Anti-Alucinación
+## 7. Configuración del LLM Local (Ollama) y Guardrails Anti-Alucinación
 
-### 7.1. Carga del Modelo y Cuantización ([`loader.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/llm/loader.py))
-- **Modelo Fijo**: `Qwen/Qwen2.5-0.5B-Instruct`.
-- **Resolución de Dispositivo y Cuantización (`resolve_quantization_and_device`)**:
-  - Si hay GPU CUDA disponible y `LLM_DEVICE` es `"auto"` o `"cuda"`:
-    - `auto` o `4bit` → `BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.bfloat16)` con `device_map="auto"`.
-    - `8bit` → `BitsAndBytesConfig(load_in_8bit=True)`.
-    - También soporta `bf16`, `fp16` y `fp32` en CUDA.
-  - Si **no** hay CUDA disponible (o si falla la carga en GPU): Aplica **fallback automático seguro a CPU en `fp32`** (`dtype=torch.float32, low_cpu_mem_usage=True`).
-
-### 7.2. Ejecución Determinista ([`chat_model.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/llm/chat_model.py))
-- [`LocalLLMClient`](file:///d:/Github/DMAI/agent/src/dmai_agent/llm/chat_model.py#L29-L101) envuelve un pipeline `text-generation` de Transformers en `HuggingFacePipeline` y `ChatHuggingFace` con:
-  - `do_sample=False`, `temperature=None`, `top_p=None` (decodificación greedy 100% determinista).
-  - `max_new_tokens=settings.llm_max_new_tokens` (`512`).
-  - `max_time=settings.llm_generation_timeout_seconds` (`90.0` s).
-- **Fallback por Timeout**: Si la generación supera `llm_generation_timeout_seconds + 10.0` en `AgentWorkflow`, el agente no falla con error 500, sino que devuelve una respuesta degradada determinista (`decision = "llm_timeout_fallback"`) que incluye un aviso indicando que se muestra el texto literal del manual por tiempo de generación, los extractos limpios de los 2 fragmentos más relevantes formateados con títulos legibles y **sin bloques de fuentes visibles al jugador**.
+### 7.1. Cliente HTTP Ollama ([`ollama_client.py`](file:///c:/Users/pjste/Documents/GitHub/dm_ai_assistant/agent/src/dmai_agent/llm/ollama_client.py))
+- [`OllamaLLMClient`](file:///c:/Users/pjste/Documents/GitHub/dm_ai_assistant/agent/src/dmai_agent/llm/ollama_client.py) envía las peticiones a `POST {OLLAMA_BASE_URL}/api/chat` con `stream=False`:
+  - `model=settings.ollama_model` (configurado estrictamente en `.env`, sin valores hardcodeados).
+  - `options={"temperature": settings.ollama_temperature}` (`0.0` por defecto para máxima fidelidad al contexto).
+  - `timeout=settings.ollama_timeout_seconds` (`120.0` s por defecto).
+- **Fallback por Timeout**: Si la generación supera `ollama_timeout_seconds` en `AgentWorkflow`, el agente no falla con error 500, sino que devuelve una respuesta degradada determinista (`decision = "llm_timeout_fallback"`) que incluye un aviso indicando que se muestra el texto literal del manual por tiempo de generación, los extractos limpios de los 2 fragmentos más relevantes formateados con títulos legibles y **sin bloques de fuentes visibles al jugador**.
 
 ### 7.3. Prompt Anti-Contaminación, Persona de Mentor y Citas Internas ([`prompts.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/prompts.py))
 - **`ANTI_CONTAMINATION_SYSTEM_PROMPT`**: Prohíbe explícitamente inventar reglas o usar conocimientos de D&D 5e/3.5, Pathfinder o World of Warcraft, obligando a responder exclusivamente con `[CONTEXTO DEL MANUAL]`.
@@ -313,7 +303,7 @@ Todas las colecciones residen en la base de datos configurada en `MONGODB_DB` (p
    - Cada turno ejecutado en `AgentWorkflow.ainvoke()` emite un evento `"agent_query"` exclusivamente con metadatos (`source`, `session_key`, `latency_ms`, `retrieval_scores`, `guardrail_triggered`, `decision`, `queue_wait_ms`, `generation_ms`, `generation_timeout_budget_ms`, `queue_timeout_budget_ms`, `generation_timeout_ratio`, `queue_timeout_ratio`, `timeout_risk`), sin registrar el contenido privado de la conversación.
    - **Detección de proximidad a timeouts (`evaluate_timeout_proximity`)**: Compara el tiempo real de inferencia (`generation_ms`) frente a `LLM_GENERATION_TIMEOUT_SECONDS` (`90.0` s) y la espera en `InferenceGate` (`queue_wait_ms`) frente a `INFERENCE_QUEUE_TIMEOUT_SECONDS` (`60.0` s), clasificando cada turno en:
      - `ok` ($< 70\%$ de ambos presupuestos).
-     - `warning` ($\ge 70\%$ de alguno de los presupuestos: alerta temprana al subir `LLM_MAX_NEW_TOKENS`, `RAG_TOP_K` o `RAG_CONTEXT_MAX_CHARS`).
+     - `warning` ($\ge 70\%$ de alguno de los presupuestos: alerta temprana al subir `RAG_TOP_K` o `RAG_CONTEXT_MAX_CHARS`).
      - `critical` ($\ge 85\%$ del presupuesto o corte efectivo por `llm_timeout_fallback` / `system_busy`).
 
 ---
@@ -338,7 +328,7 @@ Protegidos mediante la dependencia [`get_current_admin`](file:///d:/Github/DMAI/
   - `DELETE /admin/documents/{doc_id}`: Elimina los puntos de Qdrant, el registro en MongoDB y el archivo físico en `docs/manual`.
 - **Chat de Pruebas con Inspector RAG y Telemetría de Latencia ([`admin_chat.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/api/admin_chat.py), [`ChatPage.tsx`](file:///d:/Github/DMAI/backoffice/src/pages/ChatPage.tsx))**:
   - `GET /admin/sessions`, `POST /admin/sessions`, `PATCH /admin/sessions/{session_id}`, `DELETE /admin/sessions/{session_id}`, `GET /admin/sessions/{session_id}/messages`.
-  - `POST /admin/sessions/{session_id}/chat`: Ejecuta `workflow.ainvoke(session_key=f"admin:{session_id}", query=...)` y adjunta `ChatDebugMetadata` con todos los campos de `"agent_query"` (`intent`, `decision`, `guardrail_triggered`, `llm_invoked`, `max_score`, `retrieval_scores`, `latency_ms`, `queue_wait_ms`, `generation_ms`, ratios de consumo frente a `90.0` s / `60.0` s, `timeout_risk`, fuentes y chunks recuperados), mostrando alertas visuales en el Backoffice cuando el ajuste de `RAG_TOP_K` o `LLM_MAX_NEW_TOKENS` acerca peligrosamente la generación al timeout; las fuentes visibles al jugador **no** se incluyen en la respuesta final (uso interno de metadatos de debug).
+  - `POST /admin/sessions/{session_id}/chat`: Ejecuta `workflow.ainvoke(session_key=f"admin:{session_id}", query=...)` y adjunta `ChatDebugMetadata` con todos los campos de `"agent_query"` (`intent`, `decision`, `guardrail_triggered`, `llm_invoked`, `max_score`, `retrieval_scores`, `latency_ms`, `queue_wait_ms`, `generation_ms`, ratios de consumo frente a `ollama_timeout_seconds` / `60.0` s, `timeout_risk`, fuentes y chunks recuperados), mostrando alertas visuales en el Backoffice cuando el ajuste de `RAG_TOP_K` o `RAG_CONTEXT_MAX_CHARS` acerca peligrosamente la generación al timeout; las fuentes visibles al jugador **no** se incluyen en la respuesta final (uso interno de metadatos de debug).
 
 ### 10.3. CLI de Ingesta y Verificación ([`ingest.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/ingest.py))
 El paquete incluye una herramienta CLI para indexar el directorio `docs/manual` completo o probar búsquedas híbridas desde terminal:

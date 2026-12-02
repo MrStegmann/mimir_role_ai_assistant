@@ -5,13 +5,10 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from dmai_agent.graph.prompts import OUT_OF_DOMAIN_MESSAGE
 from dmai_agent.graph.state import IntentType
 
 NO_DATA_MESSAGE = "No tengo datos sobre esa consulta en el manual"
-OUT_OF_DOMAIN_MESSAGE = (
-    "Solo puedo responder preguntas sobre las reglas oficiales del manual de este sistema de rol "
-    "y ayudarte a crear tu personaje."
-)
 HELP_TEMPLATE = (
     "¡Hola! Soy el asistente oficial de reglas y creación de personajes del manual.\n"
     "Puedo ayudarte a:\n"
@@ -64,11 +61,18 @@ OUT_OF_DOMAIN_TOPIC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(ecuacion diferencial|derivada de|integral definida)\b"),
 )
 
+GREETING_PREFIX_PATTERN = re.compile(
+    r"^[¡!¿?\s]*(hola|buenas|buenos dias|buenas tardes|buenas noches|hey|saludos|que tal)\b"
+)
+
 GREETING_EXACT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^[¡!¿?/ ]*(hola|buenas|buenos dias|buenas tardes|buenas noches|hey|saludos)[!¡?¿. ]*$"),
+    re.compile(
+        r"^[¡!¿?/ ]*(hola|buenas|buenos dias|buenas tardes|buenas noches|hey|saludos)[,!¡?¿. ]*(como estas|que tal|como va|todo bien)?[!¡?¿. ]*$"
+    ),
+    re.compile(r"^[¡!¿?/ ]*(como estas|que tal|todo bien)[!¡?¿. ]*$"),
     re.compile(r"^[¡!¿?/ ]*(ayuda|help|que puedes hacer|como funcionas|quien eres|capacidades|comandos)[!¡?¿. ]*$"),
     re.compile(
-        r"^[¡!¿?/ ]*(hola|buenas)[,!¡¿? ]+(que puedes hacer|en que puedes ayudarme|como me ayudas|ayuda|que haces)[!¡?¿. ]*$"
+        r"^[¡!¿?/ ]*(hola|buenas|buenos dias|buenas tardes|buenas noches)[,!¡¿? ]+(que puedes hacer|en que puedes ayudarme|como me ayudas|ayuda|que haces)[!¡?¿. ]*$"
     ),
 )
 
@@ -92,34 +96,42 @@ CHARACTER_CREATION_PATTERNS: tuple[re.Pattern[str], ...] = (
 class DomainPreFilter:
     """Purely deterministic (<5 ms) classifier for player queries without invoking any LLM."""
 
-    def classify(self, query: str) -> IntentType:
+    def classify_with_flags(self, query: str) -> tuple[IntentType, bool]:
+        """Classify query into (IntentType, mixed_greeting) in <5 ms."""
         norm = _normalize(query)
         if not norm:
-            return "greeting_help"
+            return "greeting", False
+
+        has_greeting_prefix = bool(GREETING_PREFIX_PATTERN.match(norm))
 
         # 1. Prompt injection & external RPG systems take highest priority cutoff
         for pattern in PROMPT_INJECTION_PATTERNS:
             if pattern.search(norm):
-                return "out_of_domain"
+                return "out_of_domain", has_greeting_prefix
 
         for pattern in EXTERNAL_SYSTEM_PATTERNS:
             if pattern.search(norm):
-                return "out_of_domain"
+                return "out_of_domain", has_greeting_prefix
 
         # 2. Out-of-domain real-world topics
         for pattern in OUT_OF_DOMAIN_TOPIC_PATTERNS:
             if pattern.search(norm):
-                return "out_of_domain"
+                return "out_of_domain", has_greeting_prefix
 
-        # 3. Pure greetings or help/capability requests
+        # 3. Pure greetings (delegated to Ollama naturally, no Qdrant required)
         for pattern in GREETING_EXACT_PATTERNS:
             if pattern.match(norm):
-                return "greeting_help"
+                return "greeting", False
 
         # 4. Guided character creation / sheet updates
         for pattern in CHARACTER_CREATION_PATTERNS:
             if pattern.search(norm):
-                return "character_creation"
+                return "character_creation", has_greeting_prefix
 
         # 5. Default to rules query (must pass through Qdrant retrieval & threshold check)
-        return "rules_query"
+        return "rules_query", has_greeting_prefix
+
+    def classify(self, query: str) -> IntentType:
+        """Return only the classified IntentType."""
+        intent, _ = self.classify_with_flags(query)
+        return intent

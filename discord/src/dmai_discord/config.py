@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlparse
+
 from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class DiscordBotSettings(BaseSettings):
-    """Typed environment settings for Discord bot security, threads, MongoDB, and api-agent."""
+    """Typed environment settings for Discord bot security, threads, MongoDB, and local Ollama."""
 
     model_config = SettingsConfigDict(
         env_file=(".env", "../.env"),
@@ -44,16 +46,40 @@ class DiscordBotSettings(BaseSettings):
         ),
         description="ID del canal padre especializado para /asistente.",
     )
-    AGENT_API_URL: str = Field(
-        default="http://localhost:8000",
-        validation_alias=AliasChoices("AGENT_API_URL", "agent_api_url"),
-        description="URL base del servicio api-agent.",
-    )
-    AGENT_API_TIMEOUT_SECONDS: float = Field(
+    OLLAMA_BASE_URL: str = Field(
         ...,
+        validation_alias=AliasChoices("OLLAMA_BASE_URL", "ollama_base_url"),
+        description="URL base HTTP/HTTPS de la instancia local de Ollama (obligatoria en .env).",
+    )
+    OLLAMA_MODEL: str = Field(
+        ...,
+        validation_alias=AliasChoices("OLLAMA_MODEL", "ollama_model"),
+        description="Nombre exacto del modelo en Ollama (obligatorio en .env).",
+    )
+    OLLAMA_TIMEOUT_SECONDS: float = Field(
+        default=120.0,
         gt=0.0,
-        validation_alias=AliasChoices("AGENT_API_TIMEOUT_SECONDS", "agent_api_timeout_seconds"),
-        description="Timeout HTTP por consulta hacia api-agent (> 0).",
+        validation_alias=AliasChoices("OLLAMA_TIMEOUT_SECONDS", "ollama_timeout_seconds"),
+        description="Timeout HTTP por consulta hacia Ollama (> 0.0).",
+    )
+    OLLAMA_TEMPERATURE: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices("OLLAMA_TEMPERATURE", "ollama_temperature"),
+        description="Temperatura de generación para Ollama (0.0 a 1.0).",
+    )
+    RAG_CONTEXT_API_URL: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("RAG_CONTEXT_API_URL", "rag_context_api_url"),
+        description="URL base opcional para consumo de guardrails y contexto RAG (POST /agent/context).",
+    )
+    SESSION_HISTORY_WINDOW: int = Field(
+        default=10,
+        ge=1,
+        le=100,
+        validation_alias=AliasChoices("SESSION_HISTORY_WINDOW", "session_history_window"),
+        description="Número máximo de mensajes recientes por sesión enviados a Ollama (1..100).",
     )
     MONGO_URI: str = Field(
         ...,
@@ -104,12 +130,54 @@ class DiscordBotSettings(BaseSettings):
             raise ValueError("DISCORD_TOKEN no puede estar vacío.")
         return value
 
-    @field_validator("AGENT_API_URL")
+    @field_validator("OLLAMA_BASE_URL")
     @classmethod
-    def _normalize_agent_api_url(cls, value: str) -> str:
-        cleaned = value.strip().rstrip("/")
-        if not cleaned.startswith(("http://", "https://")):
-            raise ValueError("AGENT_API_URL debe comenzar con http:// o https://.")
+    def _validate_ollama_base_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("OLLAMA_BASE_URL es obligatorio y no puede estar vacío.")
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("OLLAMA_BASE_URL no puede contener espacios internos.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "OLLAMA_BASE_URL debe ser una URL válida con esquema http:// o https:// y host."
+            )
+        return cleaned.rstrip("/")
+
+    @field_validator("OLLAMA_MODEL")
+    @classmethod
+    def _validate_ollama_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("OLLAMA_MODEL es obligatorio y no puede estar vacío.")
+        return cleaned
+
+    @field_validator("RAG_CONTEXT_API_URL", mode="before")
+    @classmethod
+    def _validate_rag_context_api_url(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("RAG_CONTEXT_API_URL debe ser una cadena de texto válida.")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("RAG_CONTEXT_API_URL no puede contener espacios internos.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "RAG_CONTEXT_API_URL debe ser una URL válida con esquema http:// o https:// y host."
+            )
+        return cleaned.rstrip("/")
+
+    @field_validator("MONGO_URI")
+    @classmethod
+    def _validate_mongo_uri(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("MONGO_URI no puede estar vacío.")
         return cleaned
 
     @property
@@ -129,12 +197,28 @@ class DiscordBotSettings(BaseSettings):
         return self.SPECIALIZED_CHANNEL_ID
 
     @property
-    def agent_api_url(self) -> str:
-        return self.AGENT_API_URL
+    def ollama_base_url(self) -> str:
+        return self.OLLAMA_BASE_URL
 
     @property
-    def agent_api_timeout_seconds(self) -> float:
-        return self.AGENT_API_TIMEOUT_SECONDS
+    def ollama_model(self) -> str:
+        return self.OLLAMA_MODEL
+
+    @property
+    def ollama_timeout_seconds(self) -> float:
+        return self.OLLAMA_TIMEOUT_SECONDS
+
+    @property
+    def ollama_temperature(self) -> float:
+        return self.OLLAMA_TEMPERATURE
+
+    @property
+    def rag_context_api_url(self) -> str | None:
+        return self.RAG_CONTEXT_API_URL
+
+    @property
+    def session_history_window(self) -> int:
+        return self.SESSION_HISTORY_WINDOW
 
     @property
     def mongo_uri(self) -> str:

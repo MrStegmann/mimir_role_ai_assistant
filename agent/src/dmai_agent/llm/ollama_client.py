@@ -1,0 +1,183 @@
+"""Async HTTP client for local Ollama inference via POST /api/chat."""
+
+from __future__ import annotations
+
+from typing import Protocol, runtime_checkable
+from urllib.parse import urlparse
+
+import httpx
+from loguru import logger
+
+
+@runtime_checkable
+class LLMClient(Protocol):
+    """Protocol for async LLM inference consumed by AgentWorkflow."""
+
+    async def generate(self, system_prompt: str, user_prompt: str) -> str:
+        """Generate a response from system and user prompts."""
+        ...
+
+    def close(self) -> None:
+        """Release underlying client resources."""
+        ...
+
+
+class OllamaClientError(RuntimeError):
+    """Base error for local Ollama client failures."""
+
+
+class OllamaTimeoutError(OllamaClientError):
+    """Raised when Ollama exceeds the configured HTTP timeout."""
+
+
+class OllamaConnectionError(OllamaClientError):
+    """Raised when Ollama is unreachable or returns a transport error."""
+
+
+class OllamaResponseError(OllamaClientError):
+    """Raised when Ollama returns an unexpected HTTP status or malformed payload."""
+
+
+class OllamaLLMClient:
+    """Async Ollama /api/chat client implementing LLMClient without hardcoded URL/model defaults."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        timeout_seconds: float = 120.0,
+        temperature: float = 0.0,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        cleaned_url = base_url.strip() if isinstance(base_url, str) else ""
+        parsed = urlparse(cleaned_url)
+        if not cleaned_url or parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "OLLAMA_BASE_URL debe ser una URL válida con esquema http:// o https://."
+            )
+
+        cleaned_model = model.strip() if isinstance(model, str) else ""
+        if not cleaned_model:
+            raise ValueError("OLLAMA_MODEL es obligatorio y no puede estar vacío.")
+
+        if timeout_seconds <= 0:
+            raise ValueError("OLLAMA_TIMEOUT_SECONDS debe ser mayor que 0.")
+        if not (0.0 <= temperature <= 1.0):
+            raise ValueError("OLLAMA_TEMPERATURE debe estar entre 0.0 y 1.0.")
+
+        self.base_url = cleaned_url.rstrip("/")
+        self.model = cleaned_model
+        self.timeout_seconds = float(timeout_seconds)
+        self.temperature = float(temperature)
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(self.timeout_seconds),
+        )
+        self._closed = False
+
+    @property
+    def is_loaded(self) -> bool:
+        return not self._closed
+
+    @property
+    def model_id(self) -> str:
+        return self.model
+
+    @property
+    def quantization_active(self) -> str:
+        return "ollama"
+
+    async def generate(self, system_prompt: str, user_prompt: str) -> str:
+        """Send system and user prompts to Ollama POST /api/chat with stream=False."""
+        if self._closed:
+            raise RuntimeError("OllamaLLMClient ya fue cerrado.")
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+            "options": {
+                "temperature": self.temperature,
+            },
+        }
+
+        try:
+            response = await self._client.post(
+                f"{self.base_url}/api/chat",
+                json=payload,
+                timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            logger.warning(
+                "Timeout al consultar Ollama /api/chat",
+                model=self.model,
+                timeout_seconds=self.timeout_seconds,
+            )
+            raise OllamaTimeoutError(
+                f"Ollama superó el timeout configurado de {self.timeout_seconds:.1f}s."
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else "unknown"
+            logger.error(
+                "Error HTTP desde Ollama /api/chat",
+                status_code=status_code,
+                model=self.model,
+            )
+            raise OllamaResponseError(
+                f"Ollama devolvió un estado HTTP inesperado ({status_code})."
+            ) from exc
+        except httpx.RequestError as exc:
+            logger.error(
+                "Error de conexión con Ollama /api/chat",
+                model=self.model,
+                error=str(exc),
+            )
+            raise OllamaConnectionError(
+                "No se pudo conectar con la instancia local de Ollama."
+            ) from exc
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise OllamaResponseError("Respuesta JSON inválida desde Ollama.") from exc
+
+        message = data.get("message") if isinstance(data, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise OllamaResponseError(
+                "Ollama devolvió una respuesta vacía o sin campo message.content."
+            )
+
+        return content.strip()
+
+    async def check_health(self, timeout_seconds: float = 2.0) -> bool:
+        """Non-blocking lightweight connectivity check against Ollama GET /api/tags."""
+        if self._closed:
+            return False
+        try:
+            response = await self._client.get(
+                f"{self.base_url}/api/tags",
+                timeout=timeout_seconds,
+            )
+            return response.status_code == 200
+        except Exception as exc:
+            logger.warning(f"Comprobación de salud de Ollama falló: {exc}")
+            return False
+
+    async def aclose(self) -> None:
+        """Close the underlying async HTTP client pool."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._owns_client:
+            await self._client.aclose()
+
+    def close(self) -> None:
+        """Synchronous close hook for LLMClient protocol compatibility."""
+        self._closed = True

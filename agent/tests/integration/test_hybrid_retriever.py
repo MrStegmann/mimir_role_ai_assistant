@@ -191,6 +191,8 @@ async def test_end_to_end_full_manual_ingestion_and_bola_de_fuego_query(
         qdrant_collection="dmai_manual",
         mongo_uri="mongodb://localhost:27017",
         mongodb_db="dmai_e2e_test",
+        ollama_base_url="http://localhost:11434",
+        ollama_model="test-ollama-model",
         manual_dir=manual_dir,
     )
     registry = DocumentRegistry(client=fake_mongo_client, db_name="dmai_e2e_test")

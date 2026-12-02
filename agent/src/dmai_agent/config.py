@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -79,29 +80,29 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("SESSION_HISTORY_WINDOW", "session_history_window"),
     )
 
-    # Local LLM Inference (Sprint 2)
-
-    llm_model_id: Literal[
-    "Qwen/Qwen2.5-0.5B-Instruct",
-    "Qwen/Qwen2.5-1.5B-Instruct",
-    "Qwen/Qwen2.5-3B-Instruct",
-    "Qwen/Qwen2.5-7B-Instruct",
-]= Field(
-        default="Qwen/Qwen2.5-0.5B-Instruct",
-        validation_alias=AliasChoices("LLM_MODEL_ID", "llm_model_id"),
+    # Local LLM Inference via Ollama (strict .env configuration, zero hardcoded defaults)
+    ollama_base_url: str = Field(
+        ...,
+        validation_alias=AliasChoices("OLLAMA_BASE_URL", "ollama_base_url"),
+        description="URL base HTTP/HTTPS de la instancia local de Ollama (obligatoria en .env).",
     )
-    llm_quantization: Literal["auto", "4bit", "8bit", "fp16", "bf16", "fp32"] = Field(
-        default="auto",
-        validation_alias=AliasChoices("LLM_QUANTIZATION", "llm_quantization"),
+    ollama_model: str = Field(
+        ...,
+        validation_alias=AliasChoices("OLLAMA_MODEL", "ollama_model"),
+        description="Nombre exacto del modelo configurado en Ollama (obligatorio en .env).",
     )
-    llm_device: Literal["auto", "cuda", "cpu"] = Field(
-        default="auto",
-        validation_alias=AliasChoices("LLM_DEVICE", "llm_device"),
+    ollama_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0.0,
+        validation_alias=AliasChoices("OLLAMA_TIMEOUT_SECONDS", "ollama_timeout_seconds"),
+        description="Timeout HTTP maximo por consulta hacia Ollama (> 0.0).",
     )
-    llm_max_new_tokens: int = Field(
-        default=512,
-        ge=32,
-        validation_alias=AliasChoices("LLM_MAX_NEW_TOKENS", "llm_max_new_tokens"),
+    ollama_temperature: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices("OLLAMA_TEMPERATURE", "ollama_temperature"),
+        description="Temperatura de generacion para Ollama (0.0 a 1.0).",
     )
     llm_generation_timeout_seconds: float = Field(
         default=90.0,
@@ -172,12 +173,27 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("BACKOFFICE_CORS_ORIGINS", "backoffice_cors_origins"),
     )
 
-    @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_db", mode="before")
+    @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_db", "ollama_model", mode="before")
     @classmethod
     def _validate_non_empty_str(cls, value: Any) -> str:
         if not isinstance(value, str) or not value.strip():
             raise ValueError("El valor de configuración no puede estar vacío.")
         return value.strip()
+
+    @field_validator("ollama_base_url", mode="before")
+    @classmethod
+    def _validate_ollama_base_url(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("OLLAMA_BASE_URL es obligatorio y no puede estar vacío.")
+        cleaned = value.strip()
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("OLLAMA_BASE_URL no puede contener espacios internos.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "OLLAMA_BASE_URL debe ser una URL válida con esquema http:// o https:// y host."
+            )
+        return cleaned.rstrip("/")
 
     @field_validator("backoffice_cors_origins", mode="before")
     @classmethod
@@ -215,6 +231,26 @@ class Settings(BaseSettings):
         if isinstance(value, str) and value.strip():
             return value.strip().upper()
         return "INFO"
+
+    @property
+    def OLLAMA_BASE_URL(self) -> str:
+        return self.ollama_base_url
+
+    @property
+    def OLLAMA_MODEL(self) -> str:
+        return self.ollama_model
+
+    @property
+    def OLLAMA_TIMEOUT_SECONDS(self) -> float:
+        return self.ollama_timeout_seconds
+
+    @property
+    def OLLAMA_TEMPERATURE(self) -> float:
+        return self.ollama_temperature
+
+    @property
+    def llm_model_id(self) -> str:
+        return self.ollama_model
 
     @property
     def INFERENCE_MAX_CONCURRENCY(self) -> int:

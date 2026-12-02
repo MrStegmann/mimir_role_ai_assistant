@@ -62,6 +62,28 @@ class AgentQueryResponse(BaseModel):
     next_suggested_step: str | None = None
 
 
+GuardedContextRequest = AgentQueryRequest
+
+
+class GuardedContextResponse(BaseModel):
+    """Response payload for POST /agent/context (dual-mode RAG + guardrails for direct Ollama consumers)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str
+    intent: IntentType
+    decision: DecisionType
+    allow_llm: bool
+    cutoff_message: str | None = None
+    system_prompt: str | None = None
+    user_prompt: str | None = None
+    sources: list[str] = Field(default_factory=list)
+    max_score: float | None = None
+    persistence_available: bool = True
+    character_sheet: CharacterSheet | None = None
+    next_suggested_step: str | None = None
+
+
 class CharacterSheetResponse(BaseModel):
     """Response payload for GET /agent/sessions/{session_key}/character."""
 

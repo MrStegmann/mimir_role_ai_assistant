@@ -7,9 +7,10 @@ from typing import Literal, TypedDict
 from dmai_agent.persistence.schemas import CharacterSheet, ConversationTurn
 from dmai_agent.rag.schemas import SearchResult
 
-IntentType = Literal["greeting_help", "out_of_domain", "character_creation", "rules_query"]
+IntentType = Literal["greeting", "out_of_domain", "character_creation", "rules_query"]
 DecisionType = Literal[
-    "help_template",
+    "greeting_llm",
+    "ready_for_ollama",
     "out_of_domain_cutoff",
     "no_data_cutoff",
     "llm_generated",
@@ -25,14 +26,19 @@ class AgentGraphState(TypedDict, total=False):
     session_key: str
     query: str
     intent: IntentType
+    mixed_greeting: bool
     history: list[ConversationTurn]
     character_sheet: CharacterSheet | None
+    document_catalog: list[dict[str, str]]
     pending_reset_confirmation: bool
     retrieved_docs: list[SearchResult]
     valid_docs: list[SearchResult]
     evaluated_scores: list[float]
     max_score: float | None
     sources: list[str]
+    allow_llm: bool
+    system_prompt: str | None
+    user_prompt: str | None
     decision: DecisionType
     response: str
     llm_invoked: bool

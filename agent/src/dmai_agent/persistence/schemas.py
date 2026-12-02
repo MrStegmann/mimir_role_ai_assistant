@@ -87,6 +87,9 @@ class CharacterSession(BaseModel):
         return self
 
 
+ConversationSession = CharacterSession
+
+
 class CharacterSheet(BaseModel):
     """Structured character sheet stored in MongoDB collection 'characters' (1:1 active per session_key)."""
 

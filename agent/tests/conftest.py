@@ -111,8 +111,8 @@ class DeterministicFakeLLMClient:
         self,
         canned_response: str = "Según el manual oficial, la iniciativa se determina con 1d10 más Agilidad.",
         delay_seconds: float = 0.0,
-        model_id: str = "Qwen/Qwen2.5-0.5B-Instruct",
-        quantization_active: str = "fp32",
+        model_id: str = "test-ollama-model",
+        quantization_active: str = "ollama",
     ) -> None:
         self.canned_response = canned_response
         self.delay_seconds = delay_seconds
@@ -234,7 +234,7 @@ class FakeAsyncMongoCollection:
                 return dict(doc)
         return None
 
-    def find(self, flt: dict[str, Any] | None = None) -> FakeAsyncCursor:
+    def find(self, flt: dict[str, Any] | None = None, projection: dict[str, Any] | None = None) -> FakeAsyncCursor:
         self._check_fail()
         query = flt or {}
         matched = [dict(doc) for doc in self.docs if self._matches(doc, query)]

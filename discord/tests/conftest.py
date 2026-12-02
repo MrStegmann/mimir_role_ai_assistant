@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
-from datetime import datetime, timezone
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import discord
 import pytest
@@ -155,6 +153,55 @@ class FakeGuild:
         return member
 
 
+class FakeInMemoryCursor:
+    """In-memory async cursor double mimicking Motor's find().sort().limit().to_list()."""
+
+    def __init__(
+        self,
+        collection: FakeInMemoryCollection,
+        filter_spec: dict[str, Any],
+    ) -> None:
+        self._collection = collection
+        self._filter_spec = dict(filter_spec)
+        self._sort_spec: list[tuple[str, int]] = []
+        self._limit_count: int | None = None
+
+    def sort(
+        self,
+        key_or_list: str | list[tuple[str, int]],
+        direction: int | None = None,
+    ) -> FakeInMemoryCursor:
+        if isinstance(key_or_list, str):
+            self._sort_spec = [(key_or_list, direction or 1)]
+        else:
+            self._sort_spec = list(key_or_list)
+        return self
+
+    def limit(self, count: int) -> FakeInMemoryCursor:
+        self._limit_count = count
+        return self
+
+    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
+        if self._collection.fail_with is not None:
+            raise self._collection.fail_with
+
+        rows = [
+            dict(doc)
+            for doc in self._collection.docs
+            if all(doc.get(k) == v for k, v in self._filter_spec.items())
+        ]
+
+        for field, direction in reversed(self._sort_spec):
+            rows.sort(key=lambda d: d.get(field), reverse=(direction < 0))
+
+        effective_limit = self._limit_count
+        if length is not None:
+            effective_limit = length if effective_limit is None else min(effective_limit, length)
+        if effective_limit is not None:
+            rows = rows[:effective_limit]
+        return rows
+
+
 class FakeInMemoryCollection:
     """In-memory async MongoDB collection double mimicking Motor collection operations."""
 
@@ -162,6 +209,14 @@ class FakeInMemoryCollection:
         self.docs: list[dict[str, Any]] = []
         self.indexes: list[dict[str, Any]] = []
         self.fail_with: Exception | None = None
+        self._next_id = 1
+
+    def _assign_id(self, doc: dict[str, Any]) -> dict[str, Any]:
+        stored = dict(doc)
+        if "_id" not in stored:
+            stored["_id"] = self._next_id
+            self._next_id += 1
+        return stored
 
     async def create_index(self, keys: list[tuple[str, int]], **kwargs: Any) -> str:
         if self.fail_with is not None:
@@ -193,7 +248,7 @@ class FakeInMemoryCollection:
             if "$setOnInsert" in update_spec:
                 for k, v in update_spec["$setOnInsert"].items():
                     new_doc.setdefault(k, v)
-            self.docs.append(new_doc)
+            self.docs.append(self._assign_id(new_doc))
         result = MagicMock()
         result.matched_count = 0
         result.modified_count = 1 if upsert else 0
@@ -202,9 +257,22 @@ class FakeInMemoryCollection:
     async def insert_one(self, document: dict[str, Any]) -> MagicMock:
         if self.fail_with is not None:
             raise self.fail_with
-        self.docs.append(dict(document))
+        stored = self._assign_id(document)
+        self.docs.append(stored)
         result = MagicMock()
-        result.inserted_id = document.get("thread_id", len(self.docs))
+        result.inserted_id = stored["_id"]
+        return result
+
+    async def insert_many(self, documents: list[dict[str, Any]]) -> MagicMock:
+        if self.fail_with is not None:
+            raise self.fail_with
+        inserted_ids: list[Any] = []
+        for document in documents:
+            stored = self._assign_id(document)
+            self.docs.append(stored)
+            inserted_ids.append(stored["_id"])
+        result = MagicMock()
+        result.inserted_ids = inserted_ids
         return result
 
     async def find_one(self, filter_spec: dict[str, Any]) -> dict[str, Any] | None:
@@ -215,18 +283,23 @@ class FakeInMemoryCollection:
                 return dict(doc)
         return None
 
+    def find(self, filter_spec: dict[str, Any] | None = None) -> FakeInMemoryCursor:
+        return FakeInMemoryCursor(self, filter_spec or {})
+
 
 @pytest.fixture()
 def test_env_vars() -> dict[str, Any]:
-    """Return canonical test configuration values for DiscordBotSettings."""
+    """Return canonical sanitized test configuration values for DiscordBotSettings."""
     return {
         "DISCORD_TOKEN": "test-discord-bot-token-secret",
         "GUILD_ID": 111111111111111111,
         "PLAYER_ROLE_ID": 222222222222222222,
         "SPECIALIZED_CHANNEL_ID": 333333333333333333,
-        "AGENT_API_URL": "http://api-agent:8000",
-        "AGENT_API_TIMEOUT_SECONDS": 30.0,
-        "MONGO_URI": "mongodb://localhost:27017",
+        "OLLAMA_BASE_URL": "http://ollama.test:11434",
+        "OLLAMA_MODEL": "test-ollama-model",
+        "OLLAMA_TIMEOUT_SECONDS": 30.0,
+        "SESSION_HISTORY_WINDOW": 10,
+        "MONGO_URI": "mongodb://mongo.test:27017",
         "MONGODB_DB": "dmai_characters_test",
         "DISCORD_MAX_MESSAGE_LEN": 2000,
     }
@@ -241,4 +314,10 @@ def fake_guild(test_env_vars: dict[str, Any]) -> FakeGuild:
 @pytest.fixture()
 def fake_mongo_collection() -> FakeInMemoryCollection:
     """Return an isolated in-memory MongoDB collection double."""
+    return FakeInMemoryCollection()
+
+
+@pytest.fixture()
+def fake_history_collection() -> FakeInMemoryCollection:
+    """Return an isolated in-memory MongoDB collection double for session history."""
     return FakeInMemoryCollection()

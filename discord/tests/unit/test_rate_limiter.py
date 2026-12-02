@@ -85,18 +85,25 @@ def test_discord_bot_settings_cooldown_defaults_when_invalid_or_missing() -> Non
         "GUILD_ID": 1,
         "PLAYER_ROLE_ID": 2,
         "SPECIALIZED_CHANNEL_ID": 3,
-        "AGENT_API_URL": "http://localhost:8000",
-        "AGENT_API_TIMEOUT_SECONDS": 300.0,
-        "MONGO_URI": "mongodb://localhost:27017",
+        "OLLAMA_BASE_URL": "http://ollama.test:11434",
+        "OLLAMA_MODEL": "test-ollama-model",
+        "OLLAMA_TIMEOUT_SECONDS": 120.0,
+        "MONGO_URI": "mongodb://mongo.test:27017",
         "MONGODB_DB": "dmai_test",
         "DISCORD_MAX_MESSAGE_LEN": 2000,
     }
 
-    s_default = DiscordBotSettings(**base_env)
+    s_default = DiscordBotSettings(_env_file=None, **base_env)
     assert s_default.USER_COOLDOWN_SECONDS == 5.0
 
-    s_invalid = DiscordBotSettings(**{**base_env, "USER_COOLDOWN_SECONDS": "not-a-number"})
+    s_invalid = DiscordBotSettings(
+        _env_file=None,
+        **{**base_env, "USER_COOLDOWN_SECONDS": "not-a-number"},
+    )
     assert s_invalid.USER_COOLDOWN_SECONDS == 5.0
 
-    s_zero = DiscordBotSettings(**{**base_env, "USER_COOLDOWN_SECONDS": "0"})
+    s_zero = DiscordBotSettings(
+        _env_file=None,
+        **{**base_env, "USER_COOLDOWN_SECONDS": "0"},
+    )
     assert s_zero.USER_COOLDOWN_SECONDS == 0.0

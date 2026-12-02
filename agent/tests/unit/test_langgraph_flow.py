@@ -1,20 +1,21 @@
-"""Unit tests for the deterministic Tool-First LangGraph workflow (US1 & US2)."""
+"""Unit tests for the deterministic Tool-First LangGraph workflow and dual-mode prepare_context (US1 & US2)."""
 
 from __future__ import annotations
 
 import pytest
 
-from dmai_agent.graph.prefilter import HELP_TEMPLATE, NO_DATA_MESSAGE, OUT_OF_DOMAIN_MESSAGE
+from dmai_agent.graph.prefilter import NO_DATA_MESSAGE, OUT_OF_DOMAIN_MESSAGE
+from dmai_agent.graph.prompts import build_mixed_greeting_out_of_domain_response
 from dmai_agent.graph.workflow import AgentWorkflow
 from dmai_agent.rag.schemas import ChunkPayload, SearchResult
 from tests.conftest import DeterministicFakeLLMClient, FakeHybridRetriever
 
 
 @pytest.mark.asyncio
-async def test_mandatory_qdrant_retrieval_before_llm_and_no_visible_sources(
+async def test_mandatory_qdrant_retrieval_before_llm_and_citations_enforced(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """US1: Valid rules query MUST query Qdrant before invoking LLM and respond grounded without exposing sources."""
+    """US1: Valid rules query MUST query Qdrant before invoking Ollama and append payload.fuente citations."""
     call_order: list[str] = []
 
     class OrderTrackingRetriever(FakeHybridRetriever):
@@ -44,17 +45,14 @@ async def test_mandatory_qdrant_retrieval_before_llm_and_no_visible_sources(
     assert state["llm_invoked"] is True
     assert state["max_score"] == pytest.approx(0.032)
     assert state["sources"] == ["gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos"]
-    assert state["response"] == "La iniciativa se calcula lanzando 1d10 y sumando el modificador de Agilidad."
-    assert "Fuentes del manual:" not in state["response"]
-    assert "- gu_a_oficial_de_combate_v1_0.md" not in state["response"]
+    assert "Fuentes del manual:" in state["response"]
+    assert "- gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos" in state["response"]
     assert "[CONTEXTO DEL MANUAL]" in llm.calls[0]["user_prompt"]
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_query_anti_contamination_prompt_and_deterministic_sources(
-    sample_search_results: list[SearchResult],
-) -> None:
-    """US1-AS3: Ambiguous rule query matching external RPG terms injects strict anti-contamination prompt and deduplicates sources."""
+async def test_zero_gap_filling_anti_contamination_prompt_and_deduplicated_sources() -> None:
+    """US1: Ambiguous rule query injects strict anti-contamination & zero-gap-filling prompt and deduplicates sources."""
     chunk_1 = SearchResult(
         chunk_id="chunk-bola-fuego-1",
         text="Bola de Fuego (Rango 2): Inflige 2d6 de daño de fuego en un área de 3 metros. Coste: 15 de maná.",
@@ -82,15 +80,15 @@ async def test_ambiguous_query_anti_contamination_prompt_and_deterministic_sourc
     retriever = FakeHybridRetriever(results=[chunk_1, chunk_2_dup_source])
     llm = DeterministicFakeLLMClient(
         canned_response=(
-            "Según el manual, Bola de Fuego es de Rango 2, cuesta 15 de maná e inflige 2d6 de daño de fuego "
-            "sin usar componentes materiales."
+            "Según el manual, Bola de Fuego cuesta 15 de maná e inflige 2d6 de daño de fuego; "
+            "no dispongo de información sobre su tiempo de recarga en el manual."
         )
     )
     workflow = AgentWorkflow(retriever=retriever, llm_client=llm, score_threshold=0.015)
 
     state = await workflow.ainvoke(
         session_key="discord:thread:105",
-        query="¿Cómo funciona el hechizo Bola de Fuego y cuánto daño hace?",
+        query="¿Cómo funciona el hechizo Bola de Fuego y cuál es su tiempo de recarga?",
     )
 
     assert state["llm_invoked"] is True
@@ -101,15 +99,14 @@ async def test_ambiguous_query_anti_contamination_prompt_and_deterministic_sourc
     assert "Pathfinder" in system_prompt_sent
     assert "World of Warcraft" in system_prompt_sent
     assert "EXCLUSIVAMENTE" in system_prompt_sent
-    assert "mentor" in system_prompt_sent.lower()
-    assert state["response"].endswith("sin usar componentes materiales.")
-    assert "Fuentes del manual:" not in state["response"]
-    assert "cita_antigua_reemplazada" not in state["response"]
+    assert "NUNCA rellenes vacíos" in system_prompt_sent
+    assert "Fuentes del manual:" in state["response"]
+    assert state["response"].count("- grimorio_de_hechizos_v1_0.md :: Hechizos de Fuego") == 1
 
 
 @pytest.mark.asyncio
 async def test_no_data_cutoff_when_all_results_below_threshold() -> None:
-    """US2: When Qdrant returns no chunks >= score_threshold, cut deterministically without invoking LLM."""
+    """US1: When Qdrant returns no chunks >= score_threshold, cut deterministically without invoking Ollama."""
     low_score_chunk = SearchResult(
         chunk_id="chunk-low-1",
         text="Fragmento irrelevante de prueba.",
@@ -144,8 +141,8 @@ async def test_no_data_cutoff_when_all_results_below_threshold() -> None:
 async def test_partial_threshold_filtering_only_passes_valid_docs_to_llm(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """US2: Only chunks with score >= score_threshold are passed into the LLM prompt and sources."""
-    high_chunk = sample_search_results[0]  # score=0.032
+    """US1: Only chunks with score >= score_threshold are passed into the LLM prompt and sources."""
+    high_chunk = sample_search_results[0]
     low_chunk = SearchResult(
         chunk_id="chunk-low-2",
         text="Texto que NO debe inyectarse al LLM por tener score bajo.",
@@ -176,11 +173,24 @@ async def test_partial_threshold_filtering_only_passes_valid_docs_to_llm(
 
 
 @pytest.mark.asyncio
-async def test_out_of_domain_and_help_cutoffs_skip_qdrant_and_llm() -> None:
-    """US2: Out-of-domain queries and greetings return fixed templates without calling Qdrant or LLM."""
+async def test_pure_greeting_uses_ollama_naturally_without_qdrant_and_mixed_greeting_cuts_off() -> None:
+    """US2: Pure greetings invoke Ollama naturally (no Qdrant); out-of-domain and mixed greeting+OOD cut off without Ollama."""
     retriever = FakeHybridRetriever(results=[])
-    llm = DeterministicFakeLLMClient()
+    llm = DeterministicFakeLLMClient(
+        canned_response="¡Hola! Qué alegría verte por aquí. ¿En qué regla del manual o personaje te ayudo hoy?"
+    )
     workflow = AgentWorkflow(retriever=retriever, llm_client=llm, score_threshold=0.015)
+
+    greeting_state = await workflow.ainvoke(
+        session_key="discord:dm:200",
+        query="Buenos días, ¿cómo estás?",
+    )
+    assert greeting_state["intent"] == "greeting"
+    assert greeting_state["decision"] == "greeting_llm"
+    assert greeting_state["llm_invoked"] is True
+    assert len(retriever.calls) == 0
+    assert len(llm.calls) == 1
+    assert "Qué alegría verte" in greeting_state["response"]
 
     ood_state = await workflow.ainvoke(
         session_key="discord:dm:200",
@@ -191,24 +201,68 @@ async def test_out_of_domain_and_help_cutoffs_skip_qdrant_and_llm() -> None:
     assert ood_state["llm_invoked"] is False
     assert ood_state["response"] == OUT_OF_DOMAIN_MESSAGE
     assert len(retriever.calls) == 0
+    assert len(llm.calls) == 1  # unchanged
+
+    mixed_state = await workflow.ainvoke(
+        session_key="discord:dm:200",
+        query="Hola, ¿me das una receta de paella?",
+    )
+    assert mixed_state["intent"] == "out_of_domain"
+    assert mixed_state["decision"] == "out_of_domain_cutoff"
+    assert mixed_state["llm_invoked"] is False
+    assert mixed_state["response"] == build_mixed_greeting_out_of_domain_response()
+    assert mixed_state["response"].startswith("¡Hola!")
+    assert OUT_OF_DOMAIN_MESSAGE in mixed_state["response"]
+    assert len(retriever.calls) == 0
+    assert len(llm.calls) == 1  # unchanged
+
+
+@pytest.mark.asyncio
+async def test_prepare_context_dual_mode_for_direct_ollama_consumers(
+    sample_search_results: list[SearchResult],
+) -> None:
+    """US1 / FR-001: prepare_context returns ready_for_ollama prompts or deterministic cutoffs without calling Ollama."""
+    retriever = FakeHybridRetriever(results=sample_search_results[:1])
+    llm = DeterministicFakeLLMClient()
+    workflow = AgentWorkflow(retriever=retriever, llm_client=llm, score_threshold=0.015)
+
+    # 1. Valid rules query
+    ctx_ok = await workflow.prepare_context("discord:thread:300", "¿Cómo funciona la iniciativa?")
+    assert ctx_ok["allow_llm"] is True
+    assert ctx_ok["decision"] == "ready_for_ollama"
+    assert ctx_ok["cutoff_message"] is None
+    assert ctx_ok["system_prompt"] is not None
+    assert "[CONTEXTO DEL MANUAL]" in (ctx_ok["user_prompt"] or "")
+    assert ctx_ok["sources"] == [sample_search_results[0].payload.fuente]
     assert len(llm.calls) == 0
 
-    help_state = await workflow.ainvoke(
-        session_key="discord:dm:200",
-        query="Hola, ¿qué puedes hacer?",
-    )
-    assert help_state["intent"] == "greeting_help"
-    assert help_state["decision"] == "help_template"
-    assert help_state["llm_invoked"] is False
-    assert help_state["response"] == HELP_TEMPLATE
-    assert len(retriever.calls) == 0
+    # 2. Pure greeting
+    ctx_greet = await workflow.prepare_context("discord:thread:300", "¡Hola!")
+    assert ctx_greet["allow_llm"] is True
+    assert ctx_greet["intent"] == "greeting"
+    assert ctx_greet["decision"] == "ready_for_ollama"
+    assert ctx_greet["sources"] == []
+
+    # 3. Out of domain
+    ctx_ood = await workflow.prepare_context("discord:thread:300", "Dame una receta de paella")
+    assert ctx_ood["allow_llm"] is False
+    assert ctx_ood["decision"] == "out_of_domain_cutoff"
+    assert ctx_ood["cutoff_message"] == OUT_OF_DOMAIN_MESSAGE
+
+    # 4. No data cutoff
+    retriever.results = []
+    ctx_none = await workflow.prepare_context("discord:thread:300", "¿Cuánto cuesta el hechizo Megalaser Cuántico?")
+    assert ctx_none["allow_llm"] is False
+    assert ctx_none["decision"] == "no_data_cutoff"
+    assert ctx_none["cutoff_message"] == NO_DATA_MESSAGE
     assert len(llm.calls) == 0
+
 
 @pytest.mark.asyncio
 async def test_slow_llm_returns_degraded_fallback_within_budget(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """agent-query-timeout-cpu: a slow LLM yields a deterministic fallback with readable titles, literal text notice, and no visible sources."""
+    """Timeout fallback yields readable titles, literal text notice, and deterministic manual citations."""
     enriched_chunk = SearchResult(
         chunk_id="chunk-karma-1",
         text=(
@@ -241,7 +295,7 @@ async def test_slow_llm_returns_degraded_fallback_within_budget(
     assert "### 1. Iniciativa y Orden de Turnos" in state["response"]
     assert "[Fuente:" not in state["response"]
     assert "El Karma mide la resonancia espiritual" in state["response"]
-    assert "Fuentes del manual:" not in state["response"]
+    assert "Fuentes del manual:" in state["response"]
     assert state["sources"]
 
 
@@ -249,7 +303,7 @@ async def test_slow_llm_returns_degraded_fallback_within_budget(
 async def test_prompt_context_truncated_to_char_budget(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """agent-query-timeout-cpu: retrieved context beyond context_max_chars is truncated."""
+    """Retrieved context beyond context_max_chars is truncated."""
     big = sample_search_results[0].model_copy(update={"text": "x" * 5000})
     llm = DeterministicFakeLLMClient()
     workflow = AgentWorkflow(

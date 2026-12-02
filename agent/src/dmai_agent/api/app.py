@@ -33,7 +33,7 @@ from dmai_agent.observability.health import HealthChecker
 from dmai_agent.observability.logging_setup import configure_logging
 from dmai_agent.persistence.admin_store import AdminStore
 from dmai_agent.persistence.mongo_store import MongoPersistenceService
-from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, compute_next_suggested_step
+from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, ConversationTurn, compute_next_suggested_step
 from dmai_agent.rag.document_registry import DocumentRegistry
 from dmai_agent.rag.embeddings import BgeM3EmbeddingProvider
 from dmai_agent.rag.qdrant_store import QdrantCorpusStore, build_qdrant_client
@@ -339,9 +339,18 @@ def create_app(
     ) -> GuardedContextResponse:
         """Dual-mode FR-001 endpoint returning validated Qdrant/MongoDB prompts or deterministic cutoff for direct Ollama consumers."""
         runtime: AgentRuntime = request.app.state.runtime
+        recent_turns = (
+            [
+                ConversationTurn(role=msg.role, content=msg.content)
+                for msg in payload.recent_history[-4:]
+            ]
+            if payload.recent_history
+            else None
+        )
         ctx = await runtime.workflow.prepare_context(
             session_key=payload.session_key,
             query=payload.query,
+            recent_history=recent_turns,
         )
         return GuardedContextResponse(
             session_key=payload.session_key,
@@ -351,6 +360,7 @@ def create_app(
             cutoff_message=ctx.get("cutoff_message"),
             system_prompt=ctx.get("system_prompt"),
             user_prompt=ctx.get("user_prompt"),
+            rewritten_query=ctx.get("rewritten_query"),
             sources=list(ctx.get("sources", [])),
             max_score=ctx.get("max_score"),
             persistence_available=bool(ctx.get("persistence_available", True)),

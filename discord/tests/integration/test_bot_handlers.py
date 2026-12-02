@@ -708,3 +708,62 @@ async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_o
     msg_thread_3.content = "Tercera consulta tras esperar"
     await bot.on_message(msg_thread_3)
     assert bot.ollama_client.chat.await_count == 3
+
+
+async def test_guarded_rag_context_passes_clean_recent_history_and_invokes_stateless_ollama(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """When RAG_CONTEXT_API_URL is set, bot forwards last 4 clean turns to /agent/context and sends history=() to Ollama."""
+    from dmai_discord.ollama_client import GuardedContextPayload
+
+    env_with_rag = dict(test_env_vars)
+    env_with_rag["RAG_CONTEXT_API_URL"] = "http://api-agent:8000"
+    bot = _make_bot(env_with_rag, fake_guild, fake_mongo_collection, fake_history_collection)
+
+    player_role_id = test_env_vars["PLAYER_ROLE_ID"]
+    player = FakeMember(user_id=8801, role_ids=[player_role_id])
+    fake_guild.cached_members[8801] = player
+    dm_channel = FakeDMChannel()
+
+    # Seed prior Karma turn in history_store
+    await bot.history_store.append_exchange(
+        session_key="discord:dm:8801",
+        user_content="¿Qué es el Karma?",
+        assistant_content="El Karma mide el equilibrio espiritual.\n\nFuentes del manual:\n- karma.md :: 1. Karma",
+    )
+
+    bot.ollama_client.fetch_guarded_context = AsyncMock(
+        return_value=GuardedContextPayload(
+            session_key="discord:dm:8801",
+            intent="rules_query",
+            decision="ready_for_ollama",
+            allow_llm=True,
+            system_prompt="STRICT_SYSTEM_PROMPT",
+            user_prompt="[CONTEXTO DEL MANUAL]\nLa Cordura mide la estabilidad mental.\n\n[CONSULTA DEL JUGADOR]\n¿Cómo funciona la Cordura?",
+            rewritten_query="¿Cómo funciona la Cordura?",
+            sources=["sistema_de_cordura.md :: 1. Cordura"],
+        )
+    )
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "¿Cómo funciona la Cordura?"
+    await bot.on_message(msg)
+
+    # fetch_guarded_context received only the recent history from this session
+    bot.ollama_client.fetch_guarded_context.assert_awaited_once()
+    fgc_kwargs = bot.ollama_client.fetch_guarded_context.call_args.kwargs
+    assert fgc_kwargs["session_key"] == "discord:dm:8801"
+    assert len(fgc_kwargs["recent_history"]) == 2
+
+    # Final Ollama call is strictly stateless (history=()) with only guarded prompt
+    bot.ollama_client.chat.assert_awaited_once()
+    chat_kwargs = bot.ollama_client.chat.call_args.kwargs
+    assert chat_kwargs["history"] == ()
+    assert chat_kwargs["system_prompt_override"] == "STRICT_SYSTEM_PROMPT"
+    assert "karma" not in chat_kwargs["user_message"].lower()
+    assert "cordura" in chat_kwargs["user_message"].lower()

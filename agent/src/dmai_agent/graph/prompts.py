@@ -19,7 +19,7 @@ ANTI_CONTAMINATION_SYSTEM_PROMPT = """Eres DM-AI, un asistente Dungeon Máster c
 Responde siempre en español con un tono claro, cercano y didáctico para un perfil uniforme de jugador.
 
 REGLAS OBLIGATORIAS DE CERO INVENCIÓN Y CERO RELLENO DE VACÍOS:
-1. Usa EXCLUSIVAMENTE la información presente en [CONTEXTO DEL MANUAL], y cuando aplique, en [ESTADO ACTUAL DE LA FICHA DE PERSONAJE], [DOCUMENTOS DISPONIBLES DEL MANUAL] e [HISTORIAL RECIENTE DE LA SESIÓN].
+1. Usa EXCLUSIVAMENTE la información presente en [CONTEXTO DEL MANUAL], y cuando aplique, en [ESTADO ACTUAL DE LA FICHA DE PERSONAJE] y [DOCUMENTOS DISPONIBLES DEL MANUAL].
 2. Está ESTRICTAMENTE PROHIBIDO usar conocimiento previo del modelo o reglas de D&D (5e/3.5), Pathfinder, World of Warcraft u otros sistemas externos.
 3. NUNCA rellenes vacíos, detalles ausentes, cifras, costes, requisitos, duraciones, efectos ni límites que no aparezcan explícitamente en el contexto recuperado. Si falta cualquier información para responder parcial o totalmente, declara de forma explícita que no dispones de esa información en el manual o en los datos de la sesión.
 4. Al listar opciones (razas, linajes, atributos, talentos, rasgos, profesiones, hechizos o aptitudes heroicas), incluye ÚNICAMENTE las que aparezcan en el contexto y explica cada una en su propia viñeta sin mezclar reglas de distintos elementos o estados.
@@ -77,20 +77,59 @@ def ensure_sources_appended(response_text: str, sources: Sequence[str]) -> str:
     return f"{base_text}\n\n{block}"
 
 
+QUERY_REWRITER_SYSTEM_PROMPT = """Eres un reescritor de consultas para un motor de búsqueda vectorial de reglas de rol.
+Tu única tarea es transformar [CONSULTA ACTUAL] en una consulta autocontenida y concisa en español para buscar en el manual.
+
+REGLAS ESTRICTAS:
+1. Si [CONSULTA ACTUAL] es una pregunta de seguimiento dependiente del contexto anterior (por ejemplo, usa pronombres, elipsis o preguntas cortas como "¿y cómo se recupera?", "¿cuánto cuesta?", "¿qué requisitos tiene?"), reescríbela incorporando explícitamente el tema o mecánica del turno anterior para que se entienda por sí sola.
+2. Si [CONSULTA ACTUAL] introduce un tema, regla o mecánica nueva o distinta al turno anterior (cambio de tema explícito, por ejemplo pasar de Karma a Cordura), DESCARTA por completo el tema anterior y genera una consulta enfocada EXCLUSIVAMENTE en el tema nuevo, sin mencionar ningún término ni concepto de turnos previos.
+3. Si [CONSULTA ACTUAL] ya es autocontenida, devuélvela limpia y directa sin añadir conceptos ajenos.
+4. Devuelve ÚNICAMENTE la consulta reescrita en una sola línea, sin comillas, sin prefijos y sin explicaciones."""
+
+
+def sanitize_turn_content(content: str) -> str:
+    """Strip retrieved manual chunks, fragment headers, and citation blocks from a turn before query rewriting."""
+    text = (content or "").strip()
+    if not text:
+        return ""
+    for marker in ("[CONTEXTO DEL MANUAL]", "--- Fragmento ", "Fuentes del manual:"):
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx].rstrip()
+    return text.strip()
+
+
+def build_query_rewriter_prompt(
+    query: str,
+    history: Sequence[ConversationTurn],
+    max_messages: int = 4,
+) -> str:
+    """Build the query-rewriter user prompt with only the last 2-4 clean (user, assistant) messages."""
+    bounded_window = max(2, min(int(max_messages), 4))
+    clean_lines: list[str] = []
+    for turn in list(history)[-bounded_window:]:
+        if turn.role not in ("user", "assistant"):
+            continue
+        cleaned = sanitize_turn_content(turn.content)
+        if not cleaned:
+            continue
+        role_label = "Jugador" if turn.role == "user" else "Asistente"
+        clean_lines.append(f"{role_label}: {cleaned}")
+
+    sections: list[str] = []
+    if clean_lines:
+        sections.append("[HISTORIAL RECIENTE LIMPIO]\n" + "\n".join(clean_lines))
+    sections.append(f"[CONSULTA ACTUAL]\n{query.strip()}")
+    return "\n\n".join(sections)
+
+
 def build_greeting_user_prompt(
     query: str,
     history: Sequence[ConversationTurn] | None = None,
 ) -> str:
-    """Build user prompt for a pure natural greeting delegated to Ollama without Qdrant."""
-    sections: list[str] = []
-    if history:
-        hist_lines = ["[HISTORIAL RECIENTE DE LA SESIÓN]"]
-        for turn in history[-4:]:
-            role_label = "Jugador" if turn.role == "user" else "Asistente"
-            hist_lines.append(f"{role_label}: {turn.content}")
-        sections.append("\n".join(hist_lines))
-    sections.append(f"[SALUDO DEL JUGADOR]\n{query.strip()}")
-    return "\n\n".join(sections)
+    """Build stateless user prompt for a pure natural greeting delegated to Ollama without Qdrant."""
+    _ = history  # Intentionally unused: final Ollama payloads must remain stateless.
+    return f"[SALUDO DEL JUGADOR]\n{query.strip()}"
 
 
 def build_user_context_prompt(
@@ -147,12 +186,7 @@ def build_user_context_prompt(
                 sheet_lines.append(f"- {note}")
         sections.append("\n".join(sheet_lines))
 
-    if history:
-        hist_lines = ["[HISTORIAL RECIENTE DE LA SESIÓN]"]
-        for turn in history:
-            role_label = "Jugador" if turn.role == "user" else "Asistente"
-            hist_lines.append(f"{role_label}: {turn.content}")
-        sections.append("\n".join(hist_lines))
+    _ = history  # Intentionally unused: final RAG generation is strictly stateless with respect to chat history.
 
     sections.append(f"[CONSULTA DEL JUGADOR]\n{query.strip()}")
     return "\n\n".join(sections)

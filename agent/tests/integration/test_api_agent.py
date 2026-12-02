@@ -317,3 +317,133 @@ def test_docker_compose_api_agent_has_hf_cache_volume_and_healthcheck_start_peri
     assert "OLLAMA_BASE_URL=${OLLAMA_BASE_URL}" in compose_text
     assert "OLLAMA_MODEL=${OLLAMA_MODEL}" in compose_text
     assert "start_period:" in compose_text
+
+
+@pytest.mark.asyncio
+async def test_e2e_dm_karma_then_cordura_stateless_rag_isolation() -> None:
+    """AC-4.1: In a single DM session, asking about Karma then Cordura yields a pure Cordura answer with zero Karma leakage."""
+    from dmai_agent.graph.prompts import QUERY_REWRITER_SYSTEM_PROMPT
+    from dmai_agent.rag.schemas import ChunkPayload
+
+    karma_chunk = SearchResult(
+        chunk_id="chunk-karma-e2e",
+        text="El Karma representa la afinidad espiritual del héroe y permite invocar bendiciones.",
+        score=0.06,
+        payload=ChunkPayload(
+            doc_id="sistema_de_karma",
+            tipo="regla",
+            categoria="reglas_sistema",
+            nivel_rango="general",
+            fuente="sistema_de_karma.md :: 1. Qué es el Karma",
+        ),
+    )
+    cordura_chunk = SearchResult(
+        chunk_id="chunk-cordura-e2e",
+        text="La Cordura mide la resistencia psicológica frente al horror cósmico y se recupera con descanso prolongado.",
+        score=0.065,
+        payload=ChunkPayload(
+            doc_id="sistema_de_cordura",
+            tipo="regla",
+            categoria="reglas_sistema",
+            nivel_rango="general",
+            fuente="sistema_de_cordura.md :: 1. Qué es la Cordura",
+        ),
+    )
+
+    class DualTopicRetriever(FakeHybridRetriever):
+        def search(self, query: str, filters=None, limit: int = 5, score_threshold=None):  # type: ignore[override]
+            self.calls.append({"query": query, "filters": filters, "limit": limit, "score_threshold": score_threshold})
+            if "cordura" in query.lower():
+                return [cordura_chunk]
+            return [karma_chunk]
+
+    class DualTopicLLM(DeterministicFakeLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
+            if system_prompt == QUERY_REWRITER_SYSTEM_PROMPT:
+                actual = user_prompt.lower().split("[consulta actual]")[-1]
+                if "cordura" in actual:
+                    return "¿Cómo funciona la Cordura?"
+                return "¿Qué es el Karma?"
+            if "cordura" in user_prompt.lower():
+                return "La Cordura mide la resistencia psicológica frente al horror cósmico."
+            return "El Karma representa la afinidad espiritual del héroe."
+
+    llm = DualTopicLLM(model_id="test-ollama-model", quantization_active="ollama")
+    mongo_client = FakeMotorClient()
+    persistence = MongoPersistenceService(client=mongo_client)
+    retriever = DualTopicRetriever(results=[])
+    qdrant_client = FakeQdrantClient()
+
+    def runtime_factory(cfg: Settings) -> AgentRuntime:
+        workflow = AgentWorkflow(
+            retriever=retriever,
+            llm_client=llm,
+            persistence=persistence,
+            score_threshold=0.015,
+        )
+        return AgentRuntime(
+            settings=cfg,
+            qdrant_client=qdrant_client,
+            retriever=retriever,
+            llm_client=llm,
+            persistence=persistence,
+            workflow=workflow,
+            model_id=llm.model_id,
+            quantization_active=llm.quantization_active,
+            model_loaded=True,
+        )
+
+    app = create_app(settings=_make_settings(), runtime_factory=runtime_factory)
+
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            dm_session = "discord:dm:user42:chan99"
+
+            # Turn 1: Karma
+            resp_karma = await client.post(
+                "/agent/query",
+                json={"session_key": dm_session, "query": "¿Qué es el Karma?"},
+            )
+            assert resp_karma.status_code == 200
+            karma_data = resp_karma.json()
+            assert "karma" in karma_data["response"].lower()
+            assert karma_data["sources"] == ["sistema_de_karma.md :: 1. Qué es el Karma"]
+
+            # Turn 2: Cordura immediately after Karma in the same DM
+            resp_cordura = await client.post(
+                "/agent/query",
+                json={"session_key": dm_session, "query": "¿Y cómo funciona la Cordura?"},
+            )
+            assert resp_cordura.status_code == 200
+            cordura_data = resp_cordura.json()
+            assert "cordura" in cordura_data["response"].lower()
+            assert "karma" not in cordura_data["response"].lower()
+            assert cordura_data["sources"] == ["sistema_de_cordura.md :: 1. Qué es la Cordura"]
+
+            # Verify final generation prompt sent to Ollama was strictly stateless
+            final_llm_prompt = llm.calls[-1]["user_prompt"]
+            assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in final_llm_prompt
+            assert "karma" not in final_llm_prompt.lower()
+            assert "cordura" in final_llm_prompt.lower()
+
+            # Verify /agent/context also accepts clean recent_history and returns stateless user_prompt
+            ctx_resp = await client.post(
+                "/agent/context",
+                json={
+                    "session_key": "discord:dm:user99:chan88",
+                    "query": "¿Cómo funciona la Cordura?",
+                    "recent_history": [
+                        {"role": "user", "content": "¿Qué es el Karma?"},
+                        {"role": "assistant", "content": "El Karma es afinidad espiritual."},
+                    ],
+                },
+            )
+            assert ctx_resp.status_code == 200
+            ctx_data = ctx_resp.json()
+            assert ctx_data["allow_llm"] is True
+            assert ctx_data["rewritten_query"] == "¿Cómo funciona la Cordura?"
+            assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in ctx_data["user_prompt"]
+            assert "karma" not in ctx_data["user_prompt"].lower()
+            assert "cordura" in ctx_data["user_prompt"].lower()

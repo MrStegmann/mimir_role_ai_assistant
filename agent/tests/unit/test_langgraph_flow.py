@@ -315,3 +315,241 @@ async def test_prompt_context_truncated_to_char_budget(
     await workflow.ainvoke(session_key="discord:thread:203", query="¿Cómo funciona la iniciativa en combate?")
     assert "x" * 301 not in llm.calls[0]["user_prompt"]
     assert "x" * 300 in llm.calls[0]["user_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_query_rewriter_receives_only_last_4_clean_messages_excluding_qdrant_chunks() -> None:
+    """AC-1.1: Query rewriter receives at most the last 2-4 clean messages and zero Qdrant chunks or sources."""
+    from dmai_agent.graph.prompts import QUERY_REWRITER_SYSTEM_PROMPT
+    from dmai_agent.persistence.schemas import ConversationTurn
+    from tests.unit.test_mongo_store import FakeMotorClient, MongoPersistenceService
+
+    persistence = MongoPersistenceService(client=FakeMotorClient())
+    session_key = "discord:dm:user10:chan20"
+
+    # Seed 3 prior turns (6 messages) with embedded Qdrant chunks / sources markers in assistant responses
+    await persistence.save_turn(
+        session_key=session_key,
+        user_query="Turno antiguo 1 sobre Espadas",
+        assistant_response="Las espadas infligen 1d8.\n\nFuentes del manual:\n- armas.md :: Espadas",
+        sources=["armas.md :: Espadas"],
+        character_sheet=None,
+    )
+    await persistence.save_turn(
+        session_key=session_key,
+        user_query="Turno 2 sobre Armaduras",
+        assistant_response=(
+            "La armadura ligera reduce 2 puntos de daño.\n\n"
+            "[CONTEXTO DEL MANUAL]\n--- Fragmento 1 (Fuente: armaduras.md) ---\nChunk crudo secreto"
+        ),
+        sources=["armaduras.md :: Ligeras"],
+        character_sheet=None,
+    )
+    await persistence.save_turn(
+        session_key=session_key,
+        user_query="¿Qué es el Karma?",
+        assistant_response="El Karma mide la resonancia espiritual.\n\nFuentes del manual:\n- karma.md :: 1. Karma",
+        sources=["karma.md :: 1. Karma"],
+        character_sheet=None,
+    )
+
+    karma_recovery_chunk = SearchResult(
+        chunk_id="chunk-karma-rec",
+        text="El Karma se recupera descansando en un santuario o realizando actos virtuosos.",
+        score=0.051,
+        payload=ChunkPayload(
+            doc_id="sistema_de_karma",
+            tipo="regla",
+            categoria="reglas_sistema",
+            nivel_rango="general",
+            fuente="sistema_de_karma.md :: 2. Recuperación de Karma",
+        ),
+    )
+
+    class RewriterAwareLLM(DeterministicFakeLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
+            if system_prompt == QUERY_REWRITER_SYSTEM_PROMPT:
+                return "¿Cómo se recupera el Karma?"
+            return "El Karma se recupera descansando en un santuario."
+
+    retriever = FakeHybridRetriever(results=[karma_recovery_chunk])
+    llm = RewriterAwareLLM()
+    workflow = AgentWorkflow(
+        retriever=retriever,
+        llm_client=llm,
+        persistence=persistence,
+        score_threshold=0.015,
+    )
+
+    state = await workflow.ainvoke(session_key=session_key, query="¿y cómo se recupera?")
+
+    assert len(llm.calls) == 2
+    rewriter_call = llm.calls[0]
+    generation_call = llm.calls[1]
+
+    # AC-1.1: Only last 4 clean messages (Turns 2 & 3), no Turn 1, no Qdrant chunks/sources
+    assert rewriter_call["system_prompt"] == QUERY_REWRITER_SYSTEM_PROMPT
+    assert "Turno antiguo 1 sobre Espadas" not in rewriter_call["user_prompt"]
+    assert "Turno 2 sobre Armaduras" in rewriter_call["user_prompt"]
+    assert "¿Qué es el Karma?" in rewriter_call["user_prompt"]
+    assert "[CONTEXTO DEL MANUAL]" not in rewriter_call["user_prompt"]
+    assert "--- Fragmento" not in rewriter_call["user_prompt"]
+    assert "Chunk crudo secreto" not in rewriter_call["user_prompt"]
+    assert "Fuentes del manual:" not in rewriter_call["user_prompt"]
+
+    # AC-1.2 & AC-2.1: Follow-up rewritten with subject and sent to Qdrant
+    assert state["rewritten_query"] == "¿Cómo se recupera el Karma?"
+    assert retriever.calls[0]["query"] == "¿Cómo se recupera el Karma?"
+
+    # AC-2.2: Final generation payload is completely stateless (no chat history block)
+    assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in generation_call["user_prompt"]
+    assert "Turno 2 sobre Armaduras" not in generation_call["user_prompt"]
+    assert "armaduras" not in generation_call["user_prompt"].lower()
+    assert "[CONSULTA DEL JUGADOR]\n¿Cómo se recupera el Karma?" in generation_call["user_prompt"]
+    assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in generation_call["system_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_topic_switch_karma_to_cordura_is_stateless_and_clean_in_logs() -> None:
+    """AC-1.3, AC-2.1, AC-2.2, AC-2.3: Explicit topic switch (Karma -> Cordura) discards Karma from query, final prompt, and logs."""
+    from loguru import logger
+    from dmai_agent.graph.prompts import QUERY_REWRITER_SYSTEM_PROMPT
+    from tests.unit.test_mongo_store import FakeMotorClient, MongoPersistenceService
+
+    persistence = MongoPersistenceService(client=FakeMotorClient())
+    session_key = "discord:dm:player42:chan77"
+
+    karma_chunk = SearchResult(
+        chunk_id="chunk-karma-1",
+        text="El Karma refleja el equilibrio espiritual del personaje y otorga puntos de destino.",
+        score=0.055,
+        payload=ChunkPayload(
+            doc_id="sistema_de_karma",
+            tipo="regla",
+            categoria="reglas_sistema",
+            nivel_rango="general",
+            fuente="sistema_de_karma.md :: 1. Qué es el Karma",
+        ),
+    )
+    cordura_chunk = SearchResult(
+        chunk_id="chunk-cordura-1",
+        text="La Cordura mide la estabilidad mental ante horrores sobrenaturales y se reduce al fallar tiradas de Voluntad.",
+        score=0.062,
+        payload=ChunkPayload(
+            doc_id="sistema_de_cordura",
+            tipo="regla",
+            categoria="reglas_sistema",
+            nivel_rango="general",
+            fuente="sistema_de_cordura.md :: 1. Qué es la Cordura",
+        ),
+    )
+
+    class TopicAwareRetriever(FakeHybridRetriever):
+        def search(self, query: str, filters=None, limit: int = 5, score_threshold=None):  # type: ignore[override]
+            self.calls.append({"query": query, "filters": filters, "limit": limit, "score_threshold": score_threshold})
+            if "cordura" in query.lower():
+                return [cordura_chunk]
+            return [karma_chunk]
+
+    class TopicAwareLLM(DeterministicFakeLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
+            if system_prompt == QUERY_REWRITER_SYSTEM_PROMPT:
+                if "cordura" in user_prompt.lower().split("[consulta actual]")[-1]:
+                    return "¿Cómo funciona la Cordura en el manual?"
+                return "¿Cómo funciona el Karma en el manual?"
+            if "cordura" in user_prompt.lower():
+                return "La Cordura mide la estabilidad mental ante horrores sobrenaturales."
+            return "El Karma refleja el equilibrio espiritual del personaje."
+
+    retriever = TopicAwareRetriever(results=[])
+    llm = TopicAwareLLM()
+    workflow = AgentWorkflow(
+        retriever=retriever,
+        llm_client=llm,
+        persistence=persistence,
+        score_threshold=0.015,
+    )
+
+    # Turn 1: Karma
+    turn1 = await workflow.ainvoke(session_key=session_key, query="Explícame las reglas del Karma")
+    assert "Karma" in turn1["response"]
+
+    # Capture debug logs for Turn 2
+    captured_final_prompts: list[str] = []
+    sink_id = logger.add(
+        lambda msg: captured_final_prompts.append(str(msg.record["extra"].get("final_user_prompt", "")))
+        if msg.record["message"] == "llm_final_prompt"
+        else None,
+        level="DEBUG",
+    )
+    try:
+        # Turn 2: Explicit topic switch to Cordura
+        turn2 = await workflow.ainvoke(session_key=session_key, query="Ahora explícame cómo funciona la Cordura")
+    finally:
+        logger.remove(sink_id)
+
+    assert turn2["rewritten_query"] == "¿Cómo funciona la Cordura en el manual?"
+    assert retriever.calls[-1]["query"] == "¿Cómo funciona la Cordura en el manual?"
+    assert "karma" not in retriever.calls[-1]["query"].lower()
+
+    final_gen_call = llm.calls[-1]
+    assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in final_gen_call["user_prompt"]
+    assert "karma" not in final_gen_call["user_prompt"].lower()
+    assert "cordura" in final_gen_call["user_prompt"].lower()
+    assert "karma" not in turn2["response"].lower()
+    assert "cordura" in turn2["response"].lower()
+    assert turn2["sources"] == ["sistema_de_cordura.md :: 1. Qué es la Cordura"]
+
+    # AC-2.3: Execution logs of the final prompt contain zero references to Karma
+    assert len(captured_final_prompts) == 1
+    assert "karma" not in captured_final_prompts[0].lower()
+    assert "cordura" in captured_final_prompts[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_session_isolation_across_distinct_user_and_channel_keys() -> None:
+    """AC-3.1: Distinct session keys (user_id + channel_id / thread_id) never leak history across sessions."""
+    from dmai_agent.graph.prompts import QUERY_REWRITER_SYSTEM_PROMPT
+    from tests.unit.test_mongo_store import FakeMotorClient, MongoPersistenceService
+
+    persistence = MongoPersistenceService(client=FakeMotorClient())
+    session_a = "discord:dm:userA:chan1"
+    session_b = "discord:dm:userB:chan2"
+
+    await persistence.save_turn(
+        session_key=session_a,
+        user_query="¿Cómo funciona el Karma?",
+        assistant_response="El Karma es exclusivo de la sesión A.",
+        sources=[],
+        character_sheet=None,
+    )
+
+    chunk = SearchResult(
+        chunk_id="chunk-gen",
+        text="Regla general del manual.",
+        score=0.05,
+        payload=ChunkPayload(
+            doc_id="reglas",
+            tipo="regla",
+            categoria="general",
+            nivel_rango="general",
+            fuente="reglas.md :: General",
+        ),
+    )
+    llm = DeterministicFakeLLMClient(canned_response="Respuesta aislada para sesión B.")
+    workflow = AgentWorkflow(
+        retriever=FakeHybridRetriever(results=[chunk]),
+        llm_client=llm,
+        persistence=persistence,
+        score_threshold=0.015,
+    )
+
+    # First turn in session_b must see ZERO history from session_a (rewriter skipped, only 1 LLM call)
+    state_b = await workflow.ainvoke(session_key=session_b, query="¿Cómo funciona la Cordura?")
+    assert len(llm.calls) == 1
+    assert llm.calls[0]["system_prompt"] != QUERY_REWRITER_SYSTEM_PROMPT
+    assert "karma" not in llm.calls[0]["user_prompt"].lower()
+    assert "sesión a" not in llm.calls[0]["user_prompt"].lower()
+    assert state_b["rewritten_query"] == "¿Cómo funciona la Cordura?"

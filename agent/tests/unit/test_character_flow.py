@@ -39,10 +39,10 @@ def test_non_linear_updates_and_suggested_next_step_sequence() -> None:
     assert "Formato esperado" in step_attr
     assert "Fuerza" in step_attr
 
-    # Step 2b: User sets attributes -> next incomplete step in recommended sequence is talentos
-    sheet, _ = apply_non_linear_updates(sheet, "atributos: Fuerza 15, Agilidad 12")
+    # Step 2b: User sets official manual attributes -> next incomplete step in recommended sequence is talentos
+    sheet, _ = apply_non_linear_updates(sheet, "atributos: Fuerza 3, Inteligencia 2")
     assert sheet.raza_linaje == "Enano"
-    assert sheet.atributos == {"Fuerza": 15, "Agilidad": 12}
+    assert sheet.atributos == {"Fuerza": 3, "Inteligencia": 2}
     step_tal = compute_next_suggested_step(sheet)
     assert "talentos" in step_tal
     assert "Formato esperado" in step_tal
@@ -101,6 +101,34 @@ async def test_character_creation_rule_consultation_connects_with_active_sheet(
     assert "### Conexión con tu Ficha Activa" in turn2["response"]
     assert "Raza/Linaje=Enano" in turn2["response"]
     assert "Atributos=(Fuerza 15)" in turn2["response"]
+
+
+def test_character_flow_official_attributes_and_manual_scales() -> None:
+    """Only the 7 official manual attributes are extracted (including Inteligencia); external RPG attributes are ignored."""
+    from dmai_agent.graph.character_flow import build_character_consultation_notes
+
+    sheet = CharacterSheet(session_key="discord:thread:attrs-official")
+    updated, _ = apply_non_linear_updates(
+        sheet,
+        "atributos: Inteligencia 5, Destreza 3, Agilidad 12, Intelecto 14, Espíritu 10, Aguante 9, Percepción 8",
+    )
+    assert updated.atributos == {"Inteligencia": 5, "Destreza": 3}
+
+    empty_notes = build_character_consultation_notes(
+        CharacterSheet(session_key="discord:thread:attrs-empty"),
+        "¿Qué atributos me recomiendas asignar?",
+    )
+    joined_empty = " ".join(empty_notes)
+    assert "Agilidad" not in joined_empty
+    assert "Intelecto" not in joined_empty
+    assert "14" not in joined_empty
+    assert "Novato" in joined_empty
+
+    filled_notes = build_character_consultation_notes(updated, "¿Cómo subo mi Inteligencia?")
+    joined_filled = " ".join(filled_notes)
+    assert "Intelecto" not in joined_filled
+    assert "15" not in joined_filled
+    assert "Inteligencia" in joined_filled
 
 
 def test_reset_confirmation_flow_protects_active_sheet() -> None:

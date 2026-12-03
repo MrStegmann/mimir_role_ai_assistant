@@ -117,3 +117,27 @@ async def test_ollama_client_maps_timeout_connection_and_http_errors() -> None:
         )
         with pytest.raises(OllamaResponseError):
             await client.generate("SYS", "USER")
+
+
+@pytest.mark.asyncio
+async def test_ollama_client_detects_done_reason_length_truncation() -> None:
+    def truncated_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": "Regla parcial de combate.\n- "},
+                "done": True,
+                "done_reason": "length",
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(truncated_handler)) as http_client:
+        client = OllamaLLMClient(
+            base_url="http://localhost:11434",
+            model="llama3.1:8b",
+            http_client=http_client,
+        )
+        result = await client.generate("SYS", "USER")
+        assert "Regla parcial de combate." in result
+        assert "límite de longitud" in result
+        assert not result.startswith("- ")

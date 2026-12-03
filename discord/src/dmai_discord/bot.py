@@ -373,9 +373,18 @@ class DMAIDiscordBot(commands.Bot):
                 await channel.send(OllamaEmptyResponseError().user_message)
                 return
 
-            if guarded_sources and "Fuentes del manual:" not in response_text:
-                sources_lines = "\n".join(f"- {src}" for src in guarded_sources)
-                response_text = f"{response_text}\n\nFuentes del manual:\n{sources_lines}"
+            if guarded_sources:
+                unique_sources: list[str] = []
+                for src in guarded_sources:
+                    cleaned_src = src.strip()
+                    if cleaned_src and cleaned_src not in unique_sources:
+                        unique_sources.append(cleaned_src)
+                if unique_sources:
+                    if "Fuentes del manual:" in response_text:
+                        idx = response_text.find("Fuentes del manual:")
+                        response_text = response_text[:idx].rstrip()
+                    sources_lines = "\n".join(f"- {src}" for src in unique_sources)
+                    response_text = f"{response_text}\n\nFuentes del manual:\n{sources_lines}"
 
             await self.history_store.append_exchange(
                 session_key=session_key,

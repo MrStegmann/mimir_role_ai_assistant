@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import re
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
 from loguru import logger
+
+TRUNCATION_NOTICE = (
+    "\n\n*(Nota: la respuesta alcanzó el límite de longitud del modelo y podría estar incompleta.)*"
+)
+_DANGLING_TAIL_RE = re.compile(r"\n+(?:[-*•]\s*|#{1,6}\s*|\*\*[^*\n]+:\*\*\s*)$")
+
+
+def _clean_truncated_response(text: str) -> str:
+    """Remove dangling empty list items or headings left by a length-truncated generation."""
+    cleaned = text.strip()
+    cleaned = _DANGLING_TAIL_RE.sub("", cleaned).rstrip()
+    return f"{cleaned}{TRUNCATION_NOTICE}"
 
 
 @runtime_checkable
@@ -154,7 +167,17 @@ class OllamaLLMClient:
                 "Ollama devolvió una respuesta vacía o sin campo message.content."
             )
 
-        return content.strip()
+        cleaned_content = content.strip()
+        done_reason = data.get("done_reason") if isinstance(data, dict) else None
+        if done_reason == "length":
+            logger.warning(
+                "Respuesta de Ollama truncada por límite de longitud (done_reason='length')",
+                model=self.model,
+                response_chars=len(cleaned_content),
+            )
+            return _clean_truncated_response(cleaned_content)
+
+        return cleaned_content
 
     async def check_health(self, timeout_seconds: float = 2.0) -> bool:
         """Non-blocking lightweight connectivity check against Ollama GET /api/tags."""

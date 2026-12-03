@@ -767,3 +767,61 @@ async def test_guarded_rag_context_passes_clean_recent_history_and_invokes_state
     assert chat_kwargs["system_prompt_override"] == "STRICT_SYSTEM_PROMPT"
     assert "karma" not in chat_kwargs["user_message"].lower()
     assert "cordura" in chat_kwargs["user_message"].lower()
+
+
+async def test_bot_replaces_llm_hallucinated_sources_block_with_guarded_sources(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """Bot MUST strip any LLM-authored 'Fuentes del manual:' block and enforce verified guarded_sources."""
+    from dmai_discord.ollama_client import GuardedContextPayload
+
+    env_with_rag = {**test_env_vars, "RAG_CONTEXT_API_URL": "http://api-agent:8000"}
+    bot = _make_bot(
+        env_with_rag,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+    )
+
+    player_role_id = test_env_vars["PLAYER_ROLE_ID"]
+    player = FakeMember(user_id=8802, role_ids=[player_role_id])
+    fake_guild.cached_members[8802] = player
+    dm_channel = FakeDMChannel()
+
+    bot.ollama_client.fetch_guarded_context = AsyncMock(
+        return_value=GuardedContextPayload(
+            session_key="discord:dm:8802",
+            intent="rules_query",
+            decision="ready_for_ollama",
+            allow_llm=True,
+            system_prompt="STRICT_SYSTEM_PROMPT",
+            user_prompt="[CONTEXTO DEL MANUAL]\nRegla verificada.\n\n[CONSULTA DEL JUGADOR]\n¿Qué es la Cordura?",
+            rewritten_query="¿Qué es la Cordura?",
+            sources=["gu_a_oficial_de_recursos_del_sistema_v1_0.md :: Cordura"],
+        )
+    )
+    bot.ollama_client.chat = AsyncMock(
+        return_value=OllamaChatResponse(
+            model=test_env_vars["OLLAMA_MODEL"],
+            message=OllamaResponseMessage(
+                role="assistant",
+                content="La Cordura es el recurso de Sombras.\n\nFuentes del manual:\n- Invented_Guide.md :: Fake",
+            ),
+            done=True,
+        )
+    )
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "¿Qué es la Cordura?"
+    await bot.on_message(msg)
+
+    assert len(dm_channel.sent_messages) == 1
+    sent = dm_channel.sent_messages[0]
+    assert "La Cordura es el recurso de Sombras." in sent
+    assert "Invented_Guide.md" not in sent
+    assert "Fuentes del manual:\n- gu_a_oficial_de_recursos_del_sistema_v1_0.md :: Cordura" in sent

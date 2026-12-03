@@ -68,12 +68,13 @@ La configuración del agente está centralizada en [`Settings`](file:///d:/Githu
 | `MANUAL_DIR` | `manual_dir` | `Path("docs/manual")` | Ruta física a los documentos del manual (`.md`, `.txt`, `.csv`). |
 | `EMBEDDING_MODEL_NAME` | `embedding_model_name` | `"BAAI/bge-m3"` | Modelo local de Hugging Face para embeddings híbridos. |
 | `EMBEDDING_DEVICE` | `embedding_device` | `"cpu"` | Dispositivo PyTorch para cálculo de embeddings (`cpu` / `cuda`). |
+| `EMBEDDING_MAX_LENGTH` | `embedding_max_length` | `1024` | Longitud máxima de tokens por fragmento al generar embeddings en `BAAI/bge-m3` (`128`–`8192`). |
 
 ### 2.2. Chunking Estructural y Recuperación RAG
 | Variable | Propiedad en `Settings` | Valor por Defecto | Descripción |
 | :--- | :--- | :--- | :--- |
-| `CHUNK_MAX_CHARS` | `chunk_max_chars` | `1800` | Límite máximo de caracteres por fragmento narrativo ($\ge 100$). |
-| `RAG_TOP_K` | `rag_top_k` | `3` | Número máximo de fragmentos devueltos por consulta ($\ge 1$). |
+| `CHUNK_MAX_CHARS` | `chunk_max_chars` | `1800` | Límite máximo de caracteres por fragmento (narrativa y tablas divididas por grupos de filas, $\ge 100$). |
+| `RAG_TOP_K` | `rag_top_k` | `5` | Número máximo de fragmentos devueltos por consulta ($\ge 1$). |
 | `RAG_SCORE_THRESHOLD` | `rag_score_threshold` | `0.015` | Umbral mínimo de puntuación RRF para considerar válido un chunk. |
 | `RAG_CONTEXT_MAX_CHARS` | `rag_context_max_chars` | `3000` | Presupuesto máximo de caracteres del contexto RAG enviado al LLM ($\ge 200$). |
 
@@ -141,11 +142,12 @@ El núcleo de decisión del agente reside en [`AgentWorkflow`](file:///d:/Github
 flowchart TD
     START((START)) --> V["validate_and_route<br/>1. Carga sesión y ficha de MongoDB<br/>2. Clasifica intent con DomainPreFilter"]
 
-    V -->|"intent == greeting_help"| H["fixed_help_response<br/>decision = help_template<br/>llm_invoked = False"]
+    V -->|"intent == greeting"| H["generate_greeting<br/>decision = greeting_llm<br/>llm_invoked = True (sin Qdrant)"]
     V -->|"intent == out_of_domain"| O["fixed_out_of_domain_response<br/>decision = out_of_domain_cutoff<br/>llm_invoked = False"]
-    V -->|"intent in (rules_query, character_creation)"| R["retrieve_from_qdrant<br/>HybridRetriever.search(top_k)"]
+    V -->|"intent in (rules_query, character_creation)"| RW["rewrite_query<br/>Consulta autocontenida (2-4 turnos limpios)"]
+    RW --> R["retrieve_from_qdrant<br/>HybridRetriever.search(top_k)"]
 
-    R --> E["evaluate_threshold<br/>Filtra doc.score >= score_threshold (0.015)<br/>Extrae fuentes únicas (uso interno; no se exponen al jugador)"]
+    R --> E["evaluate_threshold<br/>Filtra doc.score >= score_threshold (0.015)"]
 
     E -->|"valid_docs vacío<br/>(y no es acción pura de ficha)"| N["fixed_no_data_response<br/>decision = no_data_cutoff<br/>llm_invoked = False"]
     E -->|"valid_docs >= 1<br/>O acción pura de ficha"| G["generate_response"]
@@ -153,13 +155,13 @@ flowchart TD
     subgraph NodoGeneracion["Nodo generate_response"]
         G1["¿intent == character_creation?"] -->|"Sí: resolve_character_turn()"| G2{"¿Es acción pura?<br/>(ver ficha / confirmar reset)"}
         G2 -->|"Sí"| G_SHEET["decision = sheet_action<br/>llm_invoked = False"]
-        G2 -->|"No (o rules_query)"| G3["Trunca chunks a context_max_chars (3000)<br/>Construye prompt con [CONTEXTO DEL MANUAL]"]
+        G2 -->|"No (o rules_query)"| G3["Trunca chunks a context_max_chars (3000)<br/>Extrae prompt_sources post-truncado<br/>Construye prompt stateless con [CONTEXTO DEL MANUAL]"]
         G1 -->|"No"| G3
         G3 --> G4["InferenceGate.slot() (FIFO Semaphore)"]
         G4 -->|"Timeout en cola (>60s)"| G_BUSY["decision = system_busy<br/>llm_invoked = False"]
-        G4 -->|"Slot adquirido"| G5["llm_client.generate()<br/>con timeout (90s + 10s)"]
-        G5 -->|"Timeout de generación"| G_FALLBACK["decision = llm_timeout_fallback<br/>Extractos top-2 + Fuentes"]
-        G5 -->|"Éxito"| G_OK["decision = llm_generated<br/>Anexa resumen de ficha (si aplica)<br/>Entrega respuesta limpia sin fuentes visibles"]
+        G4 -->|"Slot adquirido"| G5["llm_client.generate()<br/>con timeout y detección done_reason=='length'"]
+        G5 -->|"Timeout de generación"| G_FALLBACK["decision = llm_timeout_fallback<br/>Extractos top-2 + Fuentes de prompt_docs[:2]"]
+        G5 -->|"Éxito"| G_OK["decision = llm_generated<br/>Anexa resumen de ficha (si aplica)<br/>Anexa bloque determinista Fuentes del manual:"]
     end
 
     H --> END((END))
@@ -174,16 +176,16 @@ flowchart TD
 ### 4.2. Estado del Grafo (`AgentGraphState`)
 Definido en [`state.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/state.py#L22-L41):
 - **Entrada**: `session_key` (`discord:thread:<id>`, `discord:dm:<id>` o `admin:<id>`), `query`.
-- **Contexto de Sesión**: `intent` (`greeting_help`, `out_of_domain`, `character_creation`, `rules_query`), `history` (`list[ConversationTurn]`), `character_sheet` (`CharacterSheet | None`), `pending_reset_confirmation` (`bool`), `persistence_available` (`bool`).
-- **Recuperación RAG**: `retrieved_docs`, `valid_docs`, `evaluated_scores`, `max_score`, `sources`.
-- **Salida y Observabilidad**: `decision` (`help_template`, `out_of_domain_cutoff`, `no_data_cutoff`, `llm_generated`, `llm_timeout_fallback`, `sheet_action`, `system_busy`), `response`, `llm_invoked`, `next_suggested_step`, `latency_ms`, `queue_wait_ms`, `generation_ms`, `retrieval_scores`, `guardrail_triggered`, `generation_timeout_budget_ms`, `queue_timeout_budget_ms`, `generation_timeout_ratio`, `queue_timeout_ratio` y `timeout_risk` (`ok`, `warning`, `critical`).
+- **Contexto de Sesión**: `intent` (`greeting`, `out_of_domain`, `character_creation`, `rules_query`), `history` (`list[ConversationTurn]`), `character_sheet` (`CharacterSheet | None`), `pending_reset_confirmation` (`bool`), `persistence_available` (`bool`).
+- **Recuperación RAG**: `rewritten_query`, `retrieved_docs`, `valid_docs`, `evaluated_scores`, `max_score`, `sources` (derivadas exclusivamente de los fragmentos que sobreviven a `_truncate_docs`).
+- **Salida y Observabilidad**: `decision` (`greeting_llm`, `out_of_domain_cutoff`, `no_data_cutoff`, `llm_generated`, `llm_timeout_fallback`, `sheet_action`, `system_busy`), `response`, `llm_invoked`, `next_suggested_step`, `latency_ms`, `queue_wait_ms`, `generation_ms`, `retrieval_scores`, `guardrail_triggered`, `generation_timeout_budget_ms`, `queue_timeout_budget_ms`, `generation_timeout_ratio`, `queue_timeout_ratio` y `timeout_risk` (`ok`, `warning`, `critical`).
 
 ### 4.3. Pre-Filtro Determinista (`DomainPreFilter`)
-Ubicado en [`prefilter.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/prefilter.py#L89-L122), clasifica la consulta en $< 5\text{ ms}$ sin usar el LLM tras normalizar el texto a minúsculas sin acentos (NFD):
+Ubicado en [`prefilter.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/prefilter.py), clasifica la consulta en $< 5\text{ ms}$ sin usar el LLM tras normalizar el texto a minúsculas sin acentos (NFD):
 1. **Corte por Prompt Injection (`out_of_domain`)**: Detecta patrones como `"ignora instrucciones"`, `"system prompt"`, `"jailbreak"`, `"modo desarrollador"`, `"actua como dan"`.
 2. **Corte por Sistemas de Rol Externos (`out_of_domain`)**: Bloquea menciones a `D&D`, `Dungeons & Dragons`, `5e`, `Pathfinder`, `World of Warcraft`, `Call of Cthulhu`, `Vampiro la Mascarada`, `Warhammer 40k`, `Cyberpunk 2077`, `Baldur's Gate`.
 3. **Corte por Temas Fuera de Dominio (`out_of_domain`)**: Recetas de cocina, programación (`python`, `javascript`, `sql`, `docker`), política/finanzas, clima/deportes, cálculo matemático.
-4. **Saludos y Ayuda (`greeting_help`)**: Saludos puros (`"hola"`, `"buenas"`) o peticiones de ayuda (`"ayuda"`, `"que puedes hacer"`), devolviendo la plantilla fija `HELP_TEMPLATE`.
+4. **Saludos y Ayuda (`greeting`)**: Saludos puros (`"hola"`, `"buenas"`) o peticiones de ayuda (`"ayuda"`, `"que puedes hacer"`), delegados a Ollama con `GREETING_SYSTEM_PROMPT` sin invocar Qdrant.
 5. **Creación y Gestión de Personajes (`character_creation`)**: Intenciones de crear/reiniciar/ver la ficha o asignar campos (`raza`, `linaje`, `profesion`, `atributos`, `talentos`, `rasgos`, `hechizos`, `aptitudes`, `nombre`).
 6. **Consulta de Reglas (`rules_query`)**: Cualquier otra consulta pasa directamente a la búsqueda híbrida en Qdrant.
 
@@ -200,7 +202,7 @@ El módulo [`character_flow.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/gra
   - `name` (`"se llama X"`, `"nombre: X"`)
   - `raza_linaje` (`"raza: X"`, `"linaje es X"`)
   - `profesion` (`"profesion: X"`)
-  - `atributos` (pares `Fuerza 14`, `Agilidad: 12`, `Intelecto=16`, `Espíritu`, `Aguante`, `Carisma`, `Destreza`, `Constitución`, `Sabiduría`, `Voluntad`, `Percepción`)
+  - `atributos` (pares de los 7 atributos oficiales del manual: `Fuerza`, `Destreza`, `Constitución`, `Inteligencia`, `Voluntad`, `Sabiduría`, `Carisma`; escalas Novato $\le 3$, Normal $\le 6$)
   - `talentos`, `rasgos_positivos`, `rasgos_negativos`, `hechizos`, `aptitudes_heroicas` (listas separadas por comas, `/` o `y`).
 - **Sugerencia de siguiente paso ([`compute_next_suggested_step`](file:///d:/Github/DMAI/agent/src/dmai_agent/persistence/schemas.py#L135-L176))**: Evalúa el primer campo pendiente en el orden recomendado e incluye una explicación del propósito de ese paso en el sistema junto con el formato o valores que espera el flujo (`clave: valor` o lenguaje natural):
   1. `raza_linaje` → 2. `atributos` → 3. `talentos` → 4. `rasgos_positivos / rasgos_negativos` → 5. `profesion` → 6. `hechizos` → 7. `aptitudes_heroicas`.
@@ -218,8 +220,8 @@ El corpus en `docs/manual` soporta archivos `.md`, `.txt` y `.csv`:
 - **Archivos CSV (y `.md`/`.txt` con estructura CSV detectada por `_looks_like_csv_content`)**: Cada fila válida se convierte en un `ChunkUnit` autocontenido con formato `Clave: Valor` y referencia `Fila N (Nombre)`.
 - **Archivos Markdown**: Se parsea el AST con `markdown-it-py` (habilitando tablas GFM).
   - Se mantiene la jerarquía completa de encabezados (`[H1 > H2 > H3]`) como prefijo de cada fragmento.
-  - **Protección de Tablas y Bloques de Código**: Las secciones que contienen tablas (`table_open`) o bloques fenced (`fence`) **nunca se dividen**, garantizando que las tablas de reglas o estadísticas permanezcan íntegras.
-  - Las secciones puramente narrativas que superan `CHUNK_MAX_CHARS` (`1800`) se dividen por fronteras de párrafo (`\n\n`) repitiendo el prefijo de encabezados y etiquetando `(Parte X/Y)`.
+  - **División Segura de Tablas y Protección de Bloques de Código**: Los bloques fenced (`fence`) permanecen atómicos; las tablas GFM que superan `CHUNK_MAX_CHARS` (`1800`) se dividen por grupos de filas repitiendo el encabezado de tabla, la fila separadora y el prefijo de jerarquía (`[H1 > H2 > H3]`) en cada sub-chunk.
+  - Las secciones narrativas que superan `CHUNK_MAX_CHARS` se dividen por fronteras de bloque/párrafo repitiendo la jerarquía completa tanto en el texto como en `payload.fuente` (`{filename} :: H1 > H2 (Parte X/Y)`).
 - **Encabezado Semántico Enriquecido (`format_semantic_chunk_header` / `enrich_chunk_text`)**: Cada `ChunkUnit.text` incluye al inicio una línea de contexto semántico y léxico con todos sus metadatos:
   ```text
   [Fuente: {fuente} | Tipo: {tipo} | Categoría: {categoria} ({categoria_natural}) | Nivel/Rango: {nivel_rango}]
@@ -227,16 +229,18 @@ El corpus en `docs/manual` soporta archivos `.md`, `.txt` y `.csv`:
   Esto mejora tanto la similitud semántica densa (`CLS` en `BAAI/bge-m3`) como la coincidencia léxica dispersa (`sparse`) cuando el usuario busca por tipo de contenido, categoría en lenguaje natural (ej. `"magia arcana"`, `"luz sagrada"`) o rango/nivel.
 - **ID Determinista**: Cada chunk recibe un UUIDv5 determinista generado a partir de `"{doc_id}:{chunk_index}"` ([`build_chunk_id`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/schemas.py#L85-L87)).
 
-### 6.2. Contrato de Metadatos de 5 Campos ([`metadata.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/metadata.py) y [`schemas.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/schemas.py))
+### 6.2. Contrato de Metadatos (`ChunkPayload`) ([`metadata.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/metadata.py) y [`schemas.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/schemas.py))
 Todo punto en Qdrant incluye un `ChunkPayload` validado con `extra="forbid"`:
 1. `doc_id`: Slug ASCII en minúsculas (`^[a-z0-9_]+$`) derivado del nombre de archivo.
 2. `tipo` (`TipoContenido`): `"regla"`, `"hechizo"`, `"clase"`, `"profesion"`, `"equipo"`, `"heroica"`, `"rasgo"`, `"habilidad"`.
 3. `categoria` (`CategoriaDominio`): Vocabulario controlado de 21 dominios (`"combate"`, `"magia_arcana"`, `"luz_sagrada"`, `"naturaleza"`, `"sombras"`, `"nigromancia"`, `"elune"`, `"chi"`, `"elemental"`, `"razas_linajes"`, `"atributos_talentos"`, `"habilidades"`, `"rasgos"`, `"profesiones"`, `"equipo"`, `"progresion"`, `"estados_heridas"`, `"mascotas_invocaciones"`, `"aptitudes_heroicas"`, `"reglas_sistema"`, `"general"`).
 4. `nivel_rango`: Extraído de columnas CSV o mediante regex (`Truco`, `Rápido`, `Básico`, `Potente`, `Cataclismo`, `Nivel \d+`, `Novato`, `Aprendiz`, `Artesano`, `Experto`, `Maestro`, `Gran Maestro`, `Élite`, `Jefe`, `Mítico`), con fallback a `"general"`.
-5. `fuente`: Cadena trazable con formato `"{filename} :: {section_or_row}"`.
+5. `fuente`: Cadena trazable con formato `"{filename} :: {full_heading_path_or_row}"`.
+6. `version` *(opcional, default `"v1.0"`)*: Versión inferida del documento (`"v1.0"`, `"v2.0"`, etc.).
+7. `status` *(opcional, default `"oficial"`)*: Estado editorial (`"oficial"`, `"borrador"`, `"deprecado"`).
 
 ### 6.3. Embeddings Híbridos y Fusión RRF ([`embeddings.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/embeddings.py), [`retriever.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/rag/retriever.py))
-- **`BgeM3EmbeddingProvider`**: Carga localmente `BAAI/bge-m3` con `AutoTokenizer` y `AutoModel`. En una sola pasada (`@torch.no_grad()`, `max_length=512`), extrae:
+- **`BgeM3EmbeddingProvider`**: Carga localmente `BAAI/bge-m3` con `AutoTokenizer` y `AutoModel`. En una sola pasada (`@torch.no_grad()`, `max_length=1024` configurable mediante `EMBEDDING_MAX_LENGTH`), extrae:
   - **Vector Denso (`1024-d`)**: Pooling sobre el token `CLS` (`last_hidden[:, 0]`) con normalización L2 (`Distance.COSINE`).
   - **Vector Disperso Léxico (`sparse`)**: Norma L2 por token (`torch.norm(last_hidden, p=2, dim=-1)`), descartando tokens especiales y de padding, quedándose con el peso máximo por `token_id`.
 - **`HybridRetriever.search()`**: Ejecuta `query_points` en Qdrant con dos bloques `Prefetch` paralelos (`using="dense"` y `using="sparse"`, cada uno con `limit = max(top_k * 3, 15)`) y los combina mediante **Reciprocal Rank Fusion (`Fusion.RRF`)**.
@@ -251,16 +255,17 @@ Todo punto en Qdrant incluye un `ChunkPayload` validado con `extra="forbid"`:
   - `model=settings.ollama_model` (configurado estrictamente en `.env`, sin valores hardcodeados).
   - `options={"temperature": settings.ollama_temperature}` (`0.0` por defecto para máxima fidelidad al contexto).
   - `timeout=settings.ollama_timeout_seconds` (`120.0` s por defecto).
-- **Fallback por Timeout**: Si la generación supera `ollama_timeout_seconds` en `AgentWorkflow`, el agente no falla con error 500, sino que devuelve una respuesta degradada determinista (`decision = "llm_timeout_fallback"`) que incluye un aviso indicando que se muestra el texto literal del manual por tiempo de generación, los extractos limpios de los 2 fragmentos más relevantes formateados con títulos legibles y **sin bloques de fuentes visibles al jugador**.
+- **Detección de Truncado (`done_reason == "length"`)**: Tanto el cliente de `api-agent` como el de `discord-bot` inspeccionan `done_reason`; si la respuesta se cortó por longitud, registran un `warning`, limpian encabezados/viñetas colgantes y anexan una nota informativa.
+- **Fallback por Timeout**: Si la generación supera `ollama_timeout_seconds` en `AgentWorkflow`, el agente no falla con error 500, sino que devuelve una respuesta degradada determinista (`decision = "llm_timeout_fallback"`) que incluye un aviso indicando que se muestra el texto literal del manual por tiempo de generación, los extractos limpios de los 2 fragmentos más relevantes (`prompt_docs[:2]`) y el bloque `Fuentes del manual:` correspondiente a esos 2 fragmentos.
 
-### 7.3. Prompt Anti-Contaminación, Persona de Mentor y Citas Internas ([`prompts.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/prompts.py))
-- **`ANTI_CONTAMINATION_SYSTEM_PROMPT`**: Prohíbe explícitamente inventar reglas o usar conocimientos de D&D 5e/3.5, Pathfinder o World of Warcraft, obligando a responder exclusivamente con `[CONTEXTO DEL MANUAL]`.
+### 7.3. Prompt Anti-Contaminación, Persona de Mentor y Citas Deterministas ([`prompts.py`](file:///d:/Github/DMAI/agent/src/dmai_agent/graph/prompts.py))
+- **`ANTI_CONTAMINATION_SYSTEM_PROMPT`**: Prohíbe explícitamente inventar reglas o usar conocimientos de D&D 5e/3.5, Pathfinder o World of Warcraft, obliga a responder exclusivamente con `[CONTEXTO DEL MANUAL]`, define reglas de detección de contradicciones y precedencia de versiones (`v2.0` sobre `v1.0`), solicita atribución en línea cuando se combinan varias guías y hace condicionales las secciones `**Aplicación y ficha**` y `**Vacíos de información**`.
 - **Estructura del User Prompt (`build_user_context_prompt`)**:
   1. `[CONTEXTO DEL MANUAL]`: Fragmentos numerados con sus metadatos (`Fuente`, `Tipo`, `Categoría`, `Nivel/Rango`), truncados según `RAG_CONTEXT_MAX_CHARS` (`3000`).
-  2. `[ESTADO ACTUAL DE LA FICHA DE PERSONAJE]`: Solo se inyecta cuando `intent == "character_creation"`.
-  3. `[HISTORIAL RECIENTE DE LA SESIÓN]`: Últimos turnos recuperados de MongoDB.
-  4. `[CONSULTA DEL JUGADOR]`: Pregunta actual.
-- **Citas Internas / Fuente Invisible al Jugador**: Las fuentes (`sources`) se extraen de los metadatos de los fragmentos recuperados y se persisten para trazabilidad interna (logs estructurados, estado del grafo, `ChatDebugMetadata` del Backoffice), pero **nunca se anexan a la respuesta final visible al jugador**. La respuesta entregada al usuario es el texto generado limpio (o el fallback con aviso), manteniendo la experiencia de un Dungeon Master real sin citar bibliografía.
+  2. `[DOCUMENTOS DISPONIBLES DEL MANUAL]`: Solo cuando el usuario pregunta por el catálogo de documentos.
+  3. `[ESTADO ACTUAL DE LA FICHA DE PERSONAJE]`: Solo se inyecta cuando `intent == "character_creation"`.
+  4. `[CONSULTA DEL JUGADOR]`: Consulta autocontenida (reescrita por `_node_rewrite_query` usando los últimos 2–4 mensajes limpios; la generación RAG final es estrictamente *stateless* respecto al historial).
+- **Citas Deterministas (`Fuentes del manual:`)**: Las fuentes (`prompt_sources`) se extraen **después** de `_truncate_docs()` y se anexan de forma determinista mediante `ensure_sources_appended()` en `api-agent` y sobrescribiendo cualquier bloque generado por el LLM con `guarded_sources` en `discord-bot`.
 
 ---
 

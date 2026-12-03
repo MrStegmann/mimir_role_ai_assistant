@@ -45,6 +45,12 @@ class Settings(BaseSettings):
         default="cpu",
         validation_alias=AliasChoices("EMBEDDING_DEVICE", "embedding_device"),
     )
+    embedding_max_length: int = Field(
+        default=1024,
+        ge=128,
+        le=8192,
+        validation_alias=AliasChoices("EMBEDDING_MAX_LENGTH", "embedding_max_length"),
+    )
     chunk_max_chars: int = Field(
         default=1800,
         ge=100,

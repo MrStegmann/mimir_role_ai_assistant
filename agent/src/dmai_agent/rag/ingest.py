@@ -48,6 +48,7 @@ async def ingest_manual_directory(
     provider = embedding_provider or BgeM3EmbeddingProvider(
         model_name=cfg.embedding_model_name,
         device=cfg.embedding_device,
+        max_length=cfg.embedding_max_length,
     )
     store = QdrantCorpusStore(client=qdrant, collection_name=cfg.qdrant_collection)
     owns_registry = registry is None
@@ -119,6 +120,7 @@ def run_query(
         provider = embedding_provider or BgeM3EmbeddingProvider(
             model_name=cfg.embedding_model_name,
             device=cfg.embedding_device,
+            max_length=cfg.embedding_max_length,
         )
         store = QdrantCorpusStore(client=qdrant, collection_name=cfg.qdrant_collection)
         retriever = HybridRetriever(
@@ -235,6 +237,7 @@ async def _async_main(args: argparse.Namespace) -> int:
         provider = BgeM3EmbeddingProvider(
             model_name=settings.embedding_model_name,
             device=settings.embedding_device,
+            max_length=settings.embedding_max_length,
         )
 
         if manual_dir is not None:

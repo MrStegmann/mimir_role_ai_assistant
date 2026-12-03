@@ -36,7 +36,7 @@ class BgeM3EmbeddingProvider:
         self,
         model_name: str,
         device: str,
-        max_length: int = 512,
+        max_length: int = 1024,
         batch_size: int = 16,
     ) -> None:
         self.model_name = model_name

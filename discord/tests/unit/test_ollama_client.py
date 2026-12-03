@@ -279,3 +279,31 @@ async def test_ollama_client_maps_empty_content_to_empty_response_error(
 
     assert exc_info.value.reason == "empty_response"
     assert "respuesta vacía" in exc_info.value.user_message
+
+
+async def test_ollama_client_detects_done_reason_length_truncation() -> None:
+    """When Ollama stops with done_reason='length', trailing dangling bullets are cleaned and a notice is appended."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "test-ollama-model",
+                "message": {"role": "assistant", "content": "Explicación parcial del conjuro.\n- "},
+                "done": True,
+                "done_reason": "length",
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(base_url="http://ollama.test:11434", transport=transport) as http_client:
+        client = OllamaClient(
+            base_url="http://ollama.test:11434",
+            model="test-ollama-model",
+            http_client=http_client,
+        )
+        response = await client.chat(session_key="discord:dm:777", user_message="¿Cómo funciona Bola de fuego?")
+
+    assert response.done_reason == "length"
+    assert "Explicación parcial del conjuro." in response.message.content
+    assert "límite de longitud" in response.message.content

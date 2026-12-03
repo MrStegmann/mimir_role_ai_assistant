@@ -9,12 +9,6 @@ from dmai_agent.graph.prompts import OUT_OF_DOMAIN_MESSAGE
 from dmai_agent.graph.state import IntentType
 
 NO_DATA_MESSAGE = "No tengo datos sobre esa consulta en el manual"
-HELP_TEMPLATE = (
-    "¡Hola! Soy el asistente oficial de reglas y creación de personajes del manual.\n"
-    "Puedo ayudarte a:\n"
-    "1. Resolver dudas sobre reglas, combate, magia, razas, rasgos, profesiones y aptitudes heroicas.\n"
-    "2. Guiarte paso a paso en la creación o modificación de tu ficha de personaje en cualquier orden (raza/linaje, atributos, talentos, rasgos, profesión, hechizos y aptitudes heroicas)."
-)
 PERSISTENCE_UNAVAILABLE_SUFFIX = (
     "\n\n[Aviso: El almacenamiento temporal de sesiones y fichas no está disponible en este momento; "
     "esta respuesta se generó sin guardar tu historial ni cambios de personaje.]"

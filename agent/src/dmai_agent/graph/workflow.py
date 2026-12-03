@@ -566,6 +566,7 @@ class AgentWorkflow:
                 }
 
         prompt_docs = self._truncate_docs(valid_docs)
+        prompt_sources = extract_unique_sources(prompt_docs)
         effective_query = (state.get("rewritten_query") or query).strip()
         user_prompt = build_user_context_prompt(
             query=effective_query,
@@ -621,7 +622,11 @@ class AgentWorkflow:
                 prompt_chars=len(user_prompt),
                 generation_ms=generation_ms,
             )
-            fallback_body = ensure_sources_appended(self._build_timeout_fallback(prompt_docs), sources)
+            timeout_sources = extract_unique_sources(prompt_docs[:2])
+            fallback_body = ensure_sources_appended(
+                self._build_timeout_fallback(prompt_docs),
+                timeout_sources,
+            )
             return {
                 "decision": "llm_timeout_fallback",
                 "response": fallback_body,
@@ -629,7 +634,7 @@ class AgentWorkflow:
                 "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
                 "user_prompt": user_prompt,
                 "llm_invoked": True,
-                "sources": sources,
+                "sources": timeout_sources,
                 "character_sheet": current_sheet,
                 "pending_reset_confirmation": pending_reset,
                 "next_suggested_step": (
@@ -653,7 +658,7 @@ class AgentWorkflow:
             combined_output = raw_llm_output.strip()
             next_step = compute_next_suggested_step(current_sheet) if current_sheet is not None else None
 
-        final_response = ensure_sources_appended(combined_output, sources)
+        final_response = ensure_sources_appended(combined_output, prompt_sources)
 
         return {
             "decision": "llm_generated",
@@ -662,7 +667,7 @@ class AgentWorkflow:
             "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
             "user_prompt": user_prompt,
             "llm_invoked": True,
-            "sources": sources,
+            "sources": prompt_sources,
             "character_sheet": current_sheet,
             "pending_reset_confirmation": pending_reset,
             "next_suggested_step": next_step,
@@ -821,6 +826,7 @@ class AgentWorkflow:
                 }
             else:
                 prompt_docs = self._truncate_docs(valid_docs)
+                prompt_sources = extract_unique_sources(prompt_docs)
                 user_prompt = build_user_context_prompt(
                     query=effective_query,
                     valid_docs=prompt_docs,
@@ -843,7 +849,7 @@ class AgentWorkflow:
                     "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
                     "user_prompt": user_prompt,
                     "rewritten_query": effective_query,
-                    "sources": sources,
+                    "sources": prompt_sources,
                     "max_score": max_score,
                     "persistence_available": persistence_available,
                     "character_sheet": current_sheet,

@@ -553,3 +553,69 @@ async def test_session_isolation_across_distinct_user_and_channel_keys() -> None
     assert "karma" not in llm.calls[0]["user_prompt"].lower()
     assert "sesión a" not in llm.calls[0]["user_prompt"].lower()
     assert state_b["rewritten_query"] == "¿Cómo funciona la Cordura?"
+
+
+@pytest.mark.asyncio
+async def test_sources_aligned_after_context_truncation_in_ainvoke_and_prepare_context() -> None:
+    """Citations in ainvoke(), prepare_context(), and timeout fallback must only include chunks surviving _truncate_docs()."""
+    import asyncio
+    from dmai_agent.graph.prompts import ANTI_CONTAMINATION_SYSTEM_PROMPT
+
+    docs = [
+        SearchResult(
+            chunk_id=f"chunk-{i}",
+            text=f"Contenido largo del fragmento {i}. " + ("Regla detallada del manual. " * 25),
+            score=0.09 - (i * 0.01),
+            payload=ChunkPayload(
+                doc_id=f"doc_{i}",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente=f"doc_{i}.md :: Sección {i}",
+            ),
+        )
+        for i in range(1, 6)
+    ]
+
+    llm = DeterministicFakeLLMClient(canned_response="Respuesta basada únicamente en los fragmentos recibidos.")
+    workflow = AgentWorkflow(
+        retriever=FakeHybridRetriever(results=docs),
+        llm_client=llm,
+        score_threshold=0.015,
+        context_max_chars=900,
+    )
+
+    # 1. ainvoke(): only surviving chunks (first 2) are cited, never dropped chunks 3-5
+    state = await workflow.ainvoke(session_key="admin:trunc-1", query="¿Cómo funciona el combate?")
+    assert len(state["sources"]) <= 2
+    assert "doc_1.md :: Sección 1" in state["sources"]
+    assert "doc_5.md :: Sección 5" not in state["sources"]
+    assert "doc_5.md :: Sección 5" not in state["response"]
+
+    # 2. prepare_context(): matches the exact same post-truncation sources
+    ctx = await workflow.prepare_context(session_key="admin:trunc-2", query="¿Cómo funciona el combate?")
+    assert ctx["sources"] == state["sources"]
+    assert "doc_5.md :: Sección 5" not in ctx["sources"]
+
+    # 3. Timeout fallback cites only prompt_docs[:2]
+    class SlowLLM(DeterministicFakeLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            await asyncio.sleep(0.5)
+            return "nunca"
+
+    slow_workflow = AgentWorkflow(
+        retriever=FakeHybridRetriever(results=docs),
+        llm_client=SlowLLM(),
+        score_threshold=0.015,
+        generation_timeout_seconds=0.05,
+        context_max_chars=5000,
+    )
+    timeout_state = await slow_workflow.ainvoke(session_key="admin:trunc-3", query="¿Cómo funciona el combate?")
+    assert timeout_state["decision"] == "llm_timeout_fallback"
+    assert timeout_state["sources"] == ["doc_1.md :: Sección 1", "doc_2.md :: Sección 2"]
+    assert "doc_3.md :: Sección 3" not in timeout_state["response"]
+
+    # 4. Verify hardened prompt rules
+    assert "CONTRADICCIONES" in ANTI_CONTAMINATION_SYSTEM_PROMPT
+    assert "v2.0" in ANTI_CONTAMINATION_SYSTEM_PROMPT
+    assert "OMITE SECCIONES QUE NO APLIQUEN" in ANTI_CONTAMINATION_SYSTEM_PROMPT

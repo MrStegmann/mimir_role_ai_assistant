@@ -143,6 +143,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
     embedding_provider = BgeM3EmbeddingProvider(
         model_name=settings.embedding_model_name,
         device=settings.embedding_device,
+        max_length=settings.embedding_max_length,
     )
     threshold = settings.rag_score_threshold
     retriever = HybridRetriever(

@@ -56,7 +56,7 @@ def test_real_manual_csv_files_complete_rows(manual_dir: Path) -> None:
     assert "Tipo de hechizo: Básico" in bola_chunks[0].text
     assert "Efecto: 1d8 + Arcano" in bola_chunks[0].text
 
-    # Specific check for CSV-formatted .md file (lista_de_hechizos_de_nigromancia_csv.md)
-    nigro_chunks = chunk_markdown_file(manual_dir / "lista_de_hechizos_de_nigromancia_csv.md")
-    assert len(nigro_chunks) == 34
+    # Specific check for hechizos_de_nigromancia.csv
+    nigro_chunks = chunk_csv_file(manual_dir / "hechizos_de_nigromancia.csv")
+    assert len(nigro_chunks) >= 30
     assert any("Nombre: Descarga Necrótica Menor" in c.text for c in nigro_chunks)

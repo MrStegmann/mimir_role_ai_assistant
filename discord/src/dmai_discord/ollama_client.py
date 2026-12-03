@@ -19,6 +19,17 @@ DEFAULT_SYSTEM_PROMPT = (
     "Eres DMAI, un asistente de rol amigable y claro para jugadores. "
     "Responde en español de forma útil, concisa y estructurada."
 )
+TRUNCATION_NOTICE = (
+    "\n\n*(Nota: la respuesta alcanzó el límite de longitud del modelo y podría estar incompleta.)*"
+)
+_DANGLING_TAIL_RE = re.compile(r"\n+(?:[-*•]\s*|#{1,6}\s*|\*\*[^*\n]+:\*\*\s*)$")
+
+
+def _clean_truncated_response(text: str) -> str:
+    """Remove dangling empty list items or headings left by a length-truncated generation."""
+    cleaned = text.strip()
+    cleaned = _DANGLING_TAIL_RE.sub("", cleaned).rstrip()
+    return f"{cleaned}{TRUNCATION_NOTICE}"
 
 
 class OllamaClientError(Exception):
@@ -382,6 +393,19 @@ class OllamaClient:
                 f"para {cleaned_session_key}"
             )
             raise OllamaEmptyResponseError()
+
+        if parsed_response.done_reason == "length":
+            logger.warning(
+                f"Respuesta de Ollama truncada por límite de longitud (done_reason='length', "
+                f"model={self.model}) para {cleaned_session_key}"
+            )
+            parsed_response = parsed_response.model_copy(
+                update={
+                    "message": parsed_response.message.model_copy(
+                        update={"content": _clean_truncated_response(parsed_response.message.content)}
+                    )
+                }
+            )
 
         return parsed_response
 

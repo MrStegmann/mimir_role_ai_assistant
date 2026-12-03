@@ -7,9 +7,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+from loguru import logger
+import pytest
 
 from dmai_discord.bot import (
     DM_ACCESS_DENIED_MESSAGE,
+    EMPTY_CUTOFF_FALLBACK_MESSAGE,
     RATE_LIMIT_NOTICE_TEMPLATE,
     SLASH_UNAUTHORIZED_MESSAGE,
     SLASH_WRONG_CHANNEL_MESSAGE,
@@ -19,6 +22,7 @@ from dmai_discord.bot import (
 from dmai_discord.config import DiscordBotSettings
 from dmai_discord.history_store import SessionHistoryStore
 from dmai_discord.ollama_client import (
+    GuardedContextPayload,
     OllamaChatMessage,
     OllamaChatResponse,
     OllamaClient,
@@ -708,3 +712,183 @@ async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_o
     msg_thread_3.content = "Tercera consulta tras esperar"
     await bot.on_message(msg_thread_3)
     assert bot.ollama_client.chat.await_count == 3
+
+
+# =====================================================================
+# Regression Tests: Guarded Context Empty Cutoff & Silent-Drop Diagnostics
+# =====================================================================
+
+
+@pytest.mark.parametrize("cutoff_message", [None, "", "   "])
+async def test_guarded_context_empty_cutoff_message_sends_deterministic_fallback(
+    cutoff_message: str | None,
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """allow_llm=False with empty/None cutoff_message logs a warning and sends a deterministic fallback instead of returning silently."""
+    ollama_client = MagicMock(spec=OllamaClient)
+    ollama_client.fetch_guarded_context = AsyncMock(
+        return_value=GuardedContextPayload(
+            session_key="discord:dm:8001",
+            intent="rules_query",
+            decision="no_data_cutoff",
+            allow_llm=False,
+            cutoff_message=cutoff_message,
+        )
+    )
+    ollama_client.chat = AsyncMock()
+
+    env_with_rag = {
+        **test_env_vars,
+        "RAG_CONTEXT_API_URL": "http://api-agent.test:8000",
+    }
+    bot = _make_bot(
+        env_with_rag,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+        ollama_client=ollama_client,
+    )
+    player = FakeMember(user_id=8001, role_ids=[test_env_vars["PLAYER_ROLE_ID"]])
+    fake_guild.cached_members[8001] = player
+    dm_channel = FakeDMChannel()
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "¿Cuál es el daño de la espada rúnica?"
+
+    log_records: list[str] = []
+    sink_id = logger.add(lambda m: log_records.append(str(m)), level="WARNING")
+    try:
+        await bot.on_message(msg)
+    finally:
+        logger.remove(sink_id)
+
+    ollama_client.fetch_guarded_context.assert_awaited_once()
+    ollama_client.chat.assert_not_awaited()
+    assert dm_channel.sent_messages == [EMPTY_CUTOFF_FALLBACK_MESSAGE]
+    assert len(fake_history_collection.docs) == 2
+    assert fake_history_collection.docs[1]["content"] == EMPTY_CUTOFF_FALLBACK_MESSAGE
+    assert any("empty_cutoff_message" in entry and "discord:dm:8001" in entry for entry in log_records)
+
+
+async def test_on_message_logs_structured_diagnostics_for_ignored_paths(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """on_message logs structured reason codes (without user text) for unsupported channels, empty DMs, parent_id mismatch, unregistered threads, and non-owners."""
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
+    role_id = test_env_vars["PLAYER_ROLE_ID"]
+    specialized_id = test_env_vars["SPECIALIZED_CHANNEL_ID"]
+
+    owner = FakeMember(user_id=8101, role_ids=[role_id])
+    other = FakeMember(user_id=8102, role_ids=[role_id])
+    fake_guild.cached_members[8101] = owner
+    fake_guild.cached_members[8102] = other
+
+    await bot.thread_store.register_thread(
+        thread_id=820001,
+        owner_user_id=8101,
+        guild_id=test_env_vars["GUILD_ID"],
+        channel_id=specialized_id,
+    )
+
+    secret_phrase = "CONTENIDO_CONFIDENCIAL_NO_LOGUEAR"
+    log_records: list[str] = []
+    sink_id = logger.add(lambda m: log_records.append(str(m)), level="INFO")
+    try:
+        # 1. Unsupported guild text channel
+        text_channel = FakeTextChannel(channel_id=specialized_id, guild_id=test_env_vars["GUILD_ID"])
+        msg_text = MagicMock()
+        msg_text.author = owner
+        msg_text.channel = text_channel
+        msg_text.content = secret_phrase
+        await bot.on_message(msg_text)
+
+        # 2. Empty DM content (e.g. Message Content Intent disabled)
+        dm_channel = FakeDMChannel(channel_id=990100)
+        msg_empty_dm = MagicMock()
+        msg_empty_dm.author = owner
+        msg_empty_dm.channel = dm_channel
+        msg_empty_dm.content = "   "
+        await bot.on_message(msg_empty_dm)
+
+        # 3. Thread under a different parent channel
+        wrong_parent_thread = FakeThread(thread_id=820002, parent_id=999999999999999999)
+        msg_wrong_parent = MagicMock()
+        msg_wrong_parent.author = owner
+        msg_wrong_parent.channel = wrong_parent_thread
+        msg_wrong_parent.content = secret_phrase
+        await bot.on_message(msg_wrong_parent)
+
+        # 4. Unregistered thread under specialized channel
+        unregistered_thread = FakeThread(thread_id=820003, parent_id=specialized_id)
+        msg_unregistered = MagicMock()
+        msg_unregistered.author = owner
+        msg_unregistered.channel = unregistered_thread
+        msg_unregistered.content = secret_phrase
+        await bot.on_message(msg_unregistered)
+
+        # 5. Non-owner in registered private thread
+        registered_thread = FakeThread(thread_id=820001, parent_id=specialized_id)
+        msg_non_owner = MagicMock()
+        msg_non_owner.author = other
+        msg_non_owner.channel = registered_thread
+        msg_non_owner.content = secret_phrase
+        await bot.on_message(msg_non_owner)
+    finally:
+        logger.remove(sink_id)
+
+    combined_logs = "\n".join(log_records)
+    assert "reason=unsupported_channel_type" in combined_logs
+    assert "reason=empty_content" in combined_logs
+    assert "Message Content Intent" in combined_logs
+    assert "reason=parent_id_mismatch" in combined_logs
+    assert "reason=unregistered_thread" in combined_logs
+    assert "reason=non_owner" in combined_logs
+    assert secret_phrase not in combined_logs
+    bot.ollama_client.chat.assert_not_awaited()
+
+
+async def test_history_append_exchange_unexpected_error_logs_and_still_sends_discord_reply(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """An unexpected exception in history_store.append_exchange() is logged and never blocks delivering the LLM reply to Discord."""
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
+    bot.history_store.append_exchange = AsyncMock(  # type: ignore[method-assign]
+        side_effect=TypeError("can't compare offset-naive and offset-aware datetimes")
+    )
+
+    player = FakeMember(user_id=8301, role_ids=[test_env_vars["PLAYER_ROLE_ID"]])
+    fake_guild.cached_members[8301] = player
+    dm_channel = FakeDMChannel()
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "Explicame como funciona la cordura en un usuario de sombras"
+
+    log_records: list[str] = []
+    sink_id = logger.add(lambda m: log_records.append(str(m)), level="ERROR")
+    try:
+        await bot.on_message(msg)
+    finally:
+        logger.remove(sink_id)
+
+    bot.ollama_client.chat.assert_awaited_once()
+    bot.history_store.append_exchange.assert_awaited_once()
+    assert dm_channel.sent_messages == [
+        "Respuesta para [discord:dm:8301]: Explicame como funciona la cordura en un usuario de sombras"
+    ]
+    assert any(
+        "history_append_failed" in entry and "discord:dm:8301" in entry
+        for entry in log_records
+    )

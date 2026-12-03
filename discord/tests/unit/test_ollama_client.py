@@ -279,3 +279,83 @@ async def test_ollama_client_maps_empty_content_to_empty_response_error(
 
     assert exc_info.value.reason == "empty_response"
     assert "respuesta vacía" in exc_info.value.user_message
+
+
+async def test_fetch_guarded_context_logs_errors_on_timeout_connection_and_http_failure() -> None:
+    """fetch_guarded_context logs structured errors on timeout, connection error, HTTP 500, and invalid JSON."""
+    client = OllamaClient(
+        base_url="http://ollama.test:11434",
+        model="test-ollama-model",
+    )
+
+    scenarios = [
+        (
+            "timeout",
+            lambda req: (_ for _ in ()).throw(httpx.ReadTimeout("RAG timeout", request=req)),
+            OllamaTimeoutError,
+            "Timeout",
+        ),
+        (
+            "connection",
+            lambda req: (_ for _ in ()).throw(httpx.ConnectError("Connection refused", request=req)),
+            OllamaConnectionError,
+            "Error de conexión",
+        ),
+        (
+            "http_500",
+            lambda req: httpx.Response(500, text="Internal Server Error"),
+            OllamaServiceError,
+            "Error HTTP 500",
+        ),
+        (
+            "invalid_json",
+            lambda req: httpx.Response(200, content=b"not-json"),
+            OllamaServiceError,
+            "Respuesta inválida",
+        ),
+    ]
+
+    for label, handler, expected_exc, expected_log_fragment in scenarios:
+        log_records: list[str] = []
+        sink_id = logger.add(lambda msg: log_records.append(str(msg)), level="WARNING")
+        try:
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as http_client:
+                with pytest.raises(expected_exc):
+                    await client.fetch_guarded_context(
+                        context_api_url="http://api-agent.test:8000",
+                        session_key=f"discord:dm:{label}",
+                        query="¿Cómo funciona la magia?",
+                        http_client=http_client,
+                    )
+        finally:
+            logger.remove(sink_id)
+
+        assert any(
+            expected_log_fragment in entry and f"discord:dm:{label}" in entry
+            for entry in log_records
+        ), f"Expected '{expected_log_fragment}' in logs for scenario {label}: {log_records}"
+
+    await client.aclose()
+
+
+def test_configure_logging_routes_discord_stdlib_records_to_loguru() -> None:
+    """configure_logging bridges stdlib discord loggers to loguru and sanitizes startup URLs."""
+    import logging
+
+    from dmai_discord.main import _sanitize_url_for_log, configure_logging
+
+    configure_logging()
+    log_records: list[str] = []
+    sink_id = logger.add(lambda msg: log_records.append(str(msg)), level="INFO")
+    try:
+        logging.getLogger("discord.client").error("Simulated gateway error")
+        logging.getLogger("discord").warning("Simulated discord warning")
+    finally:
+        logger.remove(sink_id)
+
+    combined = "\n".join(log_records)
+    assert "Simulated gateway error" in combined
+    assert "Simulated discord warning" in combined
+    assert _sanitize_url_for_log("http://user:secret@localhost:8000/path") == "http://localhost:8000"
+    assert _sanitize_url_for_log(None) == "disabled"

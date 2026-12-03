@@ -35,6 +35,10 @@ THREAD_WELCOME_TEMPLATE = (
     "Aquí puedes consultar reglas del manual o crear y gestionar tu ficha de personaje paso a paso. "
     "¿En qué puedo ayudarte hoy?"
 )
+EMPTY_CUTOFF_FALLBACK_MESSAGE = (
+    "⚠️ No pude generar una respuesta para esta consulta en este momento. "
+    "Por favor, reformúlala o inténtalo de nuevo."
+)
 
 
 def create_discord_intents() -> discord.Intents:
@@ -212,6 +216,16 @@ class DMAIDiscordBot(commands.Bot):
             await self._handle_thread_message(message, content)
             return
 
+        channel_id = getattr(channel, "id", None)
+        channel_type = getattr(channel, "type", type(channel).__name__)
+        user_id = getattr(message.author, "id", None)
+        logger.info(
+            f"Mensaje ignorado en canal no soportado "
+            f"(channel_id={channel_id}, channel_type={channel_type}, "
+            f"user_id={user_id}, content_len={len(content)}, "
+            f"reason=unsupported_channel_type)"
+        )
+
     @staticmethod
     def _is_dm_channel(channel: Any) -> bool:
         """Return True if channel is a Discord DMChannel (or duck-typed DM test double)."""
@@ -238,7 +252,14 @@ class DMAIDiscordBot(commands.Bot):
 
     async def _handle_dm_message(self, message: Any, content: str) -> None:
         """Enforce DM security guard locally and dispatch authorized player DMs."""
+        channel_id = getattr(message.channel, "id", None)
         if not content:
+            logger.warning(
+                f"DM ignorado con contenido vacío "
+                f"(channel_id={channel_id}, user_id={message.author.id}, "
+                f"content_len=0, reason=empty_content). "
+                f"Verifica que Message Content Intent esté habilitado en Discord Developer Portal."
+            )
             return
 
         guild = self._resolve_authorized_guild()
@@ -248,6 +269,11 @@ class DMAIDiscordBot(commands.Bot):
             player_role_id=self.settings.player_role_id,
         )
         if not auth_result.authorized:
+            logger.info(
+                f"DM rechazado por autorización "
+                f"(channel_id={channel_id}, user_id={message.author.id}, "
+                f"reason={auth_result.reason})"
+            )
             await message.channel.send(DM_ACCESS_DENIED_MESSAGE)
             return
 
@@ -262,19 +288,46 @@ class DMAIDiscordBot(commands.Bot):
     async def _handle_thread_message(self, message: Any, content: str) -> None:
         """Enforce private thread ownership and active role before dispatching to local Ollama."""
         channel = message.channel
-        if getattr(channel, "parent_id", None) != self.settings.specialized_channel_id:
+        thread_id = getattr(channel, "id", None)
+        parent_id = getattr(channel, "parent_id", None)
+        if parent_id != self.settings.specialized_channel_id:
+            logger.info(
+                f"Mensaje ignorado en hilo fuera del canal especializado "
+                f"(thread_id={thread_id}, parent_id={parent_id}, "
+                f"expected_parent_id={self.settings.specialized_channel_id}, "
+                f"user_id={message.author.id}, content_len={len(content)}, "
+                f"reason=parent_id_mismatch)"
+            )
             return
 
         thread_session = await self.thread_store.get_by_thread_id(channel.id)
         if thread_session is None:
-            # Unregistered thread in the specialized channel: ignore silently
+            # Unregistered thread in the specialized channel: ignore silently in Discord
+            logger.info(
+                f"Mensaje ignorado en hilo no registrado "
+                f"(thread_id={thread_id}, parent_id={parent_id}, "
+                f"user_id={message.author.id}, content_len={len(content)}, "
+                f"reason=unregistered_thread)"
+            )
             return
 
         if message.author.id != thread_session.owner_user_id:
             # Non-owner (including moderators/other users): ignore silently without calling Ollama
+            logger.info(
+                f"Mensaje ignorado de usuario no propietario en hilo privado "
+                f"(thread_id={thread_id}, user_id={message.author.id}, "
+                f"owner_user_id={thread_session.owner_user_id}, "
+                f"content_len={len(content)}, reason=non_owner)"
+            )
             return
 
         if not content:
+            logger.warning(
+                f"Mensaje en hilo ignorado con contenido vacío "
+                f"(thread_id={thread_id}, user_id={message.author.id}, "
+                f"content_len=0, reason=empty_content). "
+                f"Verifica que Message Content Intent esté habilitado en Discord Developer Portal."
+            )
             return
 
         guild = getattr(message, "guild", None) or self._resolve_authorized_guild()
@@ -284,6 +337,11 @@ class DMAIDiscordBot(commands.Bot):
             player_role_id=self.settings.player_role_id,
         )
         if not auth_result.authorized:
+            logger.info(
+                f"Mensaje en hilo rechazado por autorización "
+                f"(thread_id={thread_id}, user_id={message.author.id}, "
+                f"reason={auth_result.reason})"
+            )
             await channel.send(THREAD_ACCESS_DENIED_MESSAGE)
             return
 
@@ -306,6 +364,11 @@ class DMAIDiscordBot(commands.Bot):
         if user_id is not None and self.rate_limiter is not None:
             rl_result = self.rate_limiter.check_and_register(user_id)
             if not rl_result.allowed:
+                logger.info(
+                    f"Consulta limitada por cooldown "
+                    f"(session_key={session_key}, user_id={user_id}, "
+                    f"retry_after={rl_result.retry_after_seconds}s, reason=rate_limited)"
+                )
                 await channel.send(
                     RATE_LIMIT_NOTICE_TEMPLATE.format(n=rl_result.retry_after_seconds)
                 )
@@ -321,6 +384,12 @@ class DMAIDiscordBot(commands.Bot):
             try:
                 async with channel.typing():
                     context_api_url = getattr(self.settings, "rag_context_api_url", None)
+                    logger.info(
+                        f"Despachando consulta autorizada "
+                        f"(session_key={session_key}, user_id={user_id}, "
+                        f"content_len={len(query_text)}, "
+                        f"rag_context_enabled={bool(context_api_url)})"
+                    )
                     if context_api_url and hasattr(self.ollama_client, "fetch_guarded_context"):
                         guarded = await self.ollama_client.fetch_guarded_context(
                             context_api_url=context_api_url,
@@ -329,17 +398,37 @@ class DMAIDiscordBot(commands.Bot):
                         )
                         if not guarded.allow_llm:
                             cutoff_text = (guarded.cutoff_message or "").strip()
-                            if cutoff_text:
+                            if not cutoff_text:
+                                logger.warning(
+                                    f"Contexto RAG devolvió allow_llm=False sin cutoff_message "
+                                    f"(session_key={session_key}, intent={guarded.intent}, "
+                                    f"decision={guarded.decision}, reason=empty_cutoff_message). "
+                                    f"Enviando fallback determinista."
+                                )
+                                cutoff_text = EMPTY_CUTOFF_FALLBACK_MESSAGE
+                            else:
+                                logger.info(
+                                    f"Consulta cortada por guardrail RAG "
+                                    f"(session_key={session_key}, intent={guarded.intent}, "
+                                    f"decision={guarded.decision}, cutoff_len={len(cutoff_text)}, "
+                                    f"reason=allow_llm_false)"
+                                )
+                            try:
                                 await self.history_store.append_exchange(
                                     session_key=session_key,
                                     user_content=query_text,
                                     assistant_content=cutoff_text,
                                 )
-                                for chunk in split_discord_message(
-                                    cutoff_text,
-                                    max_len=self.settings.discord_max_message_len,
-                                ):
-                                    await channel.send(chunk)
+                            except Exception as exc:
+                                logger.exception(
+                                    f"Error inesperado persistiendo historial de cutoff "
+                                    f"(session_key={session_key}, reason=history_append_failed): {exc}"
+                                )
+                            for chunk in split_discord_message(
+                                cutoff_text,
+                                max_len=self.settings.discord_max_message_len,
+                            ):
+                                await channel.send(chunk)
                             return
 
                         guarded_sources = list(guarded.sources or [])
@@ -356,6 +445,11 @@ class DMAIDiscordBot(commands.Bot):
                             history=history,
                         )
             except OllamaClientError as exc:
+                logger.warning(
+                    f"Error de cliente Ollama/RAG manejado "
+                    f"(session_key={session_key}, reason={exc.reason}, "
+                    f"status_code={exc.status_code})"
+                )
                 await channel.send(exc.user_message)
                 return
             except Exception as exc:
@@ -369,6 +463,10 @@ class DMAIDiscordBot(commands.Bot):
 
             response_text = (ollama_response.message.content or "").strip()
             if not response_text:
+                logger.warning(
+                    f"Respuesta vacía tras consulta a Ollama "
+                    f"(session_key={session_key}, reason=empty_response)"
+                )
                 await channel.send(OllamaEmptyResponseError().user_message)
                 return
 
@@ -376,11 +474,17 @@ class DMAIDiscordBot(commands.Bot):
                 sources_lines = "\n".join(f"- {src}" for src in guarded_sources)
                 response_text = f"{response_text}\n\nFuentes del manual:\n{sources_lines}"
 
-            await self.history_store.append_exchange(
-                session_key=session_key,
-                user_content=query_text,
-                assistant_content=response_text,
-            )
+            try:
+                await self.history_store.append_exchange(
+                    session_key=session_key,
+                    user_content=query_text,
+                    assistant_content=response_text,
+                )
+            except Exception as exc:
+                logger.exception(
+                    f"Error inesperado persistiendo historial en sesión {session_key} "
+                    f"(reason=history_append_failed): {exc}"
+                )
 
             chunks = split_discord_message(
                 response_text,
@@ -388,3 +492,8 @@ class DMAIDiscordBot(commands.Bot):
             )
             for chunk in chunks:
                 await channel.send(chunk)
+            logger.info(
+                f"Respuesta enviada en Discord "
+                f"(session_key={session_key}, response_len={len(response_text)}, "
+                f"chunks={len(chunks)})"
+            )

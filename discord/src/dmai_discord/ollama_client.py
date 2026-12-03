@@ -241,24 +241,49 @@ class OllamaClient:
         session_key: str,
         query: str,
         timeout_seconds: float = 15.0,
+        http_client: httpx.AsyncClient | None = None,
     ) -> GuardedContextPayload:
         """Call POST /agent/context to retrieve RAG context and anti-hallucination guardrails."""
         target = f"{context_api_url.rstrip('/')}/agent/context"
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
-                response = await client.post(
+            if http_client is not None:
+                response = await http_client.post(
                     target,
                     json={"session_key": session_key, "query": query},
                 )
-                response.raise_for_status()
-                return GuardedContextPayload.model_validate(response.json())
+            else:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
+                    response = await client.post(
+                        target,
+                        json={"session_key": session_key, "query": query},
+                    )
+            response.raise_for_status()
+            return GuardedContextPayload.model_validate(response.json())
         except httpx.TimeoutException as exc:
+            logger.warning(
+                f"Timeout ({timeout_seconds}s) consultando contexto RAG en {target} "
+                f"para {session_key}: {exc}"
+            )
             raise OllamaTimeoutError() from exc
         except httpx.RequestError as exc:
+            logger.error(
+                f"Error de conexión consultando contexto RAG en {target} "
+                f"para {session_key}: {exc}"
+            )
             raise OllamaConnectionError() from exc
-        except (httpx.HTTPStatusError, ValueError, ValidationError) as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", None)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            logger.error(
+                f"Error HTTP {status} desde contexto RAG en {target} "
+                f"para {session_key}: {exc.response.text}"
+            )
             raise OllamaServiceError(reason="context_error", status_code=status) from exc
+        except (ValueError, ValidationError) as exc:
+            logger.error(
+                f"Respuesta inválida desde contexto RAG en {target} "
+                f"para {session_key}: {exc}"
+            )
+            raise OllamaServiceError(reason="context_error", status_code=None) from exc
 
     async def chat(
         self,

@@ -7,9 +7,16 @@ from typing import Any
 
 from loguru import logger
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pymongo import ASCENDING
 from pymongo.errors import PyMongoError
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    """Normalize naive datetimes as UTC and convert aware datetimes to UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
 
 
 class ThreadSessionRecord(BaseModel):
@@ -30,6 +37,11 @@ class ThreadSessionRecord(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc),
         description="Marca temporal UTC de la última actividad procesada en el hilo.",
     )
+
+    @field_validator("created_at", "last_activity_at", mode="after")
+    @classmethod
+    def _normalize_timestamps(cls, value: datetime) -> datetime:
+        return _ensure_utc(value)
 
     @model_validator(mode="after")
     def _validate_session_key_matches_thread_id(self) -> ThreadSessionRecord:
@@ -67,6 +79,8 @@ class ThreadSessionStore:
                 self.uri,
                 serverSelectionTimeoutMS=server_selection_timeout_ms,
                 connectTimeoutMS=server_selection_timeout_ms,
+                tz_aware=True,
+                tzinfo=timezone.utc,
             )
             self.collection = self._client[db_name]["discord_threads"]
         self._cache: dict[int, ThreadSessionRecord] = {}

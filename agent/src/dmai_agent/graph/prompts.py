@@ -29,9 +29,7 @@ REGLAS OBLIGATORIAS DE CERO INVENCIÓN, CONTRADICCIONES Y TRAZABILIDAD:
 
 ESTRUCTURA DE RESPUESTA (OMITE SECCIONES QUE NO APLIQUEN, SIN ENCABEZADOS VACÍOS):
 - **Respuesta directa**: Explica en 1 o 2 frases qué es el elemento o regla consultada y para qué sirve según el manual.
-- **Funcionamiento y condiciones**: Detalla requisitos, costes, efectos, límites o estados en viñetas claras (puedes usar sub-viñetas si una regla tiene niveles, fases o condiciones jerárquicas).
-- **Aplicación y ficha** *(incluir SOLO si hay un ejemplo en el contexto o si estás guiando creación/modificación de ficha)*: Relaciona la respuesta con el ejemplo del manual o con [ESTADO ACTUAL DE LA FICHA DE PERSONAJE] y el siguiente paso sugerido, sin añadir datos nuevos.
-- **Vacíos de información** *(incluir SOLO si realmente falta algún detalle pedido por el jugador)*: Indica brevemente qué sí consta y qué detalle concreto no aparece en los fragmentos recuperados."""
+- **Funcionamiento y condiciones**: Detalla requisitos, costes, efectos, límites o estados en viñetas claras (puedes usar sub-viñetas si una regla tiene niveles, fases o condiciones jerárquicas)."""
 
 
 def build_mixed_greeting_out_of_domain_response() -> str:
@@ -51,31 +49,31 @@ def extract_unique_sources(docs: Sequence[SearchResult]) -> list[str]:
     return sources
 
 
-def format_sources_block(sources: Sequence[str]) -> str:
-    """Build deterministic 'Fuentes del manual:' citation block from extracted fuente strings."""
-    unique: list[str] = []
-    for src in sources:
-        cleaned = src.strip()
-        if cleaned and cleaned not in unique:
-            unique.append(cleaned)
-    if not unique:
-        return ""
-    lines = ["Fuentes del manual:"]
-    for src in unique:
-        lines.append(f"- {src}")
-    return "\n".join(lines)
+# def format_sources_block(sources: Sequence[str]) -> str:
+#     """Build deterministic 'Fuentes del manual:' citation block from extracted fuente strings."""
+#     unique: list[str] = []
+#     for src in sources:
+#         cleaned = src.strip()
+#         if cleaned and cleaned not in unique:
+#             unique.append(cleaned)
+#     if not unique:
+#         return ""
+#     lines = ["Fuentes del manual:"]
+#     for src in unique:
+#         lines.append(f"- {src}")
+#     return "\n".join(lines)
 
 
-def ensure_sources_appended(response_text: str, sources: Sequence[str]) -> str:
-    """Guarantee that the final response ends with a deterministic 'Fuentes del manual:' block."""
-    base_text = response_text.strip()
-    block = format_sources_block(sources)
-    if not block:
-        return base_text
-    if "Fuentes del manual:" in base_text:
-        idx = base_text.find("Fuentes del manual:")
-        base_text = base_text[:idx].rstrip()
-    return f"{base_text}\n\n{block}"
+# def ensure_sources_appended(response_text: str, sources: Sequence[str]) -> str:
+#     """Guarantee that the final response ends with a deterministic 'Fuentes del manual:' block."""
+#     base_text = response_text.strip()
+#     block = format_sources_block(sources)
+#     if not block:
+#         return base_text
+#     if "Fuentes del manual:" in base_text:
+#         idx = base_text.find("Fuentes del manual:")
+#         base_text = base_text[:idx].rstrip()
+#     return f"{base_text}\n\n{block}"
 
 
 QUERY_REWRITER_SYSTEM_PROMPT = """Eres un reescritor de consultas para un motor de búsqueda vectorial de reglas de rol.

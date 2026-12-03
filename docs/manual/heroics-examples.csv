@@ -1,0 +1,58 @@
+Personaje,Nombre,Tipo,Coste de Acciones,Enfriamiento,Descripción
+Einar,Alfa,Pasivo,0,0,"Cuando Einar esté enfrentandose a uno o más objetivos en su forma huargen, todos sus aliados tienen Ventaja al luchar contra esos objetivos.
+
+Sólo beneficia a compañeros."
+Einar,Al Valhalla,Pasivo,0,0,"Por cada 5<HP>  perdido, gana +1 ataque <img>Interface/Icons/petbattle_attack</img>, -1 defensa <img>Interface/Icons/ability_defend</img> y +1 fortaleza <img>999950</img> .
+
+Esta habilidad se activa automáticamente tras perder 5<HP>.
+
+Durante este estado de euforia, no puede desmoralizarse ni sufrir efectos de miedo.
+
+Cuando la vida de Einar fuera a llegar a 0, se activa Último Aliento, que es una segunda barra de vida igual a la mitad de la vida máxima (redondeado a la baja).
+Una vez la segunda vida llegue a cero o el combate termina, Einar muere.
+Esta segunda vida no influye para los bonificadores de esta aptitud."
+Elundir,Cazadora Tempestuosa,Activo,1,4,"Elundir no abandona una presa una vez ha decidido que es suya. 
+
+Cuando marca un objetivo como su presa, su rango de acción efectiva con ese objetivo aumenta a 20 metros.
+
+Sólo puede tener una presa marcada a la vez."
+Elundir,Asalto incontenible,Pasiva,0,0,"Elundir no concibe el combate como intercambios, sino como una embestida continua de la tormenta.
+
+Puede realizar más de un ataque en su turno ofensivo siempre que cada ataque sea contra el mismo objetivo y no realice otras acciones."
+Kaeldric,Soldado Raso,Pasivo,0,0,"Cuando Kaeldric recibe una petición de otro jugador, podrá realizar dicha acción sin necesidad de gastar o tener acciones para ello siempre que le sea posible llevar a cabo dicha acción.
+
+Además, podrá volver a atacar si esa es la petición aunque ya hubiera atacado anteriormente."
+Kaeldric,Otra vez no,Activa,0,0,"Cuando un aliado esté Gravemente Herido, Kaeldric podrá Interceptar cualquier ataque contra ese aliado sin límite de distancia y aunque el aliado ya se haya defendido.
+
+Esto no contará como un Interceptar y podrá seguir realizando un Interceptar a otro jugador.
+
+""No. Otra vez no. No permitiré que se repita. ¡No dejaré que vuelva a ocurrir mientras  me quede aliento!"""
+Alira,Fin del juego,Activo,1,6,"Cuando la vida del objetivo esté dentro del rango de daño de Alira, esta podrá ejecutar a su objetivo en lugar de tirar un dado de daño.
+
+Esta acción provoca un ataque de oportunidad con ventaja. Alira no se defenderá del ataque.
+
+Si el ataque mata, aturde o inmoviliza a Alira, no logrará ejecutar a su objetivo."
+Alira,Salvajismo,Pasivo,0,0,"Cada vez que Alira recibe daño, su ira aumentan, volviendose cada vez más salvaje, pasando a realizar ataques sin importarle su integridad.
+
+Por cada daño recibido, suma +1 a la Brutalidad y +1 al daño con sus garras. Y -2 en cualquier defensa.
+
+Al finalizar el combate, este efecto desaparece."
+Izariel,Desentrañar la magia,Activo,1 Adicional,Combate,"Una vez por combate, Izariel puede conocer los hechizos mágicos de un objetivo."
+Izariel,Maestría rúnica,Pasivo,0,0,"Izariel es capaz de crear runas dibujándolas en el aire valiéndose de su poder mágico.
+
+De esta manera, sus runas no pueden ser destruidas pero sí disipadas.
+
+No necesita realizar tiradas de Sabiduría + Inscripción para dibujar las runas."
+Thrúd,Instinto de los Fiordos,Pasiva,0,Combate,"Una vez por combate, cuando un enemigo se mueva para atacar a Thrúd, esta reacciona rápidamente con un ataque cuerpo a cuerpo.
+Este ataque siempre acierta y anula el ataque del enemigo."
+Thrúd,Puntería certera,Pasivo,0,Combate,"Una vez por combate, el primer ataque que realice, siempre acertará."
+Anna'ela,Reflejo muscular,Activa,0,1,"Una vez por turno, Anna'ela puede repetir cualquier tirada sustituyendo el resultado anterior."
+Anna'ela,Canciones de guerra,Pasivo,0,0,"Anna'ela es capaz de luchar cuerpo a cuerpo mientras entona las oraciones darnassianas de Elune, permitiendole lanzar hechizos cuerpo a cuerpo sin generar ataques de oportunidad.
+
+Las interrupciones directas (cortar hechizo) o contrahechizos siguen siendo efectivas."
+Varga,Sacar Provecho,Activa,0,1 Combate,"Un vez por combate, Varga analiza el estilo de combate, las habilidades y debilidades del enemigo pudiendo conocer su ficha."
+Varga,Tocahuevos,Activa,0,3,"Pones a prueba los límites de la paciencia del enemigo al que te enfrentas, provocando su rabia.
+El objetivo de tu ""Toca huevos"" me mermado su ataque y defensa de cualquier índole en -3 durante su próximo turno."
+Edward,Intercepción desesperada,Activa,0,1 Combate,"Edward hace gala de su agilidad mental para reaccionar en el momento justo cuando los que le importan esten en peligro.
+
+Una vez por combate, Edward puede interceptar exitosamente contra un enemigo (Críticos incluidos), salvando asi la vida de uno de sus aliados."

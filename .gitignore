@@ -39,7 +39,6 @@ mongodb_storage/
 data/
 agent/data/
 *.log
-docs/manual/
 docs/scrum/
 docs/deployment/
 hf_cache/

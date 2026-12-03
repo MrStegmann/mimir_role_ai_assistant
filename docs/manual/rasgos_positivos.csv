@@ -1,0 +1,30 @@
+﻿Rasgo,Descripcion,Niveles,Incompatibilidades
+Abusón/a,Amplía el rango de críticos.,No especificado (único/escalable),Ninguna directa (en rol puede chocar con Piadoso si busca rematar).
+Ágil,"Mejora Def. Ágil (+1 por nivel, y a nivel 3 también Acrobacias +1).",3 niveles,"Mastodonte (contradicción mecánica y conceptual: Def. Ágil -2, Acrobacias -3)."
+Ambidiestro/a ágil,Elimina (nv.1) o mejora (nv.2-3) el ataque con armas finas en la mano no dominante.,3 niveles,Manco (no puede usar doble empuñadura).
+Ambidiestro/a robusto,Reduce la penalización de doble empuñadura con armas de 1 o 2 manos.,3 niveles,Manco (no puede usar doble empuñadura); Escuálido/a (contradicción conceptual/mecánica de fuerza).
+Atlético/a,"Mejora Atletismo (+1 por nivel, y a nivel 3 también Acrobacias +1).",3 niveles,Cojera (reduce movimiento a la mitad); Mastodonte (Acrobacias -3).
+Aventajado/a,Dispones de una acción extra por turno.,Único,Ninguna directa.
+Bello/a,Los NPCs prefieren tratar contigo. Mejora Seducción (+1 por nivel).,3 niveles,"Adefesio (-3 Seducción, los NPCs te ignoran por lo horrible que eres); Asocial (contradicción social: -3 a Carisma)."
+Buen aprendiz,Ganas el doble de experiencia.,Único,Desastroso (recibes la mitad de experiencia total).
+Cabezota,"Mejora Res. Aturdimiento (+1 por nivel, y a nivel 3 también Res. Derribo +1).",3 niveles,"Zopenco (Res. Derribos -2, Res. Aturdimientos -2)."
+Centinela,"Cuando tienes ventaja por altura, ganas bonificador a tus ataques a distancia.",No especificado,Corto de miras (-2 ataques a distancia); Tuerto (-5 ataques a distancia).
+Corredor/a,"Aumenta tu movimiento base (nivel 1: +5m, nivel 2: +7m, nivel 3: +10m).",3 niveles,Cojera (reduce el movimiento base a la mitad).
+Espiritual,"Mejora Fe, C. Elemental o Chi (+1 por nivel, y a nivel 3 reduce coste de espíritu en 1).",3 niveles,Muggle (-3 a todas las tiradas mágicas).
+Felino/a,"Mejora Sigilo (+1 por nivel, y a nivel 3 también Juego de Manos +1).",3 niveles,Ruidoso (Sigilo -3); Torpe (Juego de Manos -2).
+Hechicero,"Mejora un talento de Inteligencia a elegir (+1 por nivel, y a nivel 3 reduce coste de maná en 1).",3 niveles,Muggle (-3 a todas las tiradas mágicas).
+Inquebrantable,Mejora Res. Pérdida de Control (+1 por nivel).,3 niveles,Mentalidad frágil (Res. Pérdida de Control -3); Cobarde (se aturde ante superioridad enemiga).
+Maestro de armas,Mejora todos los talentos de armas cuerpo a cuerpo (+1 por nivel).,3 niveles,Torpe (Armas -2 al intentar impactar).
+Maestro rúnico,Mejora Inscripción (Sabiduría) (+1 por nivel).,3 niveles,Torpe (contradicción manual/precisión); Muggle (si se vincula a magia).
+Oído agudo,Mejora la Percepción auditiva (+1 por nivel).,3 niveles,Sordera (Percepción auditiva -3).
+Preparado/a,Mejora tiradas de iniciativa (nivel 3: siempre actúas primero).,3 niveles,Miedica (siempre actúas el último en el orden de iniciativa); Despistado (-3 Percepción).
+Rápido/a,Los enemigos que te flanqueen ya no obtienen tirada con Ventaja.,Único,Cojera (movilidad reducida); Mastodonte (torpeza de movimiento/esquiva).
+Resiliente,"Mejora Resiliencia (+1 por nivel, y a nivel 3 también Fortaleza +1).",3 niveles,"Enfermizo/a (Resiliencia -2, Vida -5); Débil (Fortaleza -2)."
+Robusto/a,"Mejora Defensa Robusta (+1 por nivel, y a nivel 3 también +5 de vida).",3 niveles,Débil (Defensa Robusta -1); Escuálido/a (Defensa Robusta -2); Enfermizo/a (Vida -5).
+Sensibilidad mágica,Mejora las tiradas de percepción mágica (+1 por nivel).,3 niveles,Despistado (Percepción y Percepción Mágica -3); Muggle (-3 a tiradas mágicas).
+Suertudo,"Una vez por objetivo, un crítico exitoso te permite atacar o sanar una segunda vez al mismo objetivo.",Único,Ninguna directa.
+Táctico/a,Puedes elegir en qué momento actúas dentro del turno si no has actuado aún.,Único,Miedica (fuerza a actuar siempre el último en iniciativa); Indeciso (contradicción táctica/decisión).
+Talentoso,Mejora cualquier talento de tu elección sin restricciones (+1 por nivel).,3 niveles,"Inútil (-3 a un talento de tu elección, si se aplica al mismo talento)."
+Veloz,No puedes ser objetivo de agarres ni enraizados.,Único,"Cojera (movimiento base reducido a la mitad); Mastodonte (Def. Ágil -2, Acrobacias -3)."
+Visión nocturna,"Reduce la penalización por oscuridad (nivel 1: -1, nivel 2: -3, nivel 3: -5).",3 niveles,Corto de miras (Percepción visual -2); Tuerto (Percepción -5).
+Vista aguda,"Mejora Percepción visual (+1 por nivel, y a nivel 3 también Armas a Distancia +1).",3 niveles,"Corto de miras (Percepción visual -2, Ataques a distancia -2); Tuerto (Percepción -5, Ataques a Distancia -5)."

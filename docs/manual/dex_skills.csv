@@ -1,0 +1,24 @@
+﻿Nombre,Descripción,Tipo,Coste de Acciones,Coste de Ranuras,Turnos de Efecto,Turnos de Enfriamiento (Cooldown)
+Esquivar y atacar,Después de haber esquivado (defensa ágil) un ataque con éxito puedes atacar sin coste adicional en ese mismo momento.,Pasiva,0,1,0,3
+Golpe en puntos vitales,"Ataque preciso que perfora zonas críticas. Además del daño del arma, aplica el estado Sangrado continuo. Cuenta como tu ataque del turno.",Activa,2,1,3,2
+Finta rápida,Engañas visualmente a tu enemigo. Tu próximo ataque obtiene Ventaja automática y el defensor no puede aplicar Defensa Robusta contra él. Este es un caso de habilidad rápida que potencia tu ataque único del turno.,Activa,1,1,0,2
+Acrobacia evasiva,Te mueves 5 metros haciendo piruetas sin provocar ataques de oportunidad y ganas Ventaja en tu próxima Defensa Ágil de este turno.,Activa,1,1,1,2
+Lluvia de cuchillos,Lanzas armas arrojadizas a hasta 3 objetivos diferentes en un cono frontal cercano. Se salta la regla de 'un solo ataque por turno' a cambio de su alto coste de acciones y enfriamiento.,Activa,2,2,0,3
+Maestro de las sombras,"Ganas Ventaja permanente en tus tiradas de Sigilo para preparar Emboscadas. Además, si fallas una Emboscada (tirada menor a 10), el enemigo recibe la mitad del daño en lugar de fallar por completo.",Pasiva,0,2,0,0
+Reflejos felinos,"Reduce siempre a la mitad el daño sufrido por caídas. Además, si sufres el estado Derribado, puedes levantarte sin consumir ninguna acción en tu turno.",Pasiva,0,1,0,0
+Tiro de gracia,"Si realizas un ataque cuerpo a cuerpo contra un objetivo que sufra el estado Derribado o Aturdido, añades +1D6 al daño total del impacto.",Pasiva,0,1,0,0
+Cortar tendones,Un tajo bajo dirigido a las piernas. Aplica el estado Cojera al objetivo. Cuenta como tu ataque del turno.,Activa,2,1,2,3
+Golpe bajo pirata,Lucha sucia pura. Aplica el estado Cegado o Aturdido al objetivo si falla su salvación.,Activa,1,1,1,2
+Disparo a quemarropa,"Al disparar un arma de fuego a rango de cuerpo a cuerpo, evitas desventajas. El impacto empuja al objetivo 2 metros hacia atrás y le aplica el estado Vértigo.",Activa,1,1,1,2
+Balanceo de abordaje,"Usas una cuerda o liana para balancearte hasta 10 metros volando. Si terminas cayendo sobre un enemigo, puedes realizar una tirada libre para aplicarle el estado Derribado.",Activa,2,2,0,3
+Apuñalamiento traicionero,"Si atacas a un enemigo flanqueado o por la espalda (donde ya tienes Ventaja), el impacto suma +2D6 adicionales de daño bruto.",Pasiva,0,2,0,0
+Beber y pelear,"Bebes un trago de licor fuerte en combate. Curas una Herida Leve automáticamente y te vuelves inmune al estado Asustado, pero sufres Desventaja en tiradas mentales.",Activa,1,1,3,4
+Capa de duelista,"Pelear usando una capa o abrigo en tu mano torpe te otorga un +1 pasivo a tu Defensa Ágil, y te permite realizar fintas visuales.",Pasiva,0,1,0,0
+Parada con daga (Main-Gauche),"Si luchas empuñando una espada en tu principal y una daga en tu mano torpe, sumas un +2 pasivo a tus tiradas de Defensa Ágil.",Pasiva,0,2,0,0
+Disparo Penetrante,"Utilizas tu extrema precisión para apuntar a los puntos ciegos. Si realizas la acción de 'Disparo de precisión', ignoras por completo los bonificadores otorgados por la Defensa Robusta (escudos o paradas) del objetivo.",Activa,2,2,0,3
+Disparo en Movimiento,"Eres un maestro del reposicionamiento ágil. Te permite dividir tu distancia de movimiento gratuito (20m) en dos partes: moverte un poco, realizar tu ataque a distancia, y seguir moviéndote con el resto de la distancia restante.",Activa,1,1,0,2
+Retirada Táctica,"Maniobra evasiva veloz. Inmediatamente después de realizar tu ataque a distancia del turno, te desplazas 5 metros hacia atrás en línea recta sin provocar ningún ataque de oportunidad.",Activa,1,1,0,2
+Ojo de Halcón,Tu dominio visual y talento de Precisión son inigualables. Tu bonificador nativo al usar la acción de 'Disparo de precisión' aumenta a +4 (en lugar del +2 normal) siempre y cuando no te hayas movido en todo el turno.,Pasiva,0,2,0,0
+Apuntar a las Piernas,"Disparo de precisión destinado únicamente a incapacitar. Si el ataque impacta, el daño infligido se reduce a la mitad, pero aplicas automáticamente el estado Enraizado al objetivo durante 1 turno.",Activa,2,2,1,3
+Paso del Viento,"Te mueves con agilidad extrema, ignorando por completo cualquier penalización o efecto negativo del terreno adverso (como barro, hielo o suelo resbaladizo) al desplazarte durante este turno.",Activa,1,1,1,2
+Lluvia de Proyectiles,"Disparas rápidamente al aire o en abanico frente a ti. Realizas tu ataque del turno afectando a un área de 5 metros de radio a distancia. Los afectados no pueden usar Defensa Robusta, sino que deben realizar una salvación de Defensa Ágil.",Activa,2,2,0,4

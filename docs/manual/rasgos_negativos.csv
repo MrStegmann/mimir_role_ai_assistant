@@ -1,0 +1,42 @@
+﻿Rasgo,Descripcion,Incompatibilidades
+Adefesio,-3 Seducción. Los NPCs te ignoran. Serás recordado por lo horrible que eres.,Bello/a (Positivo: mejora Seducción y trato con NPCs).
+Adicto al maná,"Al gastar más de la mitad de tu maná, buscas desesperadamente recuperarlo y consumes el doble de pociones/fuentes.","Muggle (Negativo: penaliza tiradas mágicas, incoherente si no usa maná)."
+Alcohólico/a,"Sin beber durante demasiado tiempo, -3 a cualquier acción.",Ninguna directa.
+Amnésico,Pierdes todos los puntos de atributo iniciales hasta que tu personaje recupere los recuerdos.,"Ninguna directa (en categoría Novato tiene 0 puntos iniciales, por lo que no tendría efecto inicial)."
+Asalvajado,-3 a todas las tiradas en zonas urbanas.,Ninguna directa.
+Asocial,-3 a todas las tiradas de Carisma.,Bello/a (Positivo: mejora Seducción y atracción social).
+Bufón,No respetas figuras de autoridad ni títulos nobiliarios.,Fanático religioso (Negativo: si su religión implica jerarquía/autoridad estricta).
+Buscado,"Pueden emboscarte mercenarios en caminos y pueblos (el Máster tira 1D100, si < 45 eres emboscado).",Ninguna directa.
+Ciego de amor,"Cuando tu amor recibe daño, atacas a quien lo causó sin poder parar. Si está bajo de vida, lo alejas del peligro a cualquier coste.",Vengativo (Negativo - Explícita en reglas: obliga a atacar solo al primer enemigo que te atacó a ti).
+Bocazas,Tienes problemas para guardar secretos. Debes superar VOL + Res. Pérdida de Control (dificultad 14) para mantenerte discreto.,Ninguna directa.
+Cobarde,"Cuando te superan en número o fuerza, quedas aturdido. Debes superar VOL + Res. Pérdida de Control (dificultad 15) en tu turno.",Inquebrantable (Positivo: contradicción de temple y Res. Pérdida de Control).
+Cojera,Tu movimiento base se reduce a la mitad.,Corredor/a (Positivo: aumenta movimiento base); Atlético/a (Positivo); Veloz (Positivo); Rápido/a (Positivo).
+Corto de miras,"Percepción visual -2, Ataques a distancia -2.",Vista aguda (Positivo: Percepción visual y Armas a Distancia); Centinela (Positivo); Visión nocturna (Positivo).
+Débil,"Fortaleza -2, Defensa Robusta -1.",Robusto/a (Positivo: mejora Defensa Robusta); Resiliente (Positivo: a nv.3 mejora Fortaleza).
+Desastroso,Recibes la mitad de experiencia total.,Buen aprendiz (Positivo: ganas el doble de experiencia).
+Despistado,Percepción y Percepción Mágica -3.,Sensibilidad mágica (Positivo: mejora percepción mágica); Preparado/a (Positivo).
+Enfermizo/a,"Resiliencia -2, Vida -5.",Resiliente (Positivo: mejora Resiliencia); Robusto/a (Positivo: a nv.3 da +5 vida).
+Ensañamiento,"Al matar a un enemigo, permaneces un turno más atacando al cadáver.",Piadoso (Negativo: eres incapaz de matar a nadie).
+Escuálido/a,"Brutalidad -3, Defensa Robusta -2. Si tu oponente tiene más Fuerza, te derriba.",Robusto/a (Positivo: mejora Defensa Robusta); Ambidiestro/a robusto (Positivo).
+Fanático religioso,-1 acumulativo a todas las tiradas si no realizas rezos. Todo lo contrario a tu religión te enfurece (VOL + Res. Pérdida de Control dificultad 15 para controlarte).,Ninguna directa (puede chocar en rol con Bufón o Traidor).
+Fobia,"Elige una fobia. Al enfrentarte a ella, -3 a todas las tiradas.",Ninguna directa.
+Frágil,"Resistencia Mágica -2, -1 a defensas mágicas con hechizos.",Ninguna directa.
+Indeciso,No puedes atacar o curar al mismo objetivo dos turnos seguidos.,Vengativo (Negativo: obliga a atacar solo al mismo enemigo hasta que muera); Táctico/a (Positivo: contradicción de decisión).
+Inmisericorde,Ejecutas a todos los enemigos sin piedad. Debes superar VOL + Res. Pérdida de Control (dificultad 15) para evitarlo.,Piadoso (Negativo - Explícita en reglas: eres incapaz de matar a nadie).
+Inútil,-3 a un talento de tu elección.,Talentoso (Positivo: si se elige el mismo talento).
+Ladrón,"Cuando alguien recibe una recompensa, debes superar VOL + Res. Pérdida de Control (dificultad 14) para no robar.",Ninguna directa.
+Manco,No puede usar doble empuñadura.,Ambidiestro/a ágil (Positivo: uso de mano no dominante); Ambidiestro/a robusto (Positivo: doble empuñadura).
+Mastodonte,"Def. Ágil -2, Acrobacias -3.",Ágil (Positivo: Def. Ágil y Acrobacias); Atlético/a (Positivo: Acrobacias a nv.3); Veloz (Positivo).
+Mentalidad frágil,Res. Pérdida de Control -3.,Inquebrantable (Positivo: mejora Res. Pérdida de Control).
+Miedica,Siempre actúas el último en el orden de iniciativa.,Preparado/a (Positivo: mejora iniciativa y a nv.3 siempre actúa primero); Táctico/a (Positivo: elige cuándo actuar en el turno).
+Muggle,-3 a todas las tiradas mágicas.,Hechicero (Positivo); Espiritual (Positivo); Sensibilidad mágica (Positivo); Adicto al maná (Negativo); Sanguijuela de maná (Negativo).
+Pesadillas,"Cada vez que vas a dormir, tiras 1d20 VOL + Res. Pérdida de Control (dificultad 15). Si fallas, no puedes dormir y sufres Fatiga.",Ninguna directa.
+Piadoso,Eres incapaz de matar a nadie.,Inmisericorde (Negativo - Explícita en reglas: ejecuta a todos sin piedad); Ensañamiento (Negativo: requiere matar a un enemigo para activarse).
+Ruidoso,Sigilo -3.,Felino/a (Positivo: mejora Sigilo).
+Sanguijuela de maná,"Siempre que puedas, robarás energía a la persona más cercana (amigo o enemigo) para lanzar tus hechizos.",Muggle (Negativo: penaliza tiradas mágicas).
+Sordera,Percepción auditiva -3.,Oído agudo (Positivo: mejora Percepción auditiva).
+Torpe,"Juego de Manos -2, Armas -2 al intentar impactar.",Maestro de armas (Positivo: mejora talentos de armas melé); Felino/a (Positivo: Juego de Manos a nv.3); Maestro rúnico (Positivo).
+Traidor,"Si se te ofrece suficiente dinero u otro incentivo, cambias de bando. Elige qué haría traicionar a tu personaje.",Ninguna directa (puede chocar en rol con Fanático religioso).
+Tuerto,"Percepción -5, Ataques a Distancia -5.",Vista aguda (Positivo: Percepción visual y Armas a Distancia); Centinela (Positivo); Visión nocturna (Positivo).
+Vengativo,"Hasta que muera el primer enemigo que te ataque, solo atacas a ese enemigo.",Ciego de amor (Negativo - Explícita en reglas: obliga a atacar a quien dañe a tu amor); Indeciso (Negativo: prohíbe atacar al mismo objetivo dos turnos seguidos).
+Zopenco,"Res. Derribos -2, Res. Aturdimientos -2.",Cabezota (Positivo: mejora Res. Aturdimiento y Res. Derribo).

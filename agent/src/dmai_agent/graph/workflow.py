@@ -22,8 +22,10 @@ from dmai_agent.graph.prefilter import (
 from dmai_agent.graph.prompts import (
     ANTI_CONTAMINATION_SYSTEM_PROMPT,
     GREETING_SYSTEM_PROMPT,
+    QUERY_REWRITER_SYSTEM_PROMPT,
     build_greeting_user_prompt,
     build_mixed_greeting_out_of_domain_response,
+    build_query_rewriter_prompt,
     build_user_context_prompt,
     ensure_sources_appended,
     extract_unique_sources,
@@ -35,11 +37,12 @@ from dmai_agent.observability.query_log import (
     build_query_record,
     evaluate_timeout_proximity,
 )
-from dmai_agent.persistence.schemas import compute_next_suggested_step
+from dmai_agent.persistence.schemas import ConversationTurn, compute_next_suggested_step
 
 SYSTEM_BUSY_MESSAGE = "El sistema está ocupado, inténtalo de nuevo en unos momentos."
 DEFAULT_LLM_GENERATION_TIMEOUT_SECONDS = 90.0
 DEFAULT_INFERENCE_QUEUE_TIMEOUT_SECONDS = 60.0
+DEFAULT_REWRITE_TIMEOUT_SECONDS = 15.0
 
 DOCUMENT_CATALOG_QUERY_PATTERN = re.compile(
     r"\b(que|cuales|lista|listar|mostrar|muestrame|tienes|hay)\b.*\b(documentos|manuales|archivos|fuentes)\b"
@@ -58,6 +61,8 @@ class AgentWorkflow:
         score_threshold: float = 0.015,
         top_k: int = 5,
         session_history_window: int = 10,
+        rewriter_history_window: int = 4,
+        rewrite_timeout_seconds: float | None = None,
         generation_timeout_seconds: float | None = None,
         llm_generation_timeout_seconds: float | None = None,
         context_max_chars: int | None = None,
@@ -70,6 +75,8 @@ class AgentWorkflow:
         self.score_threshold = score_threshold
         self.top_k = top_k
         self.session_history_window = session_history_window
+        self.rewriter_history_window = max(2, min(int(rewriter_history_window), 4))
+        self.rewrite_timeout_seconds = rewrite_timeout_seconds
         self.generation_timeout_seconds = generation_timeout_seconds
         self.llm_generation_timeout_seconds = llm_generation_timeout_seconds
         self.context_max_chars = context_max_chars
@@ -101,6 +108,7 @@ class AgentWorkflow:
         builder.add_node("validate_and_route", self._node_validate_and_route)
         builder.add_node("generate_greeting", self._node_generate_greeting)
         builder.add_node("fixed_out_of_domain_response", self._node_fixed_out_of_domain_response)
+        builder.add_node("rewrite_query", self._node_rewrite_query)
         builder.add_node("retrieve_from_qdrant", self._node_retrieve_from_qdrant)
         builder.add_node("evaluate_threshold", self._node_evaluate_threshold)
         builder.add_node("fixed_no_data_response", self._node_fixed_no_data_response)
@@ -113,11 +121,12 @@ class AgentWorkflow:
             {
                 "greeting": "generate_greeting",
                 "out_of_domain": "fixed_out_of_domain_response",
-                "retrieve": "retrieve_from_qdrant",
+                "retrieve": "rewrite_query",
             },
         )
         builder.add_edge("generate_greeting", END)
         builder.add_edge("fixed_out_of_domain_response", END)
+        builder.add_edge("rewrite_query", "retrieve_from_qdrant")
         builder.add_edge("retrieve_from_qdrant", "evaluate_threshold")
         builder.add_conditional_edges(
             "evaluate_threshold",
@@ -278,10 +287,70 @@ class AgentWorkflow:
             "max_score": None,
         }
 
+    def _resolve_rewrite_timeout_seconds(self) -> float:
+        """Resolve tight timeout budget for the pre-retrieval standalone query rewriter."""
+        if self.rewrite_timeout_seconds is not None and self.rewrite_timeout_seconds > 0:
+            return float(self.rewrite_timeout_seconds)
+        if self.generation_timeout_seconds is not None and self.generation_timeout_seconds > 0:
+            return min(float(self.generation_timeout_seconds), DEFAULT_REWRITE_TIMEOUT_SECONDS)
+        return DEFAULT_REWRITE_TIMEOUT_SECONDS
+
+    @staticmethod
+    def _clean_rewritten_query(raw_output: str, fallback: str) -> str:
+        """Normalize single-line rewritten query output, falling back to raw query if empty."""
+        if not isinstance(raw_output, str):
+            return fallback
+        lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
+        if not lines:
+            return fallback
+        candidate = lines[0].strip().strip("\"'`").strip()
+        return candidate or fallback
+
+    async def _node_rewrite_query(self, state: AgentGraphState) -> dict[str, Any]:
+        """Rewrite user query into a standalone search query using only the last 2-4 clean messages."""
+        raw_query = state.get("query", "").strip()
+        history = list(state.get("history", []))
+        clean_history = [t for t in history if getattr(t, "role", None) in ("user", "assistant")][
+            -self.rewriter_history_window :
+        ]
+        if not raw_query or not clean_history:
+            return {"rewritten_query": raw_query}
+
+        rewriter_prompt = build_query_rewriter_prompt(
+            query=raw_query,
+            history=clean_history,
+            max_messages=self.rewriter_history_window,
+        )
+        timeout_s = self._resolve_rewrite_timeout_seconds()
+        try:
+            async with self.inference_gate.slot():
+                raw_rewritten = await asyncio.wait_for(
+                    self.llm_client.generate(
+                        system_prompt=QUERY_REWRITER_SYSTEM_PROMPT,
+                        user_prompt=rewriter_prompt,
+                    ),
+                    timeout=timeout_s,
+                )
+            rewritten = self._clean_rewritten_query(raw_rewritten, fallback=raw_query)
+            logger.bind(
+                session_key=state.get("session_key", "admin:default"),
+                raw_query=raw_query,
+                rewritten_query=rewritten,
+                history_messages_used=len(clean_history),
+            ).debug("query_rewritten")
+            return {"rewritten_query": rewritten}
+        except (InferenceBusyError, asyncio.TimeoutError, Exception) as exc:
+            logger.warning(
+                "Query rewriter falló o superó el timeout; usando consulta original",
+                session_key=state.get("session_key", "admin:default"),
+                error=str(exc),
+            )
+            return {"rewritten_query": raw_query}
+
     async def _node_retrieve_from_qdrant(self, state: AgentGraphState) -> dict[str, Any]:
-        query = state.get("query", "")
+        search_query = (state.get("rewritten_query") or state.get("query") or "").strip()
         results = self.retriever.search(
-            query=query,
+            query=search_query,
             filters=None,
             limit=self.top_k,
             score_threshold=None,
@@ -497,15 +566,20 @@ class AgentWorkflow:
                 }
 
         prompt_docs = self._truncate_docs(valid_docs)
+        effective_query = (state.get("rewritten_query") or query).strip()
         user_prompt = build_user_context_prompt(
-            query=query,
+            query=effective_query,
             valid_docs=prompt_docs,
-            history=history,
             character_sheet=current_sheet if intent == "character_creation" else None,
             sheet_updates_summary=sheet_updates_summary,
             sheet_consultation_notes=sheet_consultation_notes if intent == "character_creation" else None,
             document_catalog=document_catalog or None,
         )
+        logger.bind(
+            session_key=session_key,
+            rewritten_query=effective_query,
+            final_user_prompt=user_prompt,
+        ).debug("llm_final_prompt")
 
         queue_start = time.perf_counter()
         gen_start: float | None = None
@@ -596,24 +670,30 @@ class AgentWorkflow:
             "generation_ms": generation_ms,
         }
 
-    async def prepare_context(self, session_key: str, query: str) -> dict[str, Any]:
-        """Dual-mode FR-001 preparation: execute pre-filter, Qdrant retrieval, and MongoDB scope without invoking Ollama."""
+    async def prepare_context(
+        self,
+        session_key: str,
+        query: str,
+        recent_history: list[ConversationTurn] | None = None,
+    ) -> dict[str, Any]:
+        """Dual-mode FR-001 preparation: execute pre-filter, standalone rewrite, Qdrant retrieval, and MongoDB scope."""
         start_perf = time.perf_counter()
         state: AgentGraphState = {
             "session_key": session_key,
             "query": query,
         }
         state.update(await self._node_validate_and_route(state))
+        if recent_history and not state.get("history"):
+            state["history"] = list(recent_history)[-self.rewriter_history_window :]
         intent = state["intent"]
         persistence_available = bool(state.get("persistence_available", True))
         current_sheet = state.get("character_sheet")
         pending_reset = bool(state.get("pending_reset_confirmation", False))
-        history = list(state.get("history", []))
         document_catalog = list(state.get("document_catalog") or [])
 
         result: dict[str, Any]
         if intent == "greeting":
-            user_prompt = build_greeting_user_prompt(query=state["query"], history=history)
+            user_prompt = build_greeting_user_prompt(query=state["query"])
             result = {
                 "session_key": session_key,
                 "intent": intent,
@@ -622,6 +702,7 @@ class AgentWorkflow:
                 "cutoff_message": None,
                 "system_prompt": GREETING_SYSTEM_PROMPT,
                 "user_prompt": user_prompt,
+                "rewritten_query": state["query"],
                 "sources": [],
                 "max_score": None,
                 "persistence_available": persistence_available,
@@ -640,6 +721,7 @@ class AgentWorkflow:
                 "cutoff_message": cutoff["response"],
                 "system_prompt": None,
                 "user_prompt": None,
+                "rewritten_query": None,
                 "sources": [],
                 "max_score": None,
                 "persistence_available": persistence_available,
@@ -649,11 +731,13 @@ class AgentWorkflow:
                 ),
             }
         else:
+            state.update(await self._node_rewrite_query(state))
             state.update(await self._node_retrieve_from_qdrant(state))
             state.update(await self._node_evaluate_threshold(state))
             valid_docs = list(state.get("valid_docs", []))
             sources = list(state.get("sources", []))
             max_score = state.get("max_score")
+            effective_query = (state.get("rewritten_query") or state["query"]).strip()
 
             sheet_updates_summary: str | None = None
             sheet_consultation_notes: list[str] = []
@@ -738,14 +822,18 @@ class AgentWorkflow:
             else:
                 prompt_docs = self._truncate_docs(valid_docs)
                 user_prompt = build_user_context_prompt(
-                    query=state["query"],
+                    query=effective_query,
                     valid_docs=prompt_docs,
-                    history=history,
                     character_sheet=current_sheet if intent == "character_creation" else None,
                     sheet_updates_summary=sheet_updates_summary,
                     sheet_consultation_notes=sheet_consultation_notes if intent == "character_creation" else None,
                     document_catalog=document_catalog or None,
                 )
+                logger.bind(
+                    session_key=session_key,
+                    rewritten_query=effective_query,
+                    final_user_prompt=user_prompt,
+                ).debug("llm_final_prompt")
                 result = {
                     "session_key": session_key,
                     "intent": intent,
@@ -754,6 +842,7 @@ class AgentWorkflow:
                     "cutoff_message": None,
                     "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
                     "user_prompt": user_prompt,
+                    "rewritten_query": effective_query,
                     "sources": sources,
                     "max_score": max_score,
                     "persistence_available": persistence_available,

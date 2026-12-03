@@ -11,7 +11,9 @@ import httpx
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-SESSION_KEY_PATTERN = re.compile(r"^(discord:thread:[A-Za-z0-9_-]+|discord:dm:[A-Za-z0-9_-]+)$")
+SESSION_KEY_PATTERN = re.compile(
+    r"^(discord:thread:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?|discord:dm:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?)$"
+)
 MAX_QUERY_LENGTH = 4000
 DEFAULT_SYSTEM_PROMPT = (
     "Eres DMAI, un asistente de rol amigable y claro para jugadores. "
@@ -186,6 +188,7 @@ class GuardedContextPayload(BaseModel):
     cutoff_message: str | None = None
     system_prompt: str | None = None
     user_prompt: str | None = None
+    rewritten_query: str | None = None
     sources: list[str] = Field(default_factory=list)
     persistence_available: bool = True
 
@@ -240,16 +243,29 @@ class OllamaClient:
         context_api_url: str,
         session_key: str,
         query: str,
+        recent_history: Sequence[OllamaChatMessage] = (),
         timeout_seconds: float = 15.0,
         http_client: httpx.AsyncClient | None = None,
     ) -> GuardedContextPayload:
         """Call POST /agent/context to retrieve RAG context and anti-hallucination guardrails."""
         target = f"{context_api_url.rstrip('/')}/agent/context"
+        payload: dict[str, object] = {"session_key": session_key, "query": query}
+        clean_history: list[dict[str, str]] = []
+        for turn in list(recent_history)[-4:]:
+            if turn.role not in ("user", "assistant"):
+                continue
+            cleaned_content = turn.content.strip()
+            if "Fuentes del manual:" in cleaned_content:
+                cleaned_content = cleaned_content.split("Fuentes del manual:", 1)[0].rstrip()
+            if cleaned_content:
+                clean_history.append({"role": turn.role, "content": cleaned_content})
+        if clean_history:
+            payload["recent_history"] = clean_history
         try:
             if http_client is not None:
                 response = await http_client.post(
                     target,
-                    json={"session_key": session_key, "query": query},
+                    json=payload,
                 )
             else:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:

@@ -25,6 +25,7 @@ class AgentGraphState(TypedDict, total=False):
 
     session_key: str
     query: str
+    rewritten_query: str
     intent: IntentType
     mixed_greeting: bool
     history: list[ConversationTurn]

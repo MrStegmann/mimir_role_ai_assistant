@@ -395,6 +395,7 @@ class DMAIDiscordBot(commands.Bot):
                             context_api_url=context_api_url,
                             session_key=session_key,
                             query=query_text,
+                            recent_history=history[-4:],
                         )
                         if not guarded.allow_llm:
                             cutoff_text = (guarded.cutoff_message or "").strip()

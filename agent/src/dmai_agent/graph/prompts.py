@@ -1,4 +1,4 @@
-"""Anti-contamination system prompts, greeting prompt, user context builder, and deterministic source citations."""
+"""Anti-contamination system prompts, greeting prompt, and user context builder."""
 
 from __future__ import annotations
 
@@ -23,13 +23,10 @@ REGLAS OBLIGATORIAS DE CERO INVENCIÓN, CONTRADICCIONES Y TRAZABILIDAD:
 2. Está ESTRICTAMENTE PROHIBIDO usar conocimiento previo del modelo o reglas de D&D (5e/3.5), Pathfinder, World of Warcraft u otros sistemas externos.
 3. NUNCA rellenes vacíos, detalles ausentes, cifras, costes, requisitos, duraciones, efectos ni límites que no aparezcan explícitamente en el contexto recuperado. Si falta información solicitada por el jugador para responder parcial o totalmente, indícalo explícitamente.
 4. Al listar opciones (razas, linajes, atributos, talentos, rasgos, profesiones, hechizos o aptitudes heroicas), incluye ÚNICAMENTE las que aparezcan en el contexto y separa claramente cada elemento sin mezclar reglas de distintos elementos o estados.
-5. DETECCIÓN DE CONTRADICCIONES Y PRECEDENCIA DE VERSIONES: Si dos fragmentos del manual se contradicen en una cifra, regla o condición, prioriza la versión más reciente (por ejemplo `v2.0` sobre `v1.0`) o la guía especializada de esa mecánica, e informa explícitamente al jugador de la discrepancia citando ambas fuentes.
-6. ATRIBUCIÓN DE FUENTES: Cuando combines información de varias guías o secciones, atribuye en línea la fuente (`Fuente`) de cada dato relevante. No inventes ni modifiques el bloque final de `Fuentes del manual:`.
+5. DETECCIÓN DE CONTRADICCIONES Y PRECEDENCIA DE VERSIONES: Si dos fragmentos del manual se contradicen en una cifra, regla o condición, prioriza la versión más reciente (por ejemplo `v2.0` sobre `v1.0`) o la guía especializada de esa mecánica, e informa explícitamente al jugador de la discrepancia.
+6. SIN MENCIÓN DE FUENTES: NO menciones nombres de archivos, guías, secciones ni incluyas un bloque de `Fuentes del manual:` en tu respuesta al jugador.
 7. No truncas la respuesta final ni el contexto relevante: si el contexto se agota, resume únicamente lo que consta sin inventar nada.
-
-ESTRUCTURA DE RESPUESTA (OMITE SECCIONES QUE NO APLIQUEN, SIN ENCABEZADOS VACÍOS):
-- **Respuesta directa**: Explica en 1 o 2 frases qué es el elemento o regla consultada y para qué sirve según el manual.
-- **Funcionamiento y condiciones**: Detalla requisitos, costes, efectos, límites o estados en viñetas claras (puedes usar sub-viñetas si una regla tiene niveles, fases o condiciones jerárquicas)."""
+"""
 
 
 def build_mixed_greeting_out_of_domain_response() -> str:
@@ -47,33 +44,6 @@ def extract_unique_sources(docs: Sequence[SearchResult]) -> list[str]:
             seen.add(fuente)
             sources.append(fuente)
     return sources
-
-
-# def format_sources_block(sources: Sequence[str]) -> str:
-#     """Build deterministic 'Fuentes del manual:' citation block from extracted fuente strings."""
-#     unique: list[str] = []
-#     for src in sources:
-#         cleaned = src.strip()
-#         if cleaned and cleaned not in unique:
-#             unique.append(cleaned)
-#     if not unique:
-#         return ""
-#     lines = ["Fuentes del manual:"]
-#     for src in unique:
-#         lines.append(f"- {src}")
-#     return "\n".join(lines)
-
-
-# def ensure_sources_appended(response_text: str, sources: Sequence[str]) -> str:
-#     """Guarantee that the final response ends with a deterministic 'Fuentes del manual:' block."""
-#     base_text = response_text.strip()
-#     block = format_sources_block(sources)
-#     if not block:
-#         return base_text
-#     if "Fuentes del manual:" in base_text:
-#         idx = base_text.find("Fuentes del manual:")
-#         base_text = base_text[:idx].rstrip()
-#     return f"{base_text}\n\n{block}"
 
 
 QUERY_REWRITER_SYSTEM_PROMPT = """Eres un reescritor de consultas para un motor de búsqueda vectorial de reglas de rol.

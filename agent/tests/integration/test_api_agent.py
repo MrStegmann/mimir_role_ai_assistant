@@ -447,3 +447,86 @@ async def test_e2e_dm_karma_then_cordura_stateless_rag_isolation() -> None:
             assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in ctx_data["user_prompt"]
             assert "karma" not in ctx_data["user_prompt"].lower()
             assert "cordura" in ctx_data["user_prompt"].lower()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_warms_up_embedding_provider_and_retrieval_does_not_block_event_loop(
+    sample_search_results: list[SearchResult],
+) -> None:
+    """Lifespan calls embedding_provider.warmup() and /agent/context offloads blocking retriever.search() to a worker thread."""
+    warmup_calls = 0
+
+    class _WarmupEmbeddingProvider:
+        def warmup(self) -> None:
+            nonlocal warmup_calls
+            warmup_calls += 1
+
+    class _SlowBlockingRetriever:
+        def __init__(self, results: list[SearchResult]) -> None:
+            self._results = results
+            self.embedding_provider = _WarmupEmbeddingProvider()
+
+        def search(
+            self,
+            query: str,
+            filters=None,
+            limit: int | None = None,
+            score_threshold: float | None = None,
+        ) -> list[SearchResult]:
+            time.sleep(0.35)
+            return list(self._results)
+
+    llm = DeterministicFakeLLMClient(
+        canned_response="Respuesta",
+        model_id="test-ollama-model",
+        quantization_active="ollama",
+    )
+    mongo_client = FakeMotorClient()
+    persistence = MongoPersistenceService(client=mongo_client)
+    retriever = _SlowBlockingRetriever(results=sample_search_results)
+    qdrant_client = FakeQdrantClient()
+
+    def runtime_factory(cfg: Settings) -> AgentRuntime:
+        workflow = AgentWorkflow(
+            retriever=retriever,
+            llm_client=llm,
+            persistence=persistence,
+            score_threshold=0.015,
+        )
+        return AgentRuntime(
+            settings=cfg,
+            qdrant_client=qdrant_client,
+            retriever=retriever,
+            llm_client=llm,
+            persistence=persistence,
+            workflow=workflow,
+            model_id=llm.model_id,
+            quantization_active=llm.quantization_active,
+            model_loaded=True,
+        )
+
+    app = create_app(settings=_make_settings(), runtime_factory=runtime_factory)
+
+    async with app.router.lifespan_context(app):
+        assert warmup_calls == 1
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            ctx_task = asyncio.create_task(
+                client.post(
+                    "/agent/context",
+                    json={
+                        "session_key": "discord:dm:9001",
+                        "query": "¿Cómo funciona la iniciativa?",
+                    },
+                )
+            )
+            await asyncio.sleep(0.05)
+            live_start = time.perf_counter()
+            live_resp = await client.get("/health/live")
+            live_elapsed_ms = (time.perf_counter() - live_start) * 1000.0
+            ctx_resp = await ctx_task
+
+            assert live_resp.status_code == 200
+            assert live_elapsed_ms < 200.0, f"/health/live blocked by retrieval ({live_elapsed_ms:.1f}ms)"
+            assert ctx_resp.status_code == 200
+            assert ctx_resp.json()["allow_llm"] is True

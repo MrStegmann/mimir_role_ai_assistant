@@ -396,6 +396,9 @@ class DMAIDiscordBot(commands.Bot):
                             session_key=session_key,
                             query=query_text,
                             recent_history=history[-4:],
+                            timeout_seconds=getattr(
+                                self.settings, "rag_context_timeout_seconds", 60.0
+                            ),
                         )
                         if not guarded.allow_llm:
                             cutoff_text = (guarded.cutoff_message or "").strip()

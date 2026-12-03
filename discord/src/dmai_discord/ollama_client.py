@@ -244,7 +244,7 @@ class OllamaClient:
         session_key: str,
         query: str,
         recent_history: Sequence[OllamaChatMessage] = (),
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float = 60.0,
         http_client: httpx.AsyncClient | None = None,
     ) -> GuardedContextPayload:
         """Call POST /agent/context to retrieve RAG context and anti-hallucination guardrails."""
@@ -271,7 +271,7 @@ class OllamaClient:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
                     response = await client.post(
                         target,
-                        json={"session_key": session_key, "query": query},
+                        json=payload,
                     )
             response.raise_for_status()
             return GuardedContextPayload.model_validate(response.json())

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
@@ -243,6 +244,15 @@ def create_app(
             await runtime.corpus_sync.registry.ensure_indexes()
         if runtime.admin_auth is not None and runtime.admin_store is not None:
             await runtime.admin_auth.sync_admin_user(runtime.admin_store)
+        embedding_provider = getattr(runtime.retriever, "embedding_provider", None)
+        warmup_fn = getattr(embedding_provider, "warmup", None)
+        if callable(warmup_fn):
+            try:
+                await asyncio.to_thread(warmup_fn)
+            except Exception as exc:
+                logger.warning(
+                    f"No se pudo precalentar el modelo de embeddings en el arranque (se cargará bajo demanda): {exc}"
+                )
         try:
             yield
         finally:

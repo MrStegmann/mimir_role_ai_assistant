@@ -358,4 +358,76 @@ def test_configure_logging_routes_discord_stdlib_records_to_loguru() -> None:
     assert "Simulated gateway error" in combined
     assert "Simulated discord warning" in combined
     assert _sanitize_url_for_log("http://user:secret@localhost:8000/path") == "http://localhost:8000"
+
+
+async def test_fetch_guarded_context_forwards_timeout_and_recent_history_in_default_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default (non-injected) httpx.AsyncClient path uses timeout_seconds and sends recent_history in JSON payload."""
+    import json
+
+    captured: dict[str, object] = {}
+
+    class _CapturingAsyncClient:
+        def __init__(self, *, timeout: httpx.Timeout, **kwargs: object) -> None:
+            captured["timeout"] = timeout
+
+        async def __aenter__(self) -> "_CapturingAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
+            captured["url"] = url
+            captured["json"] = json
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "session_key": "discord:dm:123",
+                    "intent": "rules_query",
+                    "decision": "ready_for_ollama",
+                    "allow_llm": True,
+                    "system_prompt": "SYS",
+                    "user_prompt": "USR",
+                    "sources": ["manual.md :: Reglas"],
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _CapturingAsyncClient)
+
+    client = OllamaClient(
+        base_url="http://ollama.test:11434",
+        model="test-ollama-model",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200))),
+    )
+    history = [
+        OllamaChatMessage(role="user", content="¿Qué es el Karma?"),
+        OllamaChatMessage(
+            role="assistant",
+            content="El Karma mide el equilibrio.\n\nFuentes del manual:\n- karma.md",
+        ),
+    ]
+    result = await client.fetch_guarded_context(
+        context_api_url="http://api-agent.test:8000",
+        session_key="discord:dm:123",
+        query="¿Y cómo sube?",
+        recent_history=history,
+        timeout_seconds=45.0,
+    )
+
+    assert result.allow_llm is True
+    assert captured["url"] == "http://api-agent.test:8000/agent/context"
+    assert isinstance(captured["timeout"], httpx.Timeout)
+    assert captured["timeout"].read == 45.0
+    sent_payload = captured["json"]
+    assert isinstance(sent_payload, dict)
+    assert sent_payload["session_key"] == "discord:dm:123"
+    assert sent_payload["query"] == "¿Y cómo sube?"
+    assert sent_payload["recent_history"] == [
+        {"role": "user", "content": "¿Qué es el Karma?"},
+        {"role": "assistant", "content": "El Karma mide el equilibrio."},
+    ]
+    await client.aclose()
     assert _sanitize_url_for_log(None) == "disabled"

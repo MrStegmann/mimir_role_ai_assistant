@@ -42,7 +42,7 @@ from dmai_agent.persistence.schemas import ConversationTurn, compute_next_sugges
 SYSTEM_BUSY_MESSAGE = "El sistema está ocupado, inténtalo de nuevo en unos momentos."
 DEFAULT_LLM_GENERATION_TIMEOUT_SECONDS = 90.0
 DEFAULT_INFERENCE_QUEUE_TIMEOUT_SECONDS = 60.0
-DEFAULT_REWRITE_TIMEOUT_SECONDS = 15.0
+DEFAULT_REWRITE_TIMEOUT_SECONDS = 8.0
 
 DOCUMENT_CATALOG_QUERY_PATTERN = re.compile(
     r"\b(que|cuales|lista|listar|mostrar|muestrame|tienes|hay)\b.*\b(documentos|manuales|archivos|fuentes)\b"
@@ -349,7 +349,8 @@ class AgentWorkflow:
 
     async def _node_retrieve_from_qdrant(self, state: AgentGraphState) -> dict[str, Any]:
         search_query = (state.get("rewritten_query") or state.get("query") or "").strip()
-        results = self.retriever.search(
+        results = await asyncio.to_thread(
+            self.retriever.search,
             query=search_query,
             filters=None,
             limit=self.top_k,

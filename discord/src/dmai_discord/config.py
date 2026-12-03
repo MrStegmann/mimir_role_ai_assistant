@@ -74,6 +74,12 @@ class DiscordBotSettings(BaseSettings):
         validation_alias=AliasChoices("RAG_CONTEXT_API_URL", "rag_context_api_url"),
         description="URL base opcional para consumo de guardrails y contexto RAG (POST /agent/context).",
     )
+    RAG_CONTEXT_TIMEOUT_SECONDS: float = Field(
+        default=60.0,
+        gt=0.0,
+        validation_alias=AliasChoices("RAG_CONTEXT_TIMEOUT_SECONDS", "rag_context_timeout_seconds"),
+        description="Timeout HTTP máximo para consultas de contexto RAG en POST /agent/context (> 0.0).",
+    )
     SESSION_HISTORY_WINDOW: int = Field(
         default=10,
         ge=1,
@@ -215,6 +221,10 @@ class DiscordBotSettings(BaseSettings):
     @property
     def rag_context_api_url(self) -> str | None:
         return self.RAG_CONTEXT_API_URL
+
+    @property
+    def rag_context_timeout_seconds(self) -> float:
+        return self.RAG_CONTEXT_TIMEOUT_SECONDS
 
     @property
     def session_history_window(self) -> int:

@@ -771,3 +771,45 @@ async def test_guarded_rag_context_passes_clean_recent_history_and_invokes_state
     assert chat_kwargs["system_prompt_override"] == "STRICT_SYSTEM_PROMPT"
     assert "karma" not in chat_kwargs["user_message"].lower()
     assert "cordura" in chat_kwargs["user_message"].lower()
+
+
+async def test_guarded_rag_context_forwards_configured_timeout_seconds(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """Bot forwards RAG_CONTEXT_TIMEOUT_SECONDS from settings to fetch_guarded_context."""
+    from dmai_discord.ollama_client import GuardedContextPayload
+
+    env_with_rag = dict(test_env_vars)
+    env_with_rag["RAG_CONTEXT_API_URL"] = "http://api-agent:8000"
+    env_with_rag["RAG_CONTEXT_TIMEOUT_SECONDS"] = "45.0"
+    bot = _make_bot(env_with_rag, fake_guild, fake_mongo_collection, fake_history_collection)
+
+    player_role_id = test_env_vars["PLAYER_ROLE_ID"]
+    player = FakeMember(user_id=8802, role_ids=[player_role_id])
+    fake_guild.cached_members[8802] = player
+    dm_channel = FakeDMChannel()
+
+    bot.ollama_client.fetch_guarded_context = AsyncMock(
+        return_value=GuardedContextPayload(
+            session_key="discord:dm:8802",
+            intent="rules_query",
+            decision="ready_for_ollama",
+            allow_llm=True,
+            system_prompt="SYS",
+            user_prompt="USR",
+            sources=[],
+        )
+    )
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "¿Cómo funciona el combate?"
+    await bot.on_message(msg)
+
+    bot.ollama_client.fetch_guarded_context.assert_awaited_once()
+    fgc_kwargs = bot.ollama_client.fetch_guarded_context.call_args.kwargs
+    assert fgc_kwargs["timeout_seconds"] == 45.0

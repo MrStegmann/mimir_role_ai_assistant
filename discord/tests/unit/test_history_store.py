@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from pydantic import ValidationError
 from pymongo import ASCENDING
 from pymongo.errors import PyMongoError
@@ -168,3 +170,83 @@ async def test_history_store_graceful_degradation_on_pymongo_error(
     # Cold store reading during outage degrades gracefully to empty list
     cold_store = SessionHistoryStore(collection=fake_history_collection, window_size=6)
     assert await cold_store.get_recent_messages("discord:dm:888") == []
+
+
+def test_session_message_record_normalizes_naive_and_offset_datetimes_to_utc() -> None:
+    """SessionMessageRecord normalizes offset-naive datetimes as UTC and converts offset-aware datetimes to UTC."""
+    naive_dt = datetime(2026, 12, 2, 14, 14, 39, 821000)
+    naive_rec = SessionMessageRecord(
+        session_key="discord:dm:4242",
+        role="user",
+        content="Consulta con timestamp naive",
+        created_at=naive_dt,
+    )
+    assert naive_rec.created_at.tzinfo == timezone.utc
+    assert naive_rec.created_at == datetime(2026, 12, 2, 14, 14, 39, 821000, tzinfo=timezone.utc)
+
+    plus_two = timezone(timedelta(hours=2))
+    offset_dt = datetime(2026, 12, 2, 16, 14, 39, 821000, tzinfo=plus_two)
+    offset_rec = SessionMessageRecord(
+        session_key="discord:dm:4242",
+        role="assistant",
+        content="Respuesta con offset +02:00",
+        created_at=offset_dt,
+    )
+    assert offset_rec.created_at.tzinfo == timezone.utc
+    assert offset_rec.created_at == datetime(2026, 12, 2, 14, 14, 39, 821000, tzinfo=timezone.utc)
+
+
+async def test_history_store_hydrates_naive_mongodb_datetimes_and_appends_without_type_error(
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """Hydrating offset-naive datetimes from MongoDB followed by append_exchange succeeds with monotonic UTC timestamps."""
+    session_key = "discord:dm:5150"
+    prior_user_naive = datetime(2026, 12, 2, 14, 14, 39, 820000)
+    prior_assistant_naive = datetime(2026, 12, 2, 14, 14, 39, 821000)
+    fake_history_collection.docs.extend(
+        [
+            {
+                "_id": 1,
+                "session_key": session_key,
+                "role": "user",
+                "content": "Pregunta anterior",
+                "created_at": prior_user_naive,
+            },
+            {
+                "_id": 2,
+                "session_key": session_key,
+                "role": "assistant",
+                "content": "Respuesta anterior",
+                "created_at": prior_assistant_naive,
+            },
+        ]
+    )
+
+    # Fresh store simulates bot restart where cache/_last_ts must hydrate from MongoDB
+    restarted_store = SessionHistoryStore(collection=fake_history_collection, window_size=10)
+    hydrated = await restarted_store.get_recent_messages(session_key)
+    assert [(m.role, m.content) for m in hydrated] == [
+        ("user", "Pregunta anterior"),
+        ("assistant", "Respuesta anterior"),
+    ]
+
+    # Appending a new exchange must not raise TypeError comparing naive vs aware datetimes
+    user_rec, assistant_rec = await restarted_store.append_exchange(
+        session_key=session_key,
+        user_content="Explicame como funciona la cordura en un usuario de sombras",
+        assistant_content="La cordura en un usuario de sombras...",
+    )
+    expected_prior_utc = prior_assistant_naive.replace(tzinfo=timezone.utc)
+    assert user_rec.created_at.tzinfo == timezone.utc
+    assert assistant_rec.created_at.tzinfo == timezone.utc
+    assert user_rec.created_at > expected_prior_utc
+    assert assistant_rec.created_at > user_rec.created_at
+
+    # Verify ordering in memory
+    all_recent = await restarted_store.get_recent_messages(session_key)
+    assert [(m.role, m.content) for m in all_recent] == [
+        ("user", "Pregunta anterior"),
+        ("assistant", "Respuesta anterior"),
+        ("user", "Explicame como funciona la cordura en un usuario de sombras"),
+        ("assistant", "La cordura en un usuario de sombras..."),
+    ]

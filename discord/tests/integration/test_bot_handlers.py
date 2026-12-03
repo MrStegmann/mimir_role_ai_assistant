@@ -7,9 +7,12 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+from loguru import logger
+import pytest
 
 from dmai_discord.bot import (
     DM_ACCESS_DENIED_MESSAGE,
+    EMPTY_CUTOFF_FALLBACK_MESSAGE,
     RATE_LIMIT_NOTICE_TEMPLATE,
     SLASH_UNAUTHORIZED_MESSAGE,
     SLASH_WRONG_CHANNEL_MESSAGE,
@@ -19,6 +22,7 @@ from dmai_discord.bot import (
 from dmai_discord.config import DiscordBotSettings
 from dmai_discord.history_store import SessionHistoryStore
 from dmai_discord.ollama_client import (
+    GuardedContextPayload,
     OllamaChatMessage,
     OllamaChatResponse,
     OllamaClient,

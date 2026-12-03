@@ -47,6 +47,10 @@ class BgeM3EmbeddingProvider:
         self._model = None
         self._special_token_ids: set[int] = set()
 
+    def warmup(self) -> None:
+        """Preload tokenizer and embedding model into memory during service startup."""
+        self._ensure_loaded()
+
     def _ensure_loaded(self) -> None:
         if self._model is not None and self._tokenizer is not None:
             return

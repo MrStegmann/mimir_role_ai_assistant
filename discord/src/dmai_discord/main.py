@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import sys
+from urllib.parse import urlparse
 
 from loguru import logger
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -16,14 +19,50 @@ from dmai_discord.session_queue import SessionQueueManager
 from dmai_discord.thread_store import ThreadSessionStore
 
 
+class _InterceptHandler(logging.Handler):
+    """Route Python stdlib logging records (such as discord.py) into loguru."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            level: str | int = logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+
+        frame, depth = inspect.currentframe(), 0
+        while frame is not None and (depth == 0 or frame.f_code.co_filename == logging.__file__):
+            frame = frame.f_back
+            depth += 1
+
+        logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
+
+
+def _sanitize_url_for_log(url: str | None) -> str:
+    """Return scheme://host[:port] without embedded credentials or paths for safe logging."""
+    if not url:
+        return "disabled"
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    if parsed.scheme and host:
+        return f"{parsed.scheme}://{host}{port}"
+    return "configured"
+
+
 def configure_logging() -> None:
-    """Configure structured console logging via loguru."""
+    """Configure structured console logging via loguru and bridge stdlib discord loggers."""
     logger.remove()
     logger.add(
         sys.stderr,
         level="INFO",
         format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan> - <level>{message}</level>",
     )
+
+    intercept_handler = _InterceptHandler()
+    for logger_name in ("discord", "discord.client", "discord.gateway", "discord.http"):
+        stdlib_logger = logging.getLogger(logger_name)
+        stdlib_logger.handlers = [intercept_handler]
+        stdlib_logger.setLevel(logging.INFO)
+        stdlib_logger.propagate = False
 
 
 def build_bot(settings: DiscordBotSettings | None = None) -> DMAIDiscordBot:
@@ -67,7 +106,9 @@ async def run_bot(settings: DiscordBotSettings | None = None) -> None:
     logger.info(
         f"Iniciando DMAI Discord Bot (GUILD_ID={cfg.guild_id}, "
         f"SPECIALIZED_CHANNEL_ID={cfg.specialized_channel_id}, "
+        f"OLLAMA_BASE_URL={_sanitize_url_for_log(cfg.ollama_base_url)}, "
         f"OLLAMA_MODEL={cfg.ollama_model}, "
+        f"RAG_CONTEXT_API_URL={_sanitize_url_for_log(cfg.rag_context_api_url)}, "
         f"SESSION_HISTORY_WINDOW={cfg.session_history_window})..."
     )
     try:

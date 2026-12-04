@@ -46,6 +46,8 @@ async def test_async_main_bare_invocation_falls_back_to_settings_manual_dir(
         qdrant_api="fake-api-key",
         mongo_uri="mongodb://localhost:27017",
         mongodb_db="dmai_test",
+        ollama_base_url="http://localhost:11434",
+        ollama_model="test-ollama-model",
         manual_dir=manual,
     )
     monkeypatch.setattr(ingest, "get_settings", lambda: fake_settings)
@@ -84,6 +86,8 @@ async def test_async_main_bare_invocation_returns_error_when_default_dir_missing
         qdrant_api="fake-api-key",
         mongo_uri="mongodb://localhost:27017",
         mongodb_db="dmai_test",
+        ollama_base_url="http://localhost:11434",
+        ollama_model="test-ollama-model",
         manual_dir=missing_dir,
     )
     monkeypatch.setattr(ingest, "get_settings", lambda: fake_settings)
@@ -114,6 +118,8 @@ async def test_ingest_manual_directory_uses_mongodb_registry_and_indexes_md_txt_
         qdrant_collection="dmai_cli_test",
         mongo_uri="mongodb://localhost:27017",
         mongodb_db="dmai_cli_db",
+        ollama_base_url="http://localhost:11434",
+        ollama_model="test-ollama-model",
         manual_dir=manual,
     )
     registry = DocumentRegistry(client=fake_mongo_client, db_name="dmai_cli_db")

@@ -1,4 +1,4 @@
-"""LangGraph deterministic Tool-First conversational workflow with loguru tracing."""
+"""LangGraph deterministic Tool-First conversational workflow with dual-mode context preparation and loguru tracing."""
 
 from __future__ import annotations
 
@@ -13,34 +13,43 @@ from loguru import logger
 from dmai_agent.concurrency.inference_gate import InferenceBusyError, InferenceGate
 from dmai_agent.graph.character_flow import format_character_sheet_summary, resolve_character_turn
 from dmai_agent.graph.prefilter import (
-    HELP_TEMPLATE,
     NO_DATA_MESSAGE,
     OUT_OF_DOMAIN_MESSAGE,
     PERSISTENCE_UNAVAILABLE_SUFFIX,
     DomainPreFilter,
+    _normalize,
 )
 from dmai_agent.graph.prompts import (
     ANTI_CONTAMINATION_SYSTEM_PROMPT,
+    GREETING_SYSTEM_PROMPT,
+    QUERY_REWRITER_SYSTEM_PROMPT,
+    build_greeting_user_prompt,
+    build_mixed_greeting_out_of_domain_response,
+    build_query_rewriter_prompt,
     build_user_context_prompt,
-    ensure_sources_appended,
     extract_unique_sources,
 )
 from dmai_agent.graph.state import AgentGraphState
-from dmai_agent.llm.chat_model import LLMClient
+from dmai_agent.llm.ollama_client import LLMClient
 from dmai_agent.observability.query_log import (
     GUARDRAIL_DECISIONS,
     build_query_record,
     evaluate_timeout_proximity,
 )
-from dmai_agent.persistence.schemas import compute_next_suggested_step
+from dmai_agent.persistence.schemas import ConversationTurn, compute_next_suggested_step
 
 SYSTEM_BUSY_MESSAGE = "El sistema está ocupado, inténtalo de nuevo en unos momentos."
 DEFAULT_LLM_GENERATION_TIMEOUT_SECONDS = 90.0
 DEFAULT_INFERENCE_QUEUE_TIMEOUT_SECONDS = 60.0
+DEFAULT_REWRITE_TIMEOUT_SECONDS = 8.0
+
+DOCUMENT_CATALOG_QUERY_PATTERN = re.compile(
+    r"\b(que|cuales|lista|listar|mostrar|muestrame|tienes|hay)\b.*\b(documentos|manuales|archivos|fuentes)\b"
+)
 
 
 class AgentWorkflow:
-    """Deterministic Tool-First LangGraph workflow enforcing mandatory Qdrant retrieval before LLM generation."""
+    """Deterministic Tool-First LangGraph workflow enforcing mandatory Qdrant retrieval before Ollama generation."""
 
     def __init__(
         self,
@@ -51,6 +60,8 @@ class AgentWorkflow:
         score_threshold: float = 0.015,
         top_k: int = 5,
         session_history_window: int = 10,
+        rewriter_history_window: int = 4,
+        rewrite_timeout_seconds: float | None = None,
         generation_timeout_seconds: float | None = None,
         llm_generation_timeout_seconds: float | None = None,
         context_max_chars: int | None = None,
@@ -63,6 +74,8 @@ class AgentWorkflow:
         self.score_threshold = score_threshold
         self.top_k = top_k
         self.session_history_window = session_history_window
+        self.rewriter_history_window = max(2, min(int(rewriter_history_window), 4))
+        self.rewrite_timeout_seconds = rewrite_timeout_seconds
         self.generation_timeout_seconds = generation_timeout_seconds
         self.llm_generation_timeout_seconds = llm_generation_timeout_seconds
         self.context_max_chars = context_max_chars
@@ -84,12 +97,17 @@ class AgentWorkflow:
             return float(gate_timeout)
         return DEFAULT_INFERENCE_QUEUE_TIMEOUT_SECONDS
 
+    @staticmethod
+    def _is_document_catalog_query(query: str) -> bool:
+        return bool(DOCUMENT_CATALOG_QUERY_PATTERN.search(_normalize(query)))
+
     def _build_graph(self) -> Any:
         builder = StateGraph(AgentGraphState)
 
         builder.add_node("validate_and_route", self._node_validate_and_route)
-        builder.add_node("fixed_help_response", self._node_fixed_help_response)
+        builder.add_node("generate_greeting", self._node_generate_greeting)
         builder.add_node("fixed_out_of_domain_response", self._node_fixed_out_of_domain_response)
+        builder.add_node("rewrite_query", self._node_rewrite_query)
         builder.add_node("retrieve_from_qdrant", self._node_retrieve_from_qdrant)
         builder.add_node("evaluate_threshold", self._node_evaluate_threshold)
         builder.add_node("fixed_no_data_response", self._node_fixed_no_data_response)
@@ -100,13 +118,14 @@ class AgentWorkflow:
             "validate_and_route",
             self._route_after_validation,
             {
-                "greeting_help": "fixed_help_response",
+                "greeting": "generate_greeting",
                 "out_of_domain": "fixed_out_of_domain_response",
-                "retrieve": "retrieve_from_qdrant",
+                "retrieve": "rewrite_query",
             },
         )
-        builder.add_edge("fixed_help_response", END)
+        builder.add_edge("generate_greeting", END)
         builder.add_edge("fixed_out_of_domain_response", END)
+        builder.add_edge("rewrite_query", "retrieve_from_qdrant")
         builder.add_edge("retrieve_from_qdrant", "evaluate_threshold")
         builder.add_conditional_edges(
             "evaluate_threshold",
@@ -129,6 +148,7 @@ class AgentWorkflow:
         character_sheet = state.get("character_sheet")
         pending_reset = bool(state.get("pending_reset_confirmation", False))
         persistence_available = state.get("persistence_available", True)
+        document_catalog: list[dict[str, str]] = []
 
         if self.persistence is not None:
             loaded_hist, loaded_sheet, loaded_pending, ok = await self.persistence.load_session_context(
@@ -141,16 +161,29 @@ class AgentWorkflow:
                 character_sheet = loaded_sheet
                 pending_reset = loaded_pending
 
-        intent = self.prefilter.classify(query)
+        intent, mixed_greeting = self.prefilter.classify_with_flags(query)
         # If session is waiting for reset confirmation and user replies "confirmo" or "cancelar", treat as character_creation
         if pending_reset and intent == "rules_query":
             intent = "character_creation"
 
+        if (
+            intent == "rules_query"
+            and self.persistence is not None
+            and persistence_available
+            and self._is_document_catalog_query(query)
+            and hasattr(self.persistence, "list_document_metadata")
+        ):
+            catalog, catalog_ok = await self.persistence.list_document_metadata()
+            if catalog_ok:
+                document_catalog = catalog
+
         return {
             "query": query,
             "intent": intent,
+            "mixed_greeting": mixed_greeting,
             "history": history,
             "character_sheet": character_sheet,
+            "document_catalog": document_catalog,
             "pending_reset_confirmation": pending_reset,
             "persistence_available": persistence_available,
             "retrieved_docs": [],
@@ -158,44 +191,166 @@ class AgentWorkflow:
             "evaluated_scores": [],
             "max_score": None,
             "sources": [],
+            "allow_llm": False,
+            "system_prompt": None,
+            "user_prompt": None,
             "llm_invoked": False,
         }
 
     @staticmethod
     def _route_after_validation(
         state: AgentGraphState,
-    ) -> Literal["greeting_help", "out_of_domain", "retrieve"]:
+    ) -> Literal["greeting", "out_of_domain", "retrieve"]:
         intent = state.get("intent", "rules_query")
-        if intent == "greeting_help":
-            return "greeting_help"
+        if intent == "greeting":
+            return "greeting"
         if intent == "out_of_domain":
             return "out_of_domain"
         return "retrieve"
 
-    async def _node_fixed_help_response(self, state: AgentGraphState) -> dict[str, Any]:
+    async def _node_generate_greeting(self, state: AgentGraphState) -> dict[str, Any]:
+        """Delegate pure greetings to Ollama naturally without Qdrant retrieval."""
+        query = state.get("query", "")
+        history = list(state.get("history", []))
+        user_prompt = build_greeting_user_prompt(query=query, history=history)
+
+        queue_start = time.perf_counter()
+        gen_start: float | None = None
+        generation_ms: float | None = None
+        try:
+            async with self.inference_gate.slot():
+                queue_wait_ms = round((time.perf_counter() - queue_start) * 1000.0, 2)
+                gen_start = time.perf_counter()
+                raw_llm_output = await asyncio.wait_for(
+                    self.llm_client.generate(
+                        system_prompt=GREETING_SYSTEM_PROMPT,
+                        user_prompt=user_prompt,
+                    ),
+                    timeout=self.generation_timeout_seconds,
+                )
+                generation_ms = round((time.perf_counter() - gen_start) * 1000.0, 2)
+        except InferenceBusyError:
+            queue_wait_ms = round((time.perf_counter() - queue_start) * 1000.0, 2)
+            return {
+                "decision": "system_busy",
+                "response": SYSTEM_BUSY_MESSAGE,
+                "allow_llm": False,
+                "llm_invoked": False,
+                "sources": [],
+                "max_score": None,
+                "queue_wait_ms": queue_wait_ms,
+                "generation_ms": None,
+            }
+        except asyncio.TimeoutError:
+            if gen_start is not None:
+                generation_ms = round((time.perf_counter() - gen_start) * 1000.0, 2)
+            return {
+                "decision": "llm_timeout_fallback",
+                "response": "¡Hola! Soy tu asistente de rol. ¿En qué regla del manual o ficha de personaje te puedo ayudar hoy?",
+                "allow_llm": True,
+                "system_prompt": GREETING_SYSTEM_PROMPT,
+                "user_prompt": user_prompt,
+                "llm_invoked": True,
+                "sources": [],
+                "max_score": None,
+                "queue_wait_ms": queue_wait_ms,
+                "generation_ms": generation_ms,
+            }
+
         return {
-            "decision": "help_template",
-            "response": HELP_TEMPLATE,
-            "llm_invoked": False,
+            "decision": "greeting_llm",
+            "response": raw_llm_output.strip(),
+            "allow_llm": True,
+            "system_prompt": GREETING_SYSTEM_PROMPT,
+            "user_prompt": user_prompt,
+            "llm_invoked": True,
             "sources": [],
             "max_score": None,
+            "queue_wait_ms": queue_wait_ms,
+            "generation_ms": generation_ms,
         }
 
     async def _node_fixed_out_of_domain_response(self, state: AgentGraphState) -> dict[str, Any]:
+        mixed_greeting = bool(state.get("mixed_greeting", False))
+        response_text = (
+            build_mixed_greeting_out_of_domain_response()
+            if mixed_greeting
+            else OUT_OF_DOMAIN_MESSAGE
+        )
         return {
             "decision": "out_of_domain_cutoff",
-            "response": OUT_OF_DOMAIN_MESSAGE,
+            "response": response_text,
+            "allow_llm": False,
             "llm_invoked": False,
             "sources": [],
             "max_score": None,
         }
 
+    def _resolve_rewrite_timeout_seconds(self) -> float:
+        """Resolve tight timeout budget for the pre-retrieval standalone query rewriter."""
+        if self.rewrite_timeout_seconds is not None and self.rewrite_timeout_seconds > 0:
+            return float(self.rewrite_timeout_seconds)
+        if self.generation_timeout_seconds is not None and self.generation_timeout_seconds > 0:
+            return min(float(self.generation_timeout_seconds), DEFAULT_REWRITE_TIMEOUT_SECONDS)
+        return DEFAULT_REWRITE_TIMEOUT_SECONDS
+
+    @staticmethod
+    def _clean_rewritten_query(raw_output: str, fallback: str) -> str:
+        """Normalize single-line rewritten query output, falling back to raw query if empty."""
+        if not isinstance(raw_output, str):
+            return fallback
+        lines = [line.strip() for line in raw_output.splitlines() if line.strip()]
+        if not lines:
+            return fallback
+        candidate = lines[0].strip().strip("\"'`").strip()
+        return candidate or fallback
+
+    async def _node_rewrite_query(self, state: AgentGraphState) -> dict[str, Any]:
+        """Rewrite user query into a standalone search query using only the last 2-4 clean messages."""
+        raw_query = state.get("query", "").strip()
+        history = list(state.get("history", []))
+        clean_history = [t for t in history if getattr(t, "role", None) in ("user", "assistant")][
+            -self.rewriter_history_window :
+        ]
+        if not raw_query or not clean_history:
+            return {"rewritten_query": raw_query}
+
+        rewriter_prompt = build_query_rewriter_prompt(
+            query=raw_query,
+            history=clean_history,
+            max_messages=self.rewriter_history_window,
+        )
+        timeout_s = self._resolve_rewrite_timeout_seconds()
+        try:
+            async with self.inference_gate.slot():
+                raw_rewritten = await asyncio.wait_for(
+                    self.llm_client.generate(
+                        system_prompt=QUERY_REWRITER_SYSTEM_PROMPT,
+                        user_prompt=rewriter_prompt,
+                    ),
+                    timeout=timeout_s,
+                )
+            rewritten = self._clean_rewritten_query(raw_rewritten, fallback=raw_query)
+            logger.bind(
+                session_key=state.get("session_key", "admin:default"),
+                raw_query=raw_query,
+                rewritten_query=rewritten,
+                history_messages_used=len(clean_history),
+            ).debug("query_rewritten")
+            return {"rewritten_query": rewritten}
+        except (InferenceBusyError, asyncio.TimeoutError, Exception) as exc:
+            logger.warning(
+                "Query rewriter falló o superó el timeout; usando consulta original",
+                session_key=state.get("session_key", "admin:default"),
+                error=str(exc),
+            )
+            return {"rewritten_query": raw_query}
+
     async def _node_retrieve_from_qdrant(self, state: AgentGraphState) -> dict[str, Any]:
-        query = state.get("query", "")
-        # Call retriever without score_threshold first if we want to inspect all candidate scores,
-        # or pass score_threshold=None and filter strictly in evaluate_threshold so max_score is always captured.
-        results = self.retriever.search(
-            query=query,
+        search_query = (state.get("rewritten_query") or state.get("query") or "").strip()
+        results = await asyncio.to_thread(
+            self.retriever.search,
+            query=search_query,
             filters=None,
             limit=self.top_k,
             score_threshold=None,
@@ -222,9 +377,8 @@ class AgentWorkflow:
     def _route_after_threshold(state: AgentGraphState) -> Literal["no_data", "generate"]:
         valid_docs = state.get("valid_docs", [])
         intent = state.get("intent", "rules_query")
+        document_catalog = state.get("document_catalog") or []
         if intent == "character_creation":
-            # Pure sheet actions (viewing sheet or confirming reset) can proceed via generate_response sheet handler
-            # even if Qdrant had no rule match; rule queries and non-pure character queries require valid_docs.
             resolution = resolve_character_turn(
                 session_key=state.get("session_key", "admin:default"),
                 query=state.get("query", ""),
@@ -233,14 +387,15 @@ class AgentWorkflow:
             )
             if resolution.is_pure_sheet_action:
                 return "generate"
-        if not valid_docs:
-            return "no_data"
-        return "generate"
+        if valid_docs or document_catalog:
+            return "generate"
+        return "no_data"
 
     async def _node_fixed_no_data_response(self, state: AgentGraphState) -> dict[str, Any]:
         return {
             "decision": "no_data_cutoff",
             "response": NO_DATA_MESSAGE,
+            "allow_llm": False,
             "llm_invoked": False,
             "sources": [],
         }
@@ -266,7 +421,6 @@ class AgentWorkflow:
         raw_text = (getattr(doc, "text", "") or "").strip()
         lines = raw_text.splitlines()
 
-        # 1. Strip synthetic indexing header: [Fuente: ... | Tipo: ... | Categoría: ... | Nivel/Rango: ...]
         if lines and lines[0].strip().startswith("[Fuente:") and lines[0].strip().endswith("]"):
             lines = lines[1:]
             while lines and not lines[0].strip():
@@ -275,7 +429,6 @@ class AgentWorkflow:
         heading_title: str | None = None
         csv_entry_title: str | None = None
 
-        # 2. Extract and strip Markdown heading hierarchy line: [H1 > H2 > ...]
         if lines:
             first_line = lines[0].strip()
             if first_line.startswith("[") and first_line.endswith("]") and not first_line.startswith("[Fuente:"):
@@ -295,7 +448,6 @@ class AgentWorkflow:
 
         cleaned_body = "\n".join(lines).strip() or raw_text
 
-        # 3. Resolve best readable title from heading path, CSV entry, or payload.fuente
         payload = getattr(doc, "payload", None)
         fuente = (getattr(payload, "fuente", "") or "").strip() if payload is not None else ""
         doc_part = ""
@@ -316,7 +468,6 @@ class AgentWorkflow:
 
         if heading_title:
             title = heading_title
-            # Preserve "(Parte X/Y)" suffix from section_part if not already in heading_title
             part_match = re.search(r"\(Parte\s+\d+/\d+\)$", section_part, flags=re.IGNORECASE)
             if part_match and part_match.group(0).lower() not in title.lower():
                 title = f"{title} {part_match.group(0)}"
@@ -329,7 +480,6 @@ class AgentWorkflow:
         else:
             title = f"Fragmento {index}"
 
-        # 4. Truncate cleanly at word boundary if excerpt exceeds max_chars
         if len(cleaned_body) > max_chars:
             candidate = cleaned_body[:max_chars].rstrip()
             last_space = candidate.rfind(" ")
@@ -340,7 +490,7 @@ class AgentWorkflow:
         return title, cleaned_body
 
     @classmethod
-    def _build_timeout_fallback(cls, docs: list[Any], sources: list[str]) -> str:
+    def _build_timeout_fallback(cls, docs: list[Any]) -> str:
         """Deterministic degraded answer: formatted top-2 manual excerpts with readable titles and timeout notice."""
         top_docs = docs[:2]
         extracted = [
@@ -369,7 +519,7 @@ class AgentWorkflow:
             "correspondiente a los fragmentos más relevantes:"
         )
         body = f"{notice}\n\n{excerpts_section}" if excerpts_section else notice
-        return ensure_sources_appended(body, sources)
+        return body
 
     async def _node_generate_response(self, state: AgentGraphState) -> dict[str, Any]:
         session_key = state.get("session_key", "admin:default")
@@ -380,6 +530,7 @@ class AgentWorkflow:
         history = list(state.get("history", []))
         current_sheet = state.get("character_sheet")
         pending_reset = bool(state.get("pending_reset_confirmation", False))
+        document_catalog = list(state.get("document_catalog") or [])
 
         sheet_updates_summary: str | None = None
         sheet_consultation_notes: list[str] = []
@@ -406,6 +557,7 @@ class AgentWorkflow:
                 return {
                     "decision": "sheet_action",
                     "response": resolution.direct_response,
+                    "allow_llm": False,
                     "llm_invoked": False,
                     "character_sheet": current_sheet,
                     "pending_reset_confirmation": pending_reset,
@@ -414,14 +566,21 @@ class AgentWorkflow:
                 }
 
         prompt_docs = self._truncate_docs(valid_docs)
+        prompt_sources = extract_unique_sources(prompt_docs)
+        effective_query = (state.get("rewritten_query") or query).strip()
         user_prompt = build_user_context_prompt(
-            query=query,
+            query=effective_query,
             valid_docs=prompt_docs,
-            history=history,
             character_sheet=current_sheet if intent == "character_creation" else None,
             sheet_updates_summary=sheet_updates_summary,
             sheet_consultation_notes=sheet_consultation_notes if intent == "character_creation" else None,
+            document_catalog=document_catalog or None,
         )
+        logger.bind(
+            session_key=session_key,
+            rewritten_query=effective_query,
+            final_user_prompt=user_prompt,
+        ).debug("llm_final_prompt")
 
         queue_start = time.perf_counter()
         gen_start: float | None = None
@@ -443,6 +602,7 @@ class AgentWorkflow:
             return {
                 "decision": "system_busy",
                 "response": SYSTEM_BUSY_MESSAGE,
+                "allow_llm": False,
                 "llm_invoked": False,
                 "sources": [],
                 "character_sheet": current_sheet,
@@ -462,11 +622,16 @@ class AgentWorkflow:
                 prompt_chars=len(user_prompt),
                 generation_ms=generation_ms,
             )
+            timeout_sources = extract_unique_sources(prompt_docs[:2])
+            fallback_body = self._build_timeout_fallback(prompt_docs)
             return {
                 "decision": "llm_timeout_fallback",
-                "response": self._build_timeout_fallback(prompt_docs, sources),
+                "response": fallback_body,
+                "allow_llm": True,
+                "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
+                "user_prompt": user_prompt,
                 "llm_invoked": True,
-                "sources": sources,
+                "sources": timeout_sources,
                 "character_sheet": current_sheet,
                 "pending_reset_confirmation": pending_reset,
                 "next_suggested_step": (
@@ -476,33 +641,269 @@ class AgentWorkflow:
                 "generation_ms": generation_ms,
             }
 
+        cleaned_llm_output = raw_llm_output.strip()
+        if "Fuentes del manual:" in cleaned_llm_output:
+            cleaned_llm_output = cleaned_llm_output.split("Fuentes del manual:", 1)[0].rstrip()
+
         if intent == "character_creation" and current_sheet is not None:
             sheet_block = format_character_sheet_summary(current_sheet)
             if sheet_consultation_notes:
                 notes_block = "### Conexión con tu Ficha Activa\n" + "\n".join(
                     f"- {note}" for note in sheet_consultation_notes
                 )
-                combined_output = f"{raw_llm_output.strip()}\n\n{notes_block}\n\n{sheet_block}"
+                combined_output = f"{cleaned_llm_output}\n\n{notes_block}\n\n{sheet_block}"
             else:
-                combined_output = f"{raw_llm_output.strip()}\n\n{sheet_block}"
+                combined_output = f"{cleaned_llm_output}\n\n{sheet_block}"
             next_step = compute_next_suggested_step(current_sheet)
         else:
-            combined_output = raw_llm_output.strip()
+            combined_output = cleaned_llm_output
             next_step = compute_next_suggested_step(current_sheet) if current_sheet is not None else None
 
-        final_response = ensure_sources_appended(combined_output, sources)
+        final_response = combined_output
 
         return {
             "decision": "llm_generated",
             "response": final_response,
+            "allow_llm": True,
+            "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
+            "user_prompt": user_prompt,
             "llm_invoked": True,
-            "sources": sources,
+            "sources": prompt_sources,
             "character_sheet": current_sheet,
             "pending_reset_confirmation": pending_reset,
             "next_suggested_step": next_step,
             "queue_wait_ms": queue_wait_ms,
             "generation_ms": generation_ms,
         }
+
+    async def prepare_context(
+        self,
+        session_key: str,
+        query: str,
+        recent_history: list[ConversationTurn] | None = None,
+    ) -> dict[str, Any]:
+        """Dual-mode FR-001 preparation: execute pre-filter, standalone rewrite, Qdrant retrieval, and MongoDB scope."""
+        start_perf = time.perf_counter()
+        state: AgentGraphState = {
+            "session_key": session_key,
+            "query": query,
+        }
+        state.update(await self._node_validate_and_route(state))
+        if recent_history and not state.get("history"):
+            state["history"] = list(recent_history)[-self.rewriter_history_window :]
+        intent = state["intent"]
+        persistence_available = bool(state.get("persistence_available", True))
+        current_sheet = state.get("character_sheet")
+        pending_reset = bool(state.get("pending_reset_confirmation", False))
+        document_catalog = list(state.get("document_catalog") or [])
+
+        result: dict[str, Any]
+        if intent == "greeting":
+            user_prompt = build_greeting_user_prompt(query=state["query"])
+            result = {
+                "session_key": session_key,
+                "intent": intent,
+                "decision": "ready_for_ollama",
+                "allow_llm": True,
+                "cutoff_message": None,
+                "system_prompt": GREETING_SYSTEM_PROMPT,
+                "user_prompt": user_prompt,
+                "rewritten_query": state["query"],
+                "sources": [],
+                "max_score": None,
+                "persistence_available": persistence_available,
+                "character_sheet": current_sheet,
+                "next_suggested_step": (
+                    compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                ),
+            }
+        elif intent == "out_of_domain":
+            cutoff = await self._node_fixed_out_of_domain_response(state)
+            result = {
+                "session_key": session_key,
+                "intent": intent,
+                "decision": "out_of_domain_cutoff",
+                "allow_llm": False,
+                "cutoff_message": cutoff["response"],
+                "system_prompt": None,
+                "user_prompt": None,
+                "rewritten_query": None,
+                "sources": [],
+                "max_score": None,
+                "persistence_available": persistence_available,
+                "character_sheet": current_sheet,
+                "next_suggested_step": (
+                    compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                ),
+            }
+        else:
+            state.update(await self._node_rewrite_query(state))
+            state.update(await self._node_retrieve_from_qdrant(state))
+            state.update(await self._node_evaluate_threshold(state))
+            valid_docs = list(state.get("valid_docs", []))
+            sources = list(state.get("sources", []))
+            max_score = state.get("max_score")
+            effective_query = (state.get("rewritten_query") or state["query"]).strip()
+
+            sheet_updates_summary: str | None = None
+            sheet_consultation_notes: list[str] = []
+            if intent == "character_creation":
+                resolution = resolve_character_turn(
+                    session_key=session_key,
+                    query=state["query"],
+                    current_sheet=current_sheet,
+                    pending_reset_confirmation=pending_reset,
+                )
+                if resolution.requires_reset_Archive and self.persistence is not None:
+                    archived_new = await self.persistence.archive_and_reset_character(session_key)
+                    if archived_new is not None:
+                        resolution.sheet = archived_new
+
+                current_sheet = resolution.sheet
+                pending_reset = resolution.pending_reset_confirmation
+                sheet_consultation_notes = list(resolution.consultation_notes)
+                if resolution.applied_changes:
+                    sheet_updates_summary = ", ".join(resolution.applied_changes)
+
+                if resolution.is_pure_sheet_action and resolution.direct_response is not None:
+                    if self.persistence is not None:
+                        saved_ok = await self.persistence.save_turn(
+                            session_key=session_key,
+                            user_query=state["query"],
+                            assistant_response=resolution.direct_response,
+                            sources=[],
+                            character_sheet=current_sheet,
+                            pending_reset_confirmation=pending_reset,
+                        )
+                        persistence_available = persistence_available and saved_ok
+                    msg = resolution.direct_response
+                    if not persistence_available and PERSISTENCE_UNAVAILABLE_SUFFIX not in msg:
+                        msg = f"{msg}{PERSISTENCE_UNAVAILABLE_SUFFIX}"
+                    result = {
+                        "session_key": session_key,
+                        "intent": intent,
+                        "decision": "sheet_action",
+                        "allow_llm": False,
+                        "cutoff_message": msg,
+                        "system_prompt": None,
+                        "user_prompt": None,
+                        "sources": [],
+                        "max_score": max_score,
+                        "persistence_available": persistence_available,
+                        "character_sheet": current_sheet,
+                        "next_suggested_step": compute_next_suggested_step(current_sheet),
+                    }
+                    self._log_turn(
+                        session_key=session_key,
+                        start_perf=start_perf,
+                        evaluated_scores=state.get("evaluated_scores") or [],
+                        decision="sheet_action",
+                        intent=intent,
+                        sources=[],
+                        llm_invoked=False,
+                        persistence_available=persistence_available,
+                    )
+                    return result
+
+            if not valid_docs and not document_catalog:
+                cutoff_msg = NO_DATA_MESSAGE
+                if not persistence_available and PERSISTENCE_UNAVAILABLE_SUFFIX not in cutoff_msg:
+                    cutoff_msg = f"{cutoff_msg}{PERSISTENCE_UNAVAILABLE_SUFFIX}"
+                result = {
+                    "session_key": session_key,
+                    "intent": intent,
+                    "decision": "no_data_cutoff",
+                    "allow_llm": False,
+                    "cutoff_message": cutoff_msg,
+                    "system_prompt": None,
+                    "user_prompt": None,
+                    "sources": [],
+                    "max_score": max_score,
+                    "persistence_available": persistence_available,
+                    "character_sheet": current_sheet,
+                    "next_suggested_step": (
+                        compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                    ),
+                }
+            else:
+                prompt_docs = self._truncate_docs(valid_docs)
+                prompt_sources = extract_unique_sources(prompt_docs)
+                user_prompt = build_user_context_prompt(
+                    query=effective_query,
+                    valid_docs=prompt_docs,
+                    character_sheet=current_sheet if intent == "character_creation" else None,
+                    sheet_updates_summary=sheet_updates_summary,
+                    sheet_consultation_notes=sheet_consultation_notes if intent == "character_creation" else None,
+                    document_catalog=document_catalog or None,
+                )
+                logger.bind(
+                    session_key=session_key,
+                    rewritten_query=effective_query,
+                    final_user_prompt=user_prompt,
+                ).debug("llm_final_prompt")
+                result = {
+                    "session_key": session_key,
+                    "intent": intent,
+                    "decision": "ready_for_ollama",
+                    "allow_llm": True,
+                    "cutoff_message": None,
+                    "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
+                    "user_prompt": user_prompt,
+                    "rewritten_query": effective_query,
+                    "sources": prompt_sources,
+                    "max_score": max_score,
+                    "persistence_available": persistence_available,
+                    "character_sheet": current_sheet,
+                    "next_suggested_step": (
+                        compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                    ),
+                }
+
+        self._log_turn(
+            session_key=session_key,
+            start_perf=start_perf,
+            evaluated_scores=state.get("evaluated_scores") or [],
+            decision=result["decision"],
+            intent=intent,
+            sources=result["sources"],
+            llm_invoked=False,
+            persistence_available=persistence_available,
+        )
+        return result
+
+    def _log_turn(
+        self,
+        *,
+        session_key: str,
+        start_perf: float,
+        evaluated_scores: list[float],
+        decision: str,
+        intent: str,
+        sources: list[str],
+        llm_invoked: bool,
+        persistence_available: bool,
+        queue_wait_ms: float | None = None,
+        generation_ms: float | None = None,
+    ) -> dict[str, Any]:
+        latency_ms = round((time.perf_counter() - start_perf) * 1000.0, 2)
+        gen_budget_s = self._resolve_generation_budget_seconds()
+        queue_budget_s = self._resolve_queue_budget_seconds()
+        record = build_query_record(
+            session_key=session_key,
+            latency_ms=latency_ms,
+            retrieval_scores=evaluated_scores,
+            decision=decision,
+            intent=intent,
+            sources=sources,
+            llm_invoked=llm_invoked,
+            persistence_available=persistence_available,
+            queue_wait_ms=queue_wait_ms,
+            generation_ms=generation_ms,
+            generation_timeout_seconds=gen_budget_s,
+            queue_timeout_seconds=queue_budget_s,
+        )
+        logger.bind(**record).info("agent_query")
+        return record
 
     async def ainvoke(self, session_key: str, query: str) -> AgentGraphState:
         """Execute the deterministic workflow, persist turn if available, and emit structured loguru trace."""
@@ -541,6 +942,7 @@ class AgentWorkflow:
         latency_ms = round((time.perf_counter() - start_perf) * 1000.0, 2)
         evaluated_scores = [round(float(s), 6) for s in (result.get("evaluated_scores") or [])]
         decision = str(result.get("decision") or "no_data_cutoff")
+        intent = str(result.get("intent") or "rules_query")
         guardrail_triggered = decision in GUARDRAIL_DECISIONS
         queue_wait_ms = result.get("queue_wait_ms")
         generation_ms = result.get("generation_ms")
@@ -564,16 +966,17 @@ class AgentWorkflow:
         result["queue_timeout_ratio"] = proximity["queue_timeout_ratio"]
         result["timeout_risk"] = proximity["timeout_risk"]
 
-        record = build_query_record(
+        self._log_turn(
             session_key=session_key,
-            latency_ms=latency_ms,
-            retrieval_scores=evaluated_scores,
+            start_perf=start_perf,
+            evaluated_scores=evaluated_scores,
             decision=decision,
+            intent=intent,
+            sources=sources,
+            llm_invoked=bool(result.get("llm_invoked", False)),
+            persistence_available=persistence_available,
             queue_wait_ms=queue_wait_ms,
             generation_ms=generation_ms,
-            generation_timeout_seconds=gen_budget_s,
-            queue_timeout_seconds=queue_budget_s,
         )
-        logger.bind(**record).info("agent_query")
 
         return result

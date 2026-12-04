@@ -1,148 +1,99 @@
-# Data Model: Agente Conversacional con Guardrails Anti-Alucinación y Creación Guiada de Personajes
+# Data Model: Agente Conversacional con Guardrails Anti-Alucinación, RAG para Ollama y Creación Guiada de Personajes
 
-**Feature**: `002-rag-agent-guardrails` | **Date**: 2026-11-27
+**Feature**: `002-rag-agent-guardrails` | **Date**: 2026-12-02
 
-## 1. Entidades de Configuración (`Settings`)
+## 1. Configuración de Ollama y Entorno (`OllamaSettings` en `.env`)
 
-Extensión de `dmai_agent.config.Settings` (`pydantic-settings`) conectando Qdrant y MongoDB siempre por URI y fijando el modelo ultraligero:
+Validada mediante `pydantic-settings` al iniciar `api-agent` y `discord-bot` **sin valores por defecto ni hardcoding** (FR-002):
 
-| Campo | Tipo | Valor / Regla | Descripción |
-|-------|------|---------------|-------------|
-| `qdrant_uri` | `str` | Requerido (`QDRANT_URI`) | URI de conexión al servicio Qdrant (alias `QDRANT_URL`). |
-| `qdrant_api` | `str \| None` | `None` (`QDRANT_API`) | Clave API opcional para instancias Qdrant autenticadas (nunca expuesta en logs ni specs). |
-| `llm_model_id` | `Literal["Qwen/Qwen2.5-0.5B-Instruct"]` | `"Qwen/Qwen2.5-0.5B-Instruct"` | Identificador fijo obligatorio del modelo causal ultraligero en Hugging Face (rechaza cualquier otro valor en validación). |
-| `llm_quantization` | `Literal["auto", "4bit", "8bit", "fp16", "bf16", "fp32"]` | `"auto"` | Modo de precisión/cuantización para carga única. |
-| `llm_device` | `Literal["auto", "cuda", "cpu"]` | `"auto"` | Dispositivo destino; en `auto` usa CUDA si está disponible y CPU `fp32` en caso contrario. |
-| `llm_max_new_tokens` | `int` (`>= 32`) | `512` | Límite máximo de tokens generados por respuesta. |
-| `rag_score_threshold` | `float \| None` | `0.015` | Umbral mínimo de relevancia sobre resultados RRF de Qdrant; por debajo se activa el corte fijo. |
-| `mongo_uri` | `str` | Requerido (`MONGO_URI`) | URI de conexión asíncrona a MongoDB (alias `MONGODB_URI`). |
-| `mongodb_db` | `str` | Requerido (`MONGODB_DB`) | Nombre de la base de datos en MongoDB. |
-| `session_history_window` | `int` (`>= 1`) | `10` | Número máximo de turnos recientes cargados como contexto de conversación. |
-
----
+| Variable | Tipo | Obligatoria | Reglas de Validación |
+| --- | --- | --- | --- |
+| `OLLAMA_BASE_URL` | `str` | Sí | No vacía, esquema `http://` o `https://` válido, sin trailing slash |
+| `OLLAMA_MODEL` | `str` | Sí | No vacía; identificador exacto del modelo en Ollama |
+| `OLLAMA_TIMEOUT_SECONDS` | `float` | No (default `120.0`) | `> 0.0`; tiempo máximo HTTP hacia `/api/chat` |
+| `OLLAMA_TEMPERATURE` | `float` | No (default `0.0`) | `0.0 <= T <= 1.0`; baja aleatoriedad para respuestas fieles al contexto |
 
 ## 2. Estado del Grafo LangGraph (`AgentGraphState`)
 
-`TypedDict` que recorre el grafo determinista *Tool-First*:
+Estructura `TypedDict` que recorre el grafo determinista *Tool-First* de `api-agent`:
 
 | Campo | Tipo | Descripción |
-|-------|------|-------------|
-| `session_key` | `str` | Clave única normalizada (`discord:thread:<id>`, `discord:dm:<id>`, `admin:<session_id>`). |
-| `query` | `str` | Consulta original del jugador (recortada). |
-| `intent` | `Literal["greeting_help", "out_of_domain", "character_creation", "rules_query"]` | Clasificación producida por el pre-filtro determinista. |
-| `history` | `list[ConversationTurn]` | Ventana reciente de turnos cargados desde MongoDB (vacía si `persistence_available=False`). |
-| `character_sheet` | `CharacterSheet \| None` | Ficha activa del jugador en la sesión (o `None` si aún no existe / BD caída). |
-| `retrieved_docs` | `list[SearchResult]` | Todos los fragmentos devueltos por `HybridRetriever.search` antes del filtro estricto. |
-| `valid_docs` | `list[SearchResult]` | Fragmentos con `score >= rag_score_threshold`. |
-| `max_score` | `float \| None` | Mayor puntuación observada entre los candidatos evaluados. |
-| `sources` | `list[str]` | Lista deduplicada de referencias `payload.fuente` de los fragmentos utilizados. |
-| `decision` | `Literal["help_template", "out_of_domain_cutoff", "no_data_cutoff", "llm_generated", "sheet_action"]` | Decisión final tomada por el grafo. |
-| `response` | `str` | Respuesta final devuelta al jugador (incluyendo citas o aviso de persistencia si aplica). |
-| `llm_invoked` | `bool` | Bandera de observabilidad (`False` en todos los cortes deterministas). |
-| `persistence_available` | `bool` | Indica si MongoDB respondió correctamente en el turno actual. |
+| --- | --- | --- |
+| `session_key` | `str` | Clave única normalizada (`discord:thread:<id>`, `discord:dm:<id>`, `admin:<session_id>`) |
+| `query` | `str` | Consulta original del jugador |
+| `intent` | `Literal["greeting", "out_of_domain", "character_creation", "rules_query"]` | Intención clasificada determinísticamente por `DomainPreFilter` |
+| `mixed_greeting` | `bool` | `True` si la consulta combina un saludo con una petición (p. ej. saludo + fuera de dominio) |
+| `history` | `list[ConversationTurn]` | Ventana reciente de turnos recuperados de MongoDB (solo del `session_key` propio) |
+| `character_sheet` | `CharacterSheet \| None` | Ficha activa 1:1 del jugador en MongoDB |
+| `pending_reset_confirmation` | `bool` | Indica si existe una solicitud pendiente de confirmación para reiniciar ficha |
+| `retrieved_docs` | `list[SearchResult]` | Fragmentos devueltos por Qdrant (`QDRANT_URI`) |
+| `valid_docs` | `list[SearchResult]` | Subconjunto de `retrieved_docs` con `score >= rag_score_threshold` |
+| `evaluated_scores` | `list[float]` | Puntajes de relevancia evaluados (para trazabilidad FR-014) |
+| `max_score` | `float \| None` | Puntaje máximo obtenido en Qdrant |
+| `sources` | `list[str]` | Lista deduplicada de `payload.fuente` de `valid_docs` |
+| `allow_llm` | `bool` | `True` solo si el turno está autorizado a invocar Ollama (saludo puro o contexto válido en Qdrant/MongoDB) |
+| `system_prompt` | `str \| None` | Prompt de sistema preparado para Ollama (saludo natural o anti-alucinación estricto) |
+| `user_prompt` | `str \| None` | Prompt de usuario con `[CONTEXTO DEL MANUAL]`, `[ESTADO ACTUAL DE LA FICHA DE PERSONAJE]` e `[HISTORIAL RECIENTE DE LA SESIÓN]` |
+| `decision` | `Literal["greeting_llm", "out_of_domain_cutoff", "no_data_cutoff", "llm_generated", "llm_timeout_fallback", "sheet_action", "system_busy"]` | Decisión final del grafo (FR-014) |
+| `response` | `str` | Respuesta final o mensaje de corte determinista |
+| `llm_invoked` | `bool` | `True` si se invocó a Ollama en este turno |
+| `persistence_available` | `bool` | `True` si MongoDB respondió correctamente; `False` en degradación *stateless* |
+| `next_suggested_step` | `str \| None` | Siguiente campo incompleto sugerido en creación de personaje |
 
-### Transiciones de Estado del Grafo
+## 3. Contexto Validado para Consumidores Directos de Ollama (`GuardedContext`)
 
-```text
-START
-  └─▶ validate_and_route
-        ├─[greeting_help]────────▶ fixed_help_response ──────────▶ END (decision="help_template", llm_invoked=False)
-        ├─[out_of_domain]────────▶ fixed_out_of_domain_response ─▶ END (decision="out_of_domain_cutoff", llm_invoked=False)
-        └─[rules_query | character_creation]
-              └─▶ retrieve_from_qdrant
-                    └─▶ evaluate_threshold
-                          ├─[valid_docs == [] and not is_pure_sheet_action]─▶ fixed_no_data_response ─▶ END (decision="no_data_cutoff", llm_invoked=False)
-                          ├─[is_pure_sheet_action]──────────────────────────▶ generate_response ──────▶ END (decision="sheet_action", llm_invoked=False)
-                          └─[valid_docs != [] and not is_pure_sheet_action]─▶ generate_response ──────▶ END (decision="llm_generated", llm_invoked=True)
-```
-
----
-
-## 3. Persistencia en MongoDB vía URI (`character_sessions` y `characters`)
-
-### 3.1 `ConversationTurn` (Subdocumento en `character_sessions`)
-
-| Campo | Tipo | Reglas de Validación |
-|-------|------|----------------------|
-| `role` | `Literal["user", "assistant"]` | Obligatorio. |
-| `content` | `str` | No vacío tras `.strip()`. |
-| `timestamp` | `datetime` (UTC) | Generado automáticamente si no se provee. |
-| `sources` | `list[str]` | Metadatos `fuente` citados (solo para `assistant`). |
-
-### 3.2 `CharacterSession` (Colección `character_sessions`)
-
-| Campo | Tipo | Reglas / Índices |
-|-------|------|------------------|
-| `session_key` | `str` | **Índice único** `uq_session_key`. Patrón `^(discord:thread:[A-Za-z0-9_-]+|discord:dm:[A-Za-z0-9_-]+|admin:[A-Za-z0-9_-]+)$`. |
-| `channel_type` | `Literal["discord_thread", "discord_dm", "admin"]` | Derivado del prefijo de `session_key`. |
-| `recent_messages` | `list[ConversationTurn]` | Acotado a los últimos `session_history_window * 2` mensajes (pares usuario/asistente). |
-| `active_character_id` | `str \| None` | Referencia al `character_id` activo en `characters`. |
-| `pending_reset_confirmation` | `bool` | Por defecto `False`; `True` cuando el jugador pide iniciar un nuevo personaje existiendo uno activo. |
-| `created_at` | `datetime` (UTC) | Fecha de creación. |
-| `updated_at` | `datetime` (UTC) | Actualizado en cada turno persistido. |
-
-### 3.3 `CharacterSheet` (Colección `characters`)
-
-Relación **1:1 activa** por `session_key` (índice único parcial `uq_active_character_per_session` en `{ "session_key": 1, "status": 1 }` con `partialFilterExpression: { "status": "active" }`).
+Modelo devuelto por `POST /agent/context` para consumidores directos de Ollama (como `discord-bot`) bajo el doble modo de exposición (FR-001):
 
 | Campo | Tipo | Descripción |
-|-------|------|-------------|
-| `character_id` | `str` | UUIDv4 generado al crear la ficha. |
-| `session_key` | `str` | Sesión propietaria. |
-| `status` | `Literal["active", "archived"]` | Estado de la ficha; solo una `active` por `session_key`. |
-| `name` | `str \| None` | Nombre opcional del personaje. |
-| `raza_linaje` | `str \| None` | Raza o linaje elegido del manual. |
-| `atributos` | `dict[str, int]` | Mapa atributo → puntuación (ej. `Fuerza`, `Agilidad`, etc.). |
-| `talentos` | `list[str]` | Talentos seleccionados. |
-| `rasgos_positivos` | `list[str]` | Rasgos positivos elegidos. |
-| `rasgos_negativos` | `list[str]` | Rasgos negativos elegidos. |
-| `profesion` | `str \| None` | Profesión elegida del manual. |
-| `hechizos` | `list[str]` | Hechizos seleccionados. |
-| `aptitudes_heroicas` | `list[str]` | Aptitudes heroicas seleccionadas o en progreso. |
-| `updated_at` | `datetime` (UTC) | Última modificación. |
-| `created_at` | `datetime` (UTC) | Fecha de creación. |
+| --- | --- | --- |
+| `session_key` | `str` | Clave de sesión validada |
+| `intent` | `IntentType` | Intención detectada |
+| `decision` | `str` | `ready_for_ollama`, `out_of_domain_cutoff`, `no_data_cutoff` o `sheet_action` |
+| `allow_llm` | `bool` | Indica si el consumidor puede invocar a Ollama (`False` en cortes deterministas) |
+| `cutoff_message` | `str \| None` | Mensaje fijo o resultado de `sheet_action` cuando `allow_llm=False` |
+| `system_prompt` | `str \| None` | Prompt de sistema para Ollama cuando `allow_llm=True` |
+| `user_prompt` | `str \| None` | Prompt enriquecido con Qdrant + MongoDB autorizado cuando `allow_llm=True` |
+| `sources` | `list[str]` | Fuentes deduplicadas de Qdrant para anexar o verificar citas |
+| `max_score` | `float \| None` | Puntaje máximo en Qdrant |
+| `persistence_available` | `bool` | Estado de disponibilidad de MongoDB |
+| `character_sheet` | `CharacterSheet \| None` | Estado actual de la ficha activa |
+| `next_suggested_step` | `str \| None` | Siguiente paso sugerido |
 
-### Orden Recomendado de Sugerencia No Lineal
+## 4. Entidades Persistentes en MongoDB (Conectado por `MONGO_URI`)
 
-El jugador puede actualizar cualquier campo en cualquier orden; la función `compute_next_suggested_step(sheet)` sugiere el primer campo incompleto siguiendo la secuencia:
-1. `raza_linaje`
-2. `atributos`
-3. `talentos`
-4. `rasgos_positivos` / `rasgos_negativos`
-5. `profesion`
-6. `hechizos`
-7. `aptitudes_heroicas`
+### Ámbito de Acceso Autorizado (FR-006)
+- **Permitido para el LLM**: `character_sessions` y `characters` filtrados estrictamente por `session_key` del solicitante, más metadatos no sensibles de `documents` (`doc_id`, `fuente`, `tipo`).
+- **Estrictamente excluido**: colección `users` y documentos de cualquier otro `session_key`.
 
----
+### `character_sessions` (`ConversationSession`)
+- `session_key`: `str` (único, indexado, patrón `discord:thread:<id>` | `discord:dm:<id>` | `admin:<session_id>`)
+- `channel_type`: `Literal["discord_thread", "discord_dm", "admin"]`
+- `recent_messages`: `list[ConversationTurn]` (acotada a `SESSION_HISTORY_WINDOW * 2`)
+  - `role`: `Literal["user", "assistant"]`
+  - `content`: `str`
+  - `sources`: `list[str]`
+  - `timestamp`: `datetime` (UTC)
+- `active_character_id`: `str | None`
+- `pending_reset_confirmation`: `bool`
+- `created_at` / `updated_at`: `datetime` (UTC)
 
-## 4. Contratos HTTP Pydantic v2 (FastAPI)
+### `characters` (`CharacterSheet`)
+Relación 1:1 activa por `session_key` (índice único parcial `{session_key: 1, status: 1}` para `status == "active"`):
+- `character_id`: `str` (UUID)
+- `session_key`: `str`
+- `status`: `Literal["active", "archived"]`
+- `name`: `str | None`
+- `raza_linaje`: `str | None`
+- `atributos`: `dict[str, int]`
+- `talentos`: `list[str]`
+- `rasgos_positivos`: `list[str]`
+- `rasgos_negativos`: `list[str]`
+- `profesion`: `str | None`
+- `hechizos`: `list[str]`
+- `aptitudes_heroicas`: `list[str]`
+- `created_at` / `updated_at`: `datetime` (UTC)
 
-### `AgentQueryRequest`
-- `session_key: str` (validado con el patrón de origen `discord:thread:<id>`, `discord:dm:<id>`, `admin:<session_id>`)
-- `query: str` (no vacío, `min_length=1`, `max_length=4000`)
-
-### `AgentQueryResponse`
-- `session_key: str`
-- `response: str`
-- `intent: Literal["greeting_help", "out_of_domain", "character_creation", "rules_query"]`
-- `decision: Literal["help_template", "out_of_domain_cutoff", "no_data_cutoff", "llm_generated", "sheet_action"]`
-- `sources: list[str]`
-- `max_score: float | None`
-- `llm_invoked: bool`
-- `persistence_available: bool`
-- `character_sheet: CharacterSheet | None`
-- `next_suggested_step: str | None`
-
-### `HealthResponse`
-- `status: Literal["ok", "degraded"]`
-- `model_loaded: bool`
-- `model_id: str` (`"Qwen/Qwen2.5-0.5B-Instruct"`)
-- `quantization_active: str`
-- `qdrant_connected: bool`
-- `mongodb_connected: bool`
-
-### `CharacterSheetResponse`
-- `session_key: str` (validado con el patrón de origen `discord:thread:<id>`, `discord:dm:<id>`, `admin:<session_id>`)
-- `character_sheet: CharacterSheet`
-- `next_suggested_step: str`
-- `persistence_available: bool`
+### Transiciones de Estado de Ficha
+1. **Creación / Actualización no lineal**: Cualquier campo puede definirse o modificarse en cualquier orden (`compute_next_suggested_step` sugiere el primer campo pendiente).
+2. **Solicitud de reinicio**: Al pedir un nuevo personaje existiendo uno activo, `pending_reset_confirmation` pasa a `True` y se pide confirmación al jugador.
+3. **Confirmación de reinicio**: Si confirma, la ficha activa pasa a `status="archived"` y se crea una nueva ficha `status="active"` vacía con `pending_reset_confirmation=False`. Si cancela, se conserva la ficha activa y `pending_reset_confirmation` vuelve a `False`.

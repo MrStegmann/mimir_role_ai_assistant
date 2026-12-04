@@ -1,43 +1,53 @@
-# Implementation Plan: Agente Conversacional con Guardrails Anti-Alucinación y Creación Guiada de Personajes
+# Implementation Plan: Agente Conversacional con Guardrails Anti-Alucinación, RAG para Ollama y Creación Guiada de Personajes
 
-**Branch**: `002-rag-agent-guardrails` | **Date**: 2026-11-27 | **Spec**: [spec.md](file:///d:/Github/DMAI/specs/002-rag-agent-guardrails/spec.md)
+**Branch**: `002-rag-agent-guardrails` | **Date**: 2026-12-02 | **Spec**: [spec.md](file:///C:/Users/pjste/Documents/GitHub/dm_ai_assistant/specs/002-rag-agent-guardrails/spec.md)
 **Input**: Feature specification from `/specs/002-rag-agent-guardrails/spec.md`
 
 ## Summary
 
-Implementar el servicio conversacional del agente sobre **FastAPI** (`api-agent`) utilizando siempre el modelo local ultraligero **`Qwen/Qwen2.5-0.5B-Instruct`** con calentamiento único no bloqueante en segundo plano durante el `lifespan` (`DeferredLocalLLMClient`, `transformers` con `dtype` nativo, `accelerate`, `bitsandbytes` opcional en CUDA y `langchain-huggingface`), generación determinista serializada mediante `asyncio.Lock` + `asyncio.to_thread`, grafo **LangGraph** *Tool-First* con pre-filtro determinista de dominio/saludos/creación de personaje, consulta obligatoria a **Qdrant conectado siempre por URI** (`QDRANT_URI` + `QDRANT_API` opcional), corte determinista `"No tengo datos sobre esa consulta en el manual"` por debajo de `RAG_SCORE_THRESHOLD`, citas garantizadas desde metadatos `fuente`, y persistencia asíncrona en **MongoDB conectado siempre por URI** (`MONGO_URI` y `MONGODB_DB` vía `motor`, sin TinyDB) para sesiones y fichas de personaje 1:1 con degradación *stateless* ante indisponibilidad temporal.
+Actualizar el servicio conversacional del agente (`api-agent` sobre **FastAPI**) y su integración con consumidores directos (como `discord-bot`) para que el flujo **RAG sobre Qdrant**, el contexto autorizado en **MongoDB** y todos los **guardrails anti-alucinación** operen de forma nativa con el LLM local **Ollama** configurado exclusivamente por variables de entorno (`OLLAMA_BASE_URL` y `OLLAMA_MODEL`, sin valores por defecto ni hardcoding en código).
+
+El sistema implementa un **doble modo de exposición** (FR-001):
+1. **Chat RAG completo en `api-agent` (`POST /agent/query`)**: Grafo determinista en **LangGraph** que:
+   - Permite que **Ollama responda siempre con naturalidad a los saludos puros** (`greeting`), sin exigir recuperación en Qdrant ni plantillas rígidas.
+   - Rechaza de forma determinista y sin invocar al LLM las consultas **fuera de dominio** (sistemas externos como D&D/Pathfinder/WoW, temas ajenos a Qdrant/MongoDB o *prompt injection*), manejando mensajes mixtos (saludo + fuera de dominio) sin responder al tema externo.
+   - Ejecuta recuperación híbrida obligatoria en **Qdrant** (`QDRANT_URI`, `BAAI/bge-m3`, `RAG_SCORE_THRESHOLD`) y lectura autorizada en **MongoDB** (`MONGO_URI`, `MONGODB_DB`: solo historial y ficha 1:1 del propio `session_key` más metadatos no sensibles de `documents`, excluyendo `users` y otras sesiones).
+   - Omite la llamada a Ollama cuando no hay fragmentos por encima del umbral ni datos aplicables en MongoDB, devolviendo `"No tengo datos sobre esa consulta en el manual"`.
+   - Invoca a **Ollama** (`httpx.AsyncClient` hacia `POST /api/chat` con temperatura baja configurable) únicamente con el contexto validado, prohibiendo usar conocimiento previo o rellenar vacíos (declarando explícitamente que no tiene la información faltante) y garantizando citas de `payload.fuente`.
+2. **Contexto y Guardrails para consumidores directos de Ollama (`POST /agent/context`)**: Endpoint tipado que ejecuta el mismo pre-filtro de dominio/saludos, recuperación en Qdrant y lectura autorizada en MongoDB, devolviendo la decisión de corte o los prompts validados (`system_prompt`, `user_prompt`, `sources`) para que `discord-bot` pueda invocar directamente a Ollama bajo las mismas garantías.
 
 ## Technical Context
 
 **Language/Version**: Python 3.11+ (gestión de entorno y paquetes con `uv`)
-**Primary Dependencies**: `fastapi`, `uvicorn[standard]`, `langgraph`, `langchain-huggingface`, `langchain-core`, `transformers`, `accelerate`, `bitsandbytes`, `torch`, `motor`, `pymongo`, `qdrant-client`, `pydantic` (v2), `pydantic-settings`, `loguru`
+**Primary Dependencies**: `fastapi`, `uvicorn[standard]`, `httpx`, `langgraph`, `langchain-core`, `motor`, `pymongo`, `qdrant-client`, `pydantic` (v2), `pydantic-settings`, `loguru`, `BAAI/bge-m3` (`transformers`, `torch` para embeddings híbridos en `api-agent`)
 **Storage**:
-- **Qdrant siempre a través de URI** (`QDRANT_URI` y `QDRANT_API` opcional) para recuperación híbrida del manual.
-- **MongoDB siempre a través de URI** (`MONGO_URI` y `MONGODB_DB` con `motor` async) para las colecciones propias de esta funcionalidad (`character_sessions` y `characters` con ficha 1:1 activa por `session_key`), reutilizando en `AgentRuntime` la colección preexistente `documents` (`001-corpus-rag-qdrant`, cero TinyDB).
-**Testing**: `pytest` + `pytest-asyncio` + `httpx` (`AsyncClient` / `ASGITransport` para pruebas de FastAPI, calentamiento en segundo plano y concurrencia)
-**Target Platform**: Linux container (Docker Compose `api-agent` con volumen `./hf_cache`) / Windows desarrollo local
-**Project Type**: Backend service module (`agent/`) desplegable en Docker Compose consumiendo Qdrant y MongoDB por URI
+- **Qdrant siempre a través de URI** (`QDRANT_URI` y `QDRANT_API` opcional) para recuperación híbrida del manual (`doc_id`, `tipo`, `categoria`, `nivel_rango`, `fuente`).
+- **MongoDB siempre a través de URI** (`MONGO_URI` y `MONGODB_DB` con `motor` async) para las colecciones propias de esta funcionalidad (`character_sessions` y `characters` con ficha 1:1 activa por `session_key`), además de lectura autorizada de metadatos no sensibles en `documents` (`001-corpus-rag-qdrant`), excluyendo estrictamente `users` y sesiones ajenas (cero TinyDB).
+**Testing**: `pytest` + `pytest-asyncio` + `httpx` (`AsyncClient` / `ASGITransport` / mocks de Ollama `/api/chat`, Qdrant y MongoDB para pruebas unitarias e integración de concurrencia)
+**Target Platform**: Linux container (Docker Compose `api-agent` y `discord-bot` conectándose a Ollama local vía `OLLAMA_BASE_URL`) / Windows desarrollo local
+**Project Type**: Backend service module (`agent/`) + interfaz consumidora (`discord/`)
 **Performance Goals**:
-- `/health` responde en `< 500 ms` tanto durante el calentamiento inicial en segundo plano como durante inferencias LLM en curso (SC-005).
-- Cortes deterministas (fuera de dominio, saludos/ayuda, umbral Qdrant no alcanzado) responden en `< 1 s` sin invocar el LLM (SC-002).
+- `/health` y `/health/live` responden en `< 500 ms` incluso durante inferencias concurrentes hacia Ollama (FR-003, SC-006).
+- Cortes deterministas (`out_of_domain_cutoff`, `no_data_cutoff`) responden en `< 1 s` sin invocar a Ollama (SC-006).
 **Constraints**:
-- Modelo generativo local único y obligatorio: **`Qwen/Qwen2.5-0.5B-Instruct`** (`LLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct`), cargado una sola vez mediante calentamiento diferido y liberado al detenerse.
-- Generación determinista (`do_sample=False`) serializada con `asyncio.Lock` + `asyncio.to_thread`.
-- Cero invocación del LLM sin fragmentos válidos (`score >= rag_score_threshold`) recuperados de Qdrant.
-- Conexión a MongoDB y Qdrant exclusivamente por URI; cero uso de TinyDB; cero exposición de datos sensibles en especificaciones o reportes de bugs.
-- Perfil único de jugador (sin rutas, comandos ni privilegios de Máster) y degradación con gracia si MongoDB no está disponible temporalmente.
+- `OLLAMA_BASE_URL` y `OLLAMA_MODEL` deben leerse exclusivamente desde `.env` vía `pydantic-settings`; está prohibido hardcodear URLs, nombres de modelo o valores por defecto en el código (FR-002, Constitución v3.0.0 Principio IV). Si falta cualquiera, el servicio debe fallar explícitamente al arrancar.
+- Generación con baja aleatoriedad configurable (`OLLAMA_TEMPERATURE`, ej. `0.0`–`0.1`) y `InferenceGate` asíncrono no bloqueante para `/health` y cortes previos.
+- Prohibido invocar Ollama en consultas informativas sin fragmentos válidos (`score >= RAG_SCORE_THRESHOLD`) ni datos en MongoDB (FR-007).
+- Prohibido rellenar vacíos con conocimiento previo del LLM; ante datos ausentes debe indicar explícitamente que no tiene esa información (FR-008).
+- Citas obligatorias de `fuente` en respuestas basadas en Qdrant (FR-009).
+- Perfil único de jugador (sin rutas, comandos ni privilegios de Máster) y degradación *stateless* si MongoDB no está disponible temporalmente.
 **Scale/Scope**: Soporte multi-turno para sesiones de Discord (`discord:thread:<id>`, `discord:dm:<id>`) y Backoffice (`admin:<session_id>`), con ventana acotada de historial reciente (`SESSION_HISTORY_WINDOW`) y 1 ficha activa por sesión.
 
 ## Constitution Check
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-- **I. Cero Invención y RAG Obligatorio (Tool-First)**: **PASS** — El grafo `StateGraph` de LangGraph fuerza determinísticamente `validate_and_route → retrieve_from_qdrant → evaluate_threshold → generate_response | fixed_no_data_response`. Ninguna respuesta generativa se produce sin fragmentos por encima de `rag_score_threshold`; si no hay fragmentos válidos, se corta antes del LLM y se devuelve `"No tengo datos sobre esa consulta en el manual"`.
-- **II. Rol Único de Jugador y Aislamiento de Accesos**: **PASS** — Todos los endpoints y estados del agente operan bajo un único perfil uniforme de jugador (FR-012), sin comandos ni bifurcaciones de Máster.
-- **III. Backoffice Ligero y Autenticación Persistida en MongoDB**: **PASS** — Compatible con el Backoffice y con persistencia unificada en MongoDB (`admin:<session_id>`).
-- **IV. Inferencia Ultraligera Fija y Persistencia Unificada por URI**: **PASS** — Modelo ultraligero obligatorio `Qwen/Qwen2.5-0.5B-Instruct` con calentamiento único no bloqueante (`DeferredLocalLLMClient`) sobre PyTorch + `transformers` (`dtype` nativo) + `langchain-huggingface`; Qdrant vía `QDRANT_URI`; MongoDB vía `MONGO_URI` (`motor`) sin TinyDB.
-- **V. Contratos Tipados, Confidencialidad Documental y Calidad Verificable**: **PASS** — Esquemas Pydantic v2, configuración tipada con `pydantic-settings` sin credenciales expuestas en documentación, trazabilidad estructurada en `loguru` y suite completa en `pytest` + `pytest-asyncio`.
-- **Post-Design Re-check**: **PASS** — `research.md`, `data-model.md` y `contracts/agent-api-contracts.md` cumplen íntegramente los 5 principios y el stack aprobado en la Constitución v2.0.0.
+- **I. RAG Obligatorio en Agente y Consumo Directo Controlado en Discord**: **PASS** — `api-agent` mantiene el grafo determinista en LangGraph (`validate_and_route → retrieve_from_qdrant → evaluate_threshold → generate_response | fixed_no_data_response`) para consultas informativas/personaje y habilita saludos naturales sin requerir Qdrant. Además, expone `POST /agent/context` para que `discord-bot` aplique los mismos guardrails y contexto validado antes de llamar directamente a Ollama.
+- **II. Rol Único de Jugador y Aislamiento de Accesos**: **PASS** — Todos los endpoints y estados del agente operan bajo un único perfil uniforme de jugador (FR-013), aislando estrictamente los datos de MongoDB al `session_key` del solicitante (excluyendo `users` y otras sesiones, FR-006).
+- **III. Backoffice Ligero y Autenticación Persistida en MongoDB**: **PASS** — Compatible con el Backoffice (`admin:<session_id>`) y con la colección `users` aislada exclusivamente para autenticación administrativa.
+- **IV. Inferencia Local con Ollama (Cero Hardcoding en Código) y Persistencia Unificada por URI**: **PASS** — `OLLAMA_BASE_URL` y `OLLAMA_MODEL` se validan estrictamente desde `.env` mediante `pydantic-settings` sin defaults ni valores hardcodeados, fallando al arrancar si faltan. Qdrant vía `QDRANT_URI` y MongoDB vía `MONGO_URI` (`motor`) sin TinyDB.
+- **V. Contratos Tipados, Confidencialidad Documental y Calidad Verificable**: **PASS** — Esquemas Pydantic v2 para Ollama (`/api/chat`), `POST /agent/query` y `POST /agent/context`, cero credenciales o IDs reales en `specs/`, trazabilidad estructurada en `loguru` (FR-014) y suite verificable en `pytest` + `pytest-asyncio`.
+- **Post-Design Re-check**: **PASS** — `research.md`, `data-model.md`, `contracts/agent-api-contracts.md` y `quickstart.md` cumplen íntegramente los 5 principios de la Constitución v3.0.0.
 
 ## Project Structure
 
@@ -57,50 +67,55 @@ specs/002-rag-agent-guardrails/
 ### Source Code (repository root)
 
 ```text
-docker-compose.yml       # Servicio api-agent con ./hf_cache, start_period: 300s, QDRANT_URI y MONGO_URI
-.env.example             # Variables sanitizadas con LLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct, QDRANT_URI y MONGO_URI
+docker-compose.yml       # Servicios api-agent y discord-bot con OLLAMA_BASE_URL, OLLAMA_MODEL, QDRANT_URI y MONGO_URI
+.env.example             # Variables sanitizadas con OLLAMA_BASE_URL= y OLLAMA_MODEL= vacíos (sin defaults en código)
 
 agent/
-├── Dockerfile
-├── pyproject.toml       # fastapi, uvicorn, langgraph, langchain-huggingface, accelerate, bitsandbytes, motor, pymongo (sin tinydb)
+├── pyproject.toml       # fastapi, uvicorn, httpx, langgraph, motor, pymongo, qdrant-client, pydantic-settings, loguru
 ├── src/
 │   └── dmai_agent/
-│       ├── __init__.py
-│       ├── config.py                  # Settings con LLM_MODEL_ID="Qwen/Qwen2.5-0.5B-Instruct", QDRANT_URI, MONGO_URI, MONGODB_DB
-│       ├── rag/                       # (Preexistente de 001-corpus-rag-qdrant: Qdrant URI y DocumentRegistry en MongoDB)
+│       ├── config.py                  # Settings con OLLAMA_BASE_URL, OLLAMA_MODEL obligatorios (sin defaults), OLLAMA_TEMPERATURE, QDRANT_URI, MONGO_URI
+│       ├── rag/                       # (Preexistente de 001-corpus-rag-qdrant: Qdrant URI, BAAI/bge-m3 y DocumentRegistry en MongoDB)
 │       ├── llm/
 │       │   ├── __init__.py
-│       │   ├── loader.py              # Carga única de Qwen/Qwen2.5-0.5B-Instruct con dtype nativo y fallback CPU/fp32
-│       │   └── chat_model.py          # Wrapper determinista langchain-huggingface + asyncio.Lock + to_thread
+│       │   └── ollama_client.py       # OllamaLLMClient async (httpx.AsyncClient -> POST /api/chat) implementando LLMClient
 │       ├── persistence/
 │       │   ├── __init__.py
 │       │   ├── schemas.py             # CharacterSheet, CharacterSession, ConversationTurn, compute_next_suggested_step
-│       │   └── mongo_store.py         # MongoPersistenceService (motor async vía MONGO_URI) + degradación con gracia
+│       │   └── mongo_store.py         # MongoPersistenceService (motor async vía MONGO_URI, ámbito estricto por session_key)
 │       ├── graph/
 │       │   ├── __init__.py
-│       │   ├── state.py               # AgentGraphState (TypedDict)
-│       │   ├── prefilter.py           # DomainPreFilter determinista (saludos, fuera de dominio, inyección, personaje)
-│       │   ├── prompts.py             # System prompt estricto anti-contaminación y formateo de citas desde metadata
+│       │   ├── state.py               # IntentType (greeting, out_of_domain, character_creation, rules_query) y AgentGraphState
+│       │   ├── prefilter.py           # DomainPreFilter determinista (saludos naturales vs mixtos, fuera de dominio, inyección, personaje)
+│       │   ├── prompts.py             # Prompts estrictos para Ollama (saludo natural, cero relleno de vacíos, citas obligatorias)
 │       │   ├── character_flow.py      # Lógica no lineal de actualización de ficha y confirmación de reinicio
-│       │   └── workflow.py            # StateGraph LangGraph Tool-First + trazabilidad loguru
+│       │   └── workflow.py            # StateGraph LangGraph + método prepare_context() para exposición dual-mode
 │       └── api/
 │           ├── __init__.py
-│           ├── schemas.py             # AgentQueryRequest, AgentQueryResponse, HealthResponse, CharacterSheetResponse
-│           └── app.py                 # FastAPI app con DeferredLocalLLMClient en lifespan y rutas /health, /agent/*
+│           ├── schemas.py             # AgentQueryRequest/Response, GuardedContextRequest/Response, HealthResponse
+│           └── app.py                 # FastAPI app con OllamaLLMClient en lifespan y rutas /health, /agent/query, /agent/context
 └── tests/
     ├── conftest.py
     ├── unit/
-    │   ├── test_llm_loader.py         # Selección de cuantización con dtype, fallback CPU y liberación en cierre
-    │   ├── test_prefilter.py          # Saludos, fuera de dominio, sistemas externos, prompt injection, personaje
-    │   ├── test_langgraph_flow.py     # Tool-First obligatorio, umbral Qdrant, corte exacto, citas de fuentes
+    │   ├── test_ollama_config.py      # Validación estricta de OLLAMA_BASE_URL y OLLAMA_MODEL sin defaults
+    │   ├── test_ollama_client.py      # Contrato httpx hacia /api/chat, temperatura baja y errores tipados
+    │   ├── test_prefilter.py          # Saludos puros, saludo + fuera de dominio, sistemas externos, prompt injection, personaje
+    │   ├── test_langgraph_flow.py     # Saludos naturales con Ollama, umbral Qdrant, corte sin Ollama, cero relleno, citas
     │   ├── test_character_flow.py     # Flujo no lineal, sugerencia de paso, confirmación de reinicio
-    │   └── test_mongo_store.py        # Persistencia 1:1, ventana de historial y degradación stateless
+    │   └── test_mongo_store.py        # Aislamiento estricto por session_key, exclusión de users/otras sesiones, degradación stateless
     └── integration/
-        └── test_api_agent.py          # Warmup diferido en lifespan, /health no bloqueante, E2E /agent/query y compose check
+        └── test_api_agent.py          # /health no bloqueante durante inferencia Ollama, E2E /agent/query y /agent/context
+
+discord/
+└── src/
+    └── dmai_discord/
+        ├── config.py                  # OLLAMA_BASE_URL y OLLAMA_MODEL obligatorios sin defaults + AGENT_API_URL opcional/configurada
+        ├── ollama_client.py           # Cliente directo hacia Ollama /api/chat usando contexto/guardrails validados
+        └── bot.py                     # Consumo de contexto/guardrails validados antes de invocar a Ollama
 ```
 
-**Structure Decision**: Se estructura el paquete `agent/src/dmai_agent/` con los subpaquetes `llm/`, `persistence/`, `graph/` y `api/` junto a `rag/`, desplegado como el servicio `api-agent` en `docker-compose.yml` consumiendo Qdrant y MongoDB siempre a través de URI y almacenando en caché los pesos de `Qwen/Qwen2.5-0.5B-Instruct` y `BAAI/bge-m3` en `./hf_cache`.
+**Structure Decision**: Se actualiza `agent/src/dmai_agent/` sustituyendo la inferencia acoplada a `Qwen/Qwen2.5-0.5B-Instruct` por `OllamaLLMClient` configurable únicamente por `.env`, añadiendo la preparación y exposición dual-mode de contexto y guardrails (`POST /agent/context`) para que tanto `api-agent` como consumidores directos de Ollama (`discord-bot`) compartan exactamente las mismas reglas de dominio, umbral Qdrant, aislamiento MongoDB y cero relleno de vacíos.
 
 ## Complexity Tracking
 
-No hay violaciones a la Constitución que requieran justificación.
+No hay violaciones a la Constitución v3.0.0 que requieran justificación.

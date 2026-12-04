@@ -214,3 +214,55 @@ async def test_mongo_store_graceful_degradation_on_pymongo_error(
         character_sheet=None,
     )
     assert saved is False
+
+
+@pytest.mark.asyncio
+async def test_mongo_store_isolates_sessions_excludes_users_and_reads_document_metadata(
+    fake_mongo_service: tuple[MongoPersistenceService, FakeMotorClient],
+) -> None:
+    service, client = fake_mongo_service
+    assert "users" in service.EXCLUDED_COLLECTIONS
+    assert "users" not in service.ALLOWED_COLLECTIONS
+
+    # Populate two distinct sessions and admin users collection
+    await client["dmai_test"]["users"].insert_one({"username": "admin", "password_hash": "$2b$12$secret"})
+    await client["dmai_test"]["documents"].insert_one(
+        {
+            "doc_id": "guia_combate",
+            "fuente": "guia_combate.md",
+            "tipo": "regla",
+            "categoria": "combate",
+            "internal_secret": "should_not_be_returned",
+        }
+    )
+
+    sheet_a = CharacterSheet(session_key="discord:thread:sess-a", raza_linaje="Enano")
+    sheet_b = CharacterSheet(session_key="discord:thread:sess-b", raza_linaje="Elfo")
+    await service.save_turn(
+        session_key="discord:thread:sess-a",
+        user_query="Mensaje A",
+        assistant_response="Respuesta A",
+        sources=[],
+        character_sheet=sheet_a,
+    )
+    await service.save_turn(
+        session_key="discord:thread:sess-b",
+        user_query="Mensaje B",
+        assistant_response="Respuesta B",
+        sources=[],
+        character_sheet=sheet_b,
+    )
+
+    msgs_a, loaded_a, _, ok_a = await service.load_session_context("discord:thread:sess-a")
+    assert ok_a is True
+    assert loaded_a is not None and loaded_a.raza_linaje == "Enano"
+    assert all("B" not in m.content for m in msgs_a)
+
+    catalog, ok_cat = await service.list_document_metadata()
+    assert ok_cat is True
+    assert len(catalog) == 1
+    assert catalog[0]["doc_id"] == "guia_combate"
+    assert "internal_secret" not in catalog[0]
+
+    with pytest.raises(ValueError):
+        await service.load_session_context("invalid:session:key")

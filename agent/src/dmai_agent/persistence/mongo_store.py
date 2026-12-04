@@ -13,6 +13,7 @@ from pymongo.errors import PyMongoError
 
 from dmai_agent.concurrency.write_serializer import WriteSerializer
 from dmai_agent.persistence.schemas import (
+    SESSION_KEY_PATTERN,
     CharacterSession,
     CharacterSheet,
     ConversationTurn,
@@ -21,7 +22,13 @@ from dmai_agent.persistence.schemas import (
 
 
 class MongoPersistenceService:
-    """Manages 'character_sessions' and 'characters' in MongoDB with PyMongoError graceful fallback."""
+    """Manages 'character_sessions', 'characters', and read-only 'documents' metadata in MongoDB with PyMongoError fallback.
+
+    Strictly isolates session reads/writes by session_key and explicitly excludes 'users' and foreign sessions.
+    """
+
+    ALLOWED_COLLECTIONS = frozenset({"character_sessions", "characters", "documents"})
+    EXCLUDED_COLLECTIONS = frozenset({"users"})
 
     def __init__(
         self,
@@ -45,7 +52,15 @@ class MongoPersistenceService:
         self._db = self._client[resolved_db_name]
         self.sessions_col = self._db["character_sessions"]
         self.characters_col = self._db["characters"]
+        self.documents_col = self._db["documents"]
         self._indexes_ensured = False
+
+    @staticmethod
+    def _validate_session_key(session_key: str) -> str:
+        cleaned = session_key.strip() if isinstance(session_key, str) else ""
+        if not SESSION_KEY_PATTERN.match(cleaned):
+            raise ValueError(f"session_key '{session_key}' inválido para acceso aislado en MongoDB.")
+        return cleaned
 
     async def ping(self) -> bool:
         """Return True if MongoDB responds to ping, False otherwise."""
@@ -77,31 +92,64 @@ class MongoPersistenceService:
             return False
 
     async def get_active_character(self, session_key: str) -> tuple[CharacterSheet | None, bool]:
-        """Return (active_character_sheet, persistence_available) for session_key."""
+        """Return (active_character_sheet, persistence_available) strictly scoped to session_key."""
+        scoped_key = self._validate_session_key(session_key)
         try:
-            doc = await self.characters_col.find_one({"session_key": session_key, "status": "active"})
+            doc = await self.characters_col.find_one({"session_key": scoped_key, "status": "active"})
             if not doc:
                 return None, True
             clean_doc = {k: v for k, v in doc.items() if k != "_id"}
-            return CharacterSheet.model_validate(clean_doc), True
+            sheet = CharacterSheet.model_validate(clean_doc)
+            if sheet.session_key != scoped_key:
+                return None, True
+            return sheet, True
         except PyMongoError as exc:
-            logger.warning(f"Error de MongoDB al leer ficha activa para {session_key}: {exc}")
+            logger.warning(f"Error de MongoDB al leer ficha activa para {scoped_key}: {exc}")
             return None, False
+
+    async def list_document_metadata(self, limit: int = 50) -> tuple[list[dict[str, str]], bool]:
+        """Read-only non-sensitive manual document metadata (doc_id, fuente, tipo, categoria) from 'documents'."""
+        try:
+            cursor = self.documents_col.find(
+                {},
+                {"_id": 0, "doc_id": 1, "fuente": 1, "tipo": 1, "categoria": 1},
+            )
+            if hasattr(cursor, "to_list"):
+                raw_docs = await cursor.to_list(length=limit)
+            else:
+                raw_docs = list(cursor)[:limit]
+
+            catalog: list[dict[str, str]] = []
+            for item in raw_docs:
+                if not isinstance(item, dict):
+                    continue
+                entry = {
+                    key: str(item[key]).strip()
+                    for key in ("doc_id", "fuente", "tipo", "categoria")
+                    if item.get(key) is not None and str(item[key]).strip()
+                }
+                if entry:
+                    catalog.append(entry)
+            return catalog, True
+        except PyMongoError as exc:
+            logger.warning(f"MongoDB no disponible al consultar metadatos de documents: {exc}")
+            return [], False
 
     async def load_session_context(
         self,
         session_key: str,
         window: int = 10,
     ) -> tuple[list[ConversationTurn], CharacterSheet | None, bool, bool]:
-        """Return (recent_messages, active_character, pending_reset_confirmation, persistence_available)."""
+        """Return (recent_messages, active_character, pending_reset_confirmation, persistence_available) strictly for session_key."""
+        scoped_key = self._validate_session_key(session_key)
         try:
-            session_doc = await self.sessions_col.find_one({"session_key": session_key})
-            char_doc = await self.characters_col.find_one({"session_key": session_key, "status": "active"})
+            session_doc = await self.sessions_col.find_one({"session_key": scoped_key})
+            char_doc = await self.characters_col.find_one({"session_key": scoped_key, "status": "active"})
 
             recent_messages: list[ConversationTurn] = []
             pending_reset = False
 
-            if session_doc:
+            if session_doc and session_doc.get("session_key", scoped_key) == scoped_key:
                 raw_msgs = list(session_doc.get("recent_messages", []))
                 max_msgs = max(window * 2, 2)
                 for m in raw_msgs[-max_msgs:]:
@@ -109,14 +157,14 @@ class MongoPersistenceService:
                 pending_reset = bool(session_doc.get("pending_reset_confirmation", False))
 
             active_character: CharacterSheet | None = None
-            if char_doc:
+            if char_doc and char_doc.get("session_key", scoped_key) == scoped_key:
                 clean_char = {k: v for k, v in char_doc.items() if k != "_id"}
                 active_character = CharacterSheet.model_validate(clean_char)
 
             return recent_messages, active_character, pending_reset, True
         except PyMongoError as exc:
             logger.warning(
-                f"MongoDB no disponible en load_session_context ({session_key}); operando en modo stateless: {exc}"
+                f"MongoDB no disponible en load_session_context ({scoped_key}); operando en modo stateless: {exc}"
             )
             return [], None, False, False
 

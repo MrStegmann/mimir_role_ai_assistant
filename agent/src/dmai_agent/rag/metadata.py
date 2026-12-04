@@ -16,9 +16,11 @@ from dmai_agent.rag.schemas import (
 # Exact document-level overrides for the 34 manual files
 DOC_TIPO_MAP: dict[str, TipoContenido] = {
     "arcane_spells": "hechizo",
+    "hechizos_de_elune": "hechizo",
     "grimorio_de_hechizos_de_elune": "hechizo",
     "hechizos_de_chi": "hechizo",
     "shadow_spells": "hechizo",
+    "hechizos_de_nigromancia": "hechizo",
     "lista_de_hechizos_de_nigromancia_csv": "hechizo",
     "gu_a_de_creaci_n_y_balance_de_hechizos_v1_0": "hechizo",
     "constitution_skills": "habilidad",
@@ -54,13 +56,15 @@ DOC_TIPO_MAP: dict[str, TipoContenido] = {
 DOC_CATEGORIA_MAP: dict[str, CategoriaDominio] = {
     "arcane_spells": "magia_arcana",
     "gu_a_oficial_para_usuarios_de_lo_arcano_versi_n_1_0": "magia_arcana",
-    "gu_a_de_creaci_n_y_balance_de_hechizos_v1_0": "magia_arcana",
+    "gu_a_de_creaci_n_y_balance_de_hechizos_v1_0": "reglas_sistema",
+    "hechizos_de_elune": "elune",
     "grimorio_de_hechizos_de_elune": "elune",
     "gu_a_oficial_para_usuarios_de_elune_v1_0": "elune",
     "gu_a_oficial_para_usuarios_de_la_luz_sagrada_v2_0": "luz_sagrada",
     "gu_a_oficial_para_usuarios_de_la_naturaleza_versi_n_1_0": "naturaleza",
     "shadow_spells": "sombras",
     "gu_a_oficial_para_usuarios_de_sombras_v1_0": "sombras",
+    "hechizos_de_nigromancia": "nigromancia",
     "lista_de_hechizos_de_nigromancia_csv": "nigromancia",
     "gu_a_oficial_para_usuarios_de_nigromancia_v1_0": "nigromancia",
     "hechizos_de_chi": "chi",
@@ -194,6 +198,20 @@ def infer_nivel_rango(
     return "general"
 
 
+VERSION_RE = re.compile(r"(?:v|versi[oó_]?n[_ ]*)(\d+)[._](\d+)", re.IGNORECASE)
+
+
+def infer_version(doc_id: str, filename: str = "") -> str:
+    """Infer semantic version string (e.g. 'v2.0', 'v1.0') from filename or doc_id."""
+    for candidate in (filename, doc_id):
+        if not candidate:
+            continue
+        match = VERSION_RE.search(candidate)
+        if match:
+            return f"v{match.group(1)}.{match.group(2)}"
+    return "v1.0"
+
+
 def format_fuente(filename: str, section_or_row: str) -> str:
     """Build traceable source reference '{filename} :: {section_or_row}'."""
     clean_file = filename.strip()
@@ -208,8 +226,10 @@ def build_validated_payload(
     categoria: CategoriaDominio,
     nivel_rango: str,
     fuente: str,
+    version: str = "v1.0",
+    status: str = "oficial",
 ) -> ChunkPayload:
-    """Construct and validate a ChunkPayload against the 5-field metadata contract."""
+    """Construct and validate a ChunkPayload against the metadata contract."""
     resolved_categoria: CategoriaDominio = categoria if categoria in VALID_CATEGORIAS else "general"
     return ChunkPayload(
         doc_id=doc_id,
@@ -217,4 +237,6 @@ def build_validated_payload(
         categoria=resolved_categoria,
         nivel_rango=nivel_rango,
         fuente=fuente,
+        version=version,
+        status=status,  # type: ignore[arg-type]
     )

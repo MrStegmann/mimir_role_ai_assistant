@@ -1,0 +1,101 @@
+Nombre,Tipo,Tipo de hechizo,Efecto,Ranuras de hechizo,Maná,Acciones,Ataque Oportunidad,Canalizable,Turnos,Enfriamiento,Descripción
+Explosión de fuego,Conjuración,Truco,1d4 + Arcano,1,0,1,False,False,0,1,"Una pequeña chispa ardiente a un objetivo cercano. En golpe crítico, aplica Incendiado 1 turno."
+Agostar,Conjuración,Rápido,1d6 + Arcano,1,3,1,False,False,0,3,Un proyectil veloz de fuego puro que impacta al instante. Causa 50% extra de daño si el objetivo está Incendiado.
+Bola de fuego,Conjuración,Básico,1d8 + Arcano,2,5,2,True,True,4,5,Una bola de fuego ardiente. Aplica el estado Incendiado durante 4 turnos.
+Piroexplosión,Conjuración,Cataclismo,1d10 + Arcano,4,10,3,True,True,6,8,Una deflagración colosal. Empuja a los objetivos y aplica Incendiado durante 6 turnos.
+Aliento de llamas,Conjuración,Rápido,1d4 + Arcano,1,2,1,False,False,0,2,Soplas un pequeño cono de fuego de 2 metros que daña a enemigos agrupados.
+Ola explosiva,Conjuración,Rápido,1d6 + Arcano,2,3,1,False,False,0,3,Liberas una onda de calor a tu alrededor que daña a enemigos a corta distancia.
+Fogonazo,Conjuración,Potente,1d8 + Arcano,3,7,2,True,True,2,6,Creas una columna de fuego en un área objetivo de 5 metros.
+Meteoro,Conjuración,Cataclismo,1d10 + Arcano,4,10,3,True,True,3,8,Haces caer un meteorito llameante que aplasta a los enemigos y deja la zona ardiendo.
+Lanza de hielo,Conjuración,Truco,1d4 + Arcano,1,0,1,False,False,1,2,"Un fragmento de hielo que entumece al objetivo, reduciendo su velocidad a la mitad (Lentitud)."
+Rayo de escarcha,Conjuración,Rápido,1d6 + Arcano,1,3,1,False,False,1,3,Anula el Rango Efectivo de Acción del objetivo temporalmente.
+Descarga de escarcha,Conjuración,Básico,1d8 + Arcano,2,5,2,True,True,1,4,Un denso proyectil de hielo. Reduce en 1 las acciones del objetivo el próximo turno.
+Pica glacial,Conjuración,Potente,1d10 + Arcano,3,8,2,True,True,1,7,"Una gigantesca estalactita de hielo. Si el objetivo falla salvación, queda Congelado 1 turno."
+Orbe menor,Conjuración,Truco,1d4 + Arcano,1,0,1,False,False,0,1,Una pequeña esfera de escarcha que enfría el entorno a su paso.
+Nova de escarcha,Conjuración,Rápido,1d6 + Arcano,2,3,1,False,False,1,3,"Congela el suelo alrededor tuya, inmovilizando a enemigos a 3 metros durante 1 turno."
+Cono de frío,Conjuración,Básico,1d8 + Arcano,2,6,2,True,False,2,5,Un potente soplo helado en cono frontal que aplica daño y Lentitud.
+Ventisca,Conjuración,Cataclismo,1d10 + Arcano,4,10,3,True,True,3,8,"Invoca una feroz tormenta de hielo sobre un área grande, dañando y ralentizando progresivamente."
+Tromba arcana,Conjuración,Truco,1d4 + Arcano,1,0,1,False,False,0,1,Energía sin refinar que tiene un 25% de probabilidad de ignorar armadura mágica.
+Misiles arcanos,Conjuración,Rápido,1d6 + Arcano,1,3,1,False,True,0,3,Lanzas 3 proyectiles de energía que persiguen a sus objetivos infaliblemente.
+Golpe Arcano,Conjuración,Básico,1d8 + Arcano,2,5,1,False,False,0,4,Una onda inestable de fuerza simple y concentrada. Empuja violentamente al objetivo fuera de su Rango Efectivo.
+Tempestad Arcana,Conjuración,Potente,1d10 + Arcano,3,8,2,True,True,1,7,Un rayo cósmico masivo que interrumpe canalizaciones y aplica Silenciado.
+Chispa guiada,Conjuración,Truco,-,1,0,1,False,False,0,1,Creas una pequeña luz o entidad arcana inofensiva que te sigue o ilumina.
+Conjurar refrigerio,Conjuración,Truco,-,1,1,1,False,False,0,1,Conjuras agua y pan mágicos suficientes para revitalizar a tu grupo fuera de combate.
+Familiar arcano,Conjuración,Rápido,1 Espíritu,2,3,1,False,False,3,4,Invocas un pequeño espíritu arcano que puede lanzar Tromba arcana básica por ti.
+Invocar Elemental de Agua,Conjuración,Potente,1 Elemental,3,8,2,True,False,5,7,Invocas un poderoso Elemental de Agua que obedece tus órdenes en combate.
+Resguardo de fuego,Abjuración,Truco,1d4 + Arcano (Escudo),1,0,1,False,False,1,2,Otorga inmunidad al daño de fuego contra el primer ataque recibido este turno.
+Armadura de arrabio,Abjuración,Rápido,1d6 + Arcano (Escudo),1,3,1,False,False,2,3,Protege del fuego y devuelve automáticamente daño de fuego a cualquier atacante cuerpo a cuerpo.
+Barrera de llamas,Abjuración,Básico,1d8 + Arcano (Escudo),2,5,2,True,False,3,5,"Mientras esté activa, inflige daño de fuego a enemigos pegados a ti (1-2m)."
+Muro de llamas,Abjuración,Cataclismo,1d10 + Arcano (Escudo),4,10,3,True,True,3,8,Un inmenso escudo solar que anula por completo el daño físico y de fuego entrante.
+Resguardo de escarcha,Abjuración,Truco,1d4 + Arcano (Escudo),1,0,1,False,False,1,2,Otorga inmunidad al daño de frío contra el primer ataque recibido este turno.
+Armadura de escarcha,Abjuración,Rápido,1d6 + Arcano (Escudo),1,3,1,False,False,2,3,Aplica el estado Lentitud a cualquier atacante que te golpee cuerpo a cuerpo.
+Barrera de hielo,Abjuración,Básico,1d8 + Arcano (Escudo),2,6,2,True,False,3,5,Aplica el estado Entumecido (reduce acciones) a los enemigos pegados a ti.
+Muro de hielo,Abjuración,Cataclismo,1d10 + Arcano (Escudo),4,10,3,True,False,3,8,Bloque de hielo impenetrable que anula daño físico y de frío mientras dure.
+Resguardo arcano,Abjuración,Truco,1d4 + Arcano (Escudo),1,0,1,False,False,1,2,Otorga inmunidad al daño mágico/arcano contra el primer ataque en este turno.
+Armadura arcana,Abjuración,Rápido,1d6 + Arcano (Escudo),1,3,1,False,False,2,3,Empuja mágicamente 2 metros hacia atrás a quien te ataque cuerpo a cuerpo.
+Barrera arcana,Abjuración,Básico,1d8 + Arcano (Escudo),2,6,2,True,False,3,5,Aplica el estado Silenciado a los enemigos pegados a ti.
+Cúpula arcana,Abjuración,Cataclismo,1d10 + Arcano (Escudo),4,11,3,True,True,3,8,Un santuario de voluntad. Anula daño físico y mágico por completo.
+Atenuar magia,Abjuración,Truco,-,1,0,1,False,False,1,2,Reduce ligeramente los efectos mágicos beneficiosos o perjudiciales en el objetivo.
+Contrahechizo,Abjuración,Rápido,-,1,3,1,False,False,0,3,Interrumpe el lanzamiento de un hechizo enemigo si superas una tirada de intelecto.
+Robar hechizo,Abjuración,Básico,-,2,5,1,False,False,2,4,"Si superas una tirada de conocimiento arcano, disipas un efecto mágico positivo del enemigo y te lo aplicas a ti."
+Eliminar maldición,Abjuración,Rápido,-,1,3,1,False,False,0,3,Disipa inmediatamente los efectos nocivos mágicos severos o maldiciones de un objetivo aliado.
+Ojo mágico,Adivinación,Truco,-,1,0,1,False,False,1,2,Tus ojos brillan percibiendo auras mágicas cercanas si no están muy ocultas.
+Detectar magia,Adivinación,Truco,-,1,1,1,False,False,1,2,"Identificas la procedencia, poder y escuela de las auras mágicas presentes en una sala."
+Ver invisibilidad,Adivinación,Rápido,-,1,3,1,False,False,2,3,"Tus ojos pueden atravesar espectros ilusorios, revelando seres y objetos ocultos."
+Visión verdadera,Adivinación,Rápido,-,1,2,1,False,False,2,3,"Tu mente se abre a la realidad absoluta mediante un ritual adivinatorio, disipando ilusiones, revelando dobles y viendo a través de engaños perfectos."
+Leer magia,Adivinación,Truco,-,1,0,1,False,False,0,1,Permite descifrar runas mágicas básicas o escrituras arcanas simples sin activar sus trampas.
+Comprensión arcana,Adivinación,Truco,-,1,1,1,False,False,2,3,"Tu mente procesa mágicamente el lenguaje, permitiéndote entender y hablar cualquier idioma mundano o mágico."
+Identificar,Adivinación,Truco,-,1,2,1,False,False,0,2,"Revela inmediatamente las propiedades ocultas, el origen mágico y posibles maldiciones de un objeto tocado."
+Conocimiento de leyendas,Adivinación,Rápido,-,1,2,1,False,False,0,3,"Invoca el saber ancestral de las líneas ley en un ritual reflexivo. Revela la historia profunda y secretos olvidados de un objeto, lugar o persona vital."
+Mensaje arcano,Adivinación,Truco,-,1,0,1,False,False,0,1,Envías un susurro telepático unidireccional a una criatura visible a corta distancia.
+Leer la mente,Adivinación,Rápido,-,1,3,1,False,False,0,3,Detectas los pensamientos superficiales e intenciones inmediatas de un objetivo si no supera una tirada de voluntad.
+Clarividencia,Adivinación,Rápido,-,2,3,1,False,True,2,4,"Proyectas tu consciencia a un punto conocido o a través de los ojos de un aliado, viendo y escuchando lo que allí sucede."
+Escudriñamiento,Adivinación,Básico,-,2,4,1,False,True,3,5,Creas un sensor mágico indetectable que te permite observar a una criatura específica sin importar en qué parte del mundo se encuentre.
+Disfraz arcano,Ilusión,Truco,-,1,0,1,False,False,2,3,"Alteración óptica menor para cambiar los colores de tu ropa, tus rasgos faciales o la voz."
+Difuminar,Ilusión,Rápido,-,1,3,1,False,False,2,3,"Tu figura se vuelve borrosa y oscilante, dificultando que los enemigos acierten ataques contra ti."
+Invisibilidad,Ilusión,Rápido,-,2,4,1,False,False,2,4,Te desvaneces en el espectro visual. Cualquier acción hostil o mágica romperá el hechizo.
+Invisibilidad en masa,Ilusión,Básico,-,2,6,2,True,False,2,5,Oculta por completo a todos los aliados cercanos. Permite reposicionamientos o huidas perfectas.
+Imagen menor,Ilusión,Truco,-,1,0,1,False,False,0,1,"Creas una ilusión visual y estática de un objeto pequeño, sin sonido ni tacto, para engañar miradas fugaces."
+Reflejo exacto,Ilusión,Rápido,-,1,3,1,False,False,2,3,"Creas copias ilusorias de ti mismo que imitan tus movimientos, confundiendo a los enemigos a la hora de golpearte."
+Proyección astral,Ilusión,Rápido,-,2,4,1,False,True,2,4,Proyectas una copia intangible y móvil de ti mismo a gran distancia a la que puedes controlar y usar para hablar.
+Ejército de espejismos,Ilusión,Potente,-,3,8,2,True,False,3,7,"Creas docenas de dobles del grupo completo que se mueven de forma errática, sembrando el caos y absorbiendo ataques enemigos."
+Sonido fantasma,Ilusión,Truco,-,1,0,1,False,False,0,1,"Proyectas voces, pasos o ruidos ilusorios en un punto cercano para distraer guardias o atraer la atención."
+Miedo fantasmal,Ilusión,Rápido,-,1,3,1,False,False,1,3,"El objetivo visualiza su peor miedo. Si falla la salvación, debe huir despavorido de ti."
+Terreno ilusorio,Ilusión,Rápido,-,2,4,1,False,False,2,4,"Alteras la apariencia visual y sonora del terreno, ocultando trampas, fosos o pasadizos bajo falsos suelos y paredes."
+Prisión de la mente,Ilusión,Potente,1d10 + Arcano (Daño Arcano),3,8,2,True,True,2,6,El objetivo cree estar atrapado en una pesadilla tortuosa infinita. Sufre daño psicosomático y queda incapacitado si no descifra la ilusión.
+Fuego interno,Encantamiento,Truco,1d4 (Fuego),1,0,1,False,False,1,2,"Imbuyes al objetivo con una chispa de fuego, otorgándole resistencia al frío leve o añadiendo 1d4 de daño de fuego a su próximo ataque físico."
+Arma de llamas,Encantamiento,Rápido,1d6 (Fuego),1,3,1,False,False,2,3,Encantas el arma de un aliado. Sus ataques físicos infligen 1d6 de daño de fuego adicional durante la duración.
+Combustión,Encantamiento,Básico,Crítico,2,5,1,False,False,2,5,Enciendes el espíritu del objetivo. Garantiza que sus próximos hechizos o ataques sean golpes críticos y apliquen Incendiado.
+Ira vinculada,Encantamiento,Cataclismo,1d10 (Fuego),4,10,3,True,False,2,8,Encantas a todo el grupo con furia ardiente. Obtienen acciones extra y todos sus ataques explotan en daño de fuego en área.
+Marca de escarcha,Encantamiento,Truco,-,1,0,1,False,False,1,2,Encantas un objeto o arma para que esté helado al tacto. El próximo golpe con él reduce la velocidad del enemigo.
+Témpanos de hielo,Encantamiento,Truco,-,1,1,1,False,False,1,2,"Imbuyes tus piernas con energía gélida estabilizadora, permitiéndote moverte y lanzar hechizos simultáneamente sin penalización."
+Venas heladas,Encantamiento,Rápido,-,2,4,1,False,False,2,4,Acelera el flujo mágico congelando las distracciones mentales. Ignoras interrupciones al lanzar hechizos durante varios turnos.
+Aura de invierno,Encantamiento,Cataclismo,1d10 (Escudo),4,10,3,True,True,3,8,"Encantas tu propio cuerpo para irradiar un frío absoluto. Los aliados cercanos ganan armadura de escarcha, y los enemigos sufren Lentitud constante."
+Intelecto menor,Encantamiento,Truco,-,1,0,1,False,False,1,2,"Despiertas ligeramente la mente del objetivo, otorgándole ventaja en su próxima tirada de conocimiento o percepción."
+Intelecto arcano,Encantamiento,Rápido,-,1,3,1,False,False,2,3,"Infunde el cerebro del objetivo con energía arcana, dándole un bono a sus tiradas de intelecto y expandiendo su maná máximo temporalmente."
+Enfoque mágico,Encantamiento,Rápido,-,2,4,1,False,False,2,4,"Vinculas tu mente con la de un aliado. Cuando uno de los dos asesta un golpe crítico, el poder mágico del otro aumenta dramáticamente."
+Toque de los Magi,Encantamiento,Potente,Acumulador,3,8,2,True,False,2,6,Encantas maliciosamente a un enemigo. Acumula una porción de todo el daño que reciba y explota tras unos turnos infligiendo ese total como daño Arcano puro.
+Afiladura mágica,Encantamiento,Truco,1d4 (Físico extra),1,0,1,False,False,1,2,Encantas el filo de un arma. Su próximo golpe inflige un leve daño extra por corte perfecto.
+Arma rúnica,Encantamiento,Rápido,1d6 (Arcano),1,3,1,False,False,2,3,El arma cuerpo a cuerpo encantada ignora las armaduras mundanas y su daño se convierte en daño mágico Arcano puro.
+Armadura animada,Encantamiento,Básico,1d8 (Escudo pasivo),2,5,1,False,False,2,5,"Encantas la armadura de un aliado para que se mueva por sí sola, bloqueando automáticamente los impactos que el usuario no vería venir."
+Arma danzante,Encantamiento,Potente,1d10 (Arcano),3,8,2,True,False,3,6,"Encantas un arma para que flote y luche de forma independiente, atacando y flanqueando a los enemigos como si fuese un combatiente más."
+Maleficio menor,Encantamiento,Truco,-,1,0,1,False,False,1,2,"Cargas a un objetivo con mala suerte arcana, dándole desventaja en su próxima tirada de habilidad o ataque."
+Atadura de peso,Encantamiento,Rápido,-,1,3,1,False,False,2,3,Multiplicas el peso del equipamiento del objetivo. Se mueve a la mitad de su velocidad y no puede realizar evasiones rápidas.
+Silencio forzado,Encantamiento,Básico,-,2,5,1,False,False,2,4,"Sellas mágicamente los labios y la garganta del objetivo, incapacitándole por completo para hablar, gritar o lanzar hechizos verbales."
+Marca del paria,Encantamiento,Básico,-,2,5,2,True,False,2,5,Maldices al objetivo con una repulsión física. Cualquier aliado suyo que intente acercarse o sanarle será empujado violentamente por el aura de rechazo.
+Runa menor,Encantamiento,Truco,-,1,0,1,False,False,1,2,"Dibujas una runa lumínica en el suelo. Mientras estés sobre ella, tus ataques arcanos emiten más luz y causan un leve empuje al impactar."
+Runa de contención,Encantamiento,Rápido,-,1,3,1,False,False,1,3,"Encantas una zona pequeña en el suelo. El primer enemigo que la pise detona la trampa, quedando inmovilizado por energía arcana 1 turno."
+Runa de poder,Encantamiento,Básico,-,2,5,1,False,False,2,5,"Canalizas un poderoso glifo bajo tus pies (Rune of Power). Mientras permanezcas en su radio, el daño de todos tus hechizos aumenta drásticamente."
+Resonancia de líneas ley,Encantamiento,Cataclismo,-,4,11,3,True,True,3,8,Encantas un área enorme conectándola con las líneas ley. Tú y tus aliados dentro del área recuperáis maná en cada turno y vuestros hechizos no cuestan acciones adicionales.
+Caída lenta,Transmutación,Truco,-,1,0,1,False,False,1,2,"Alteras la gravedad sobre un aliado o tú mismo, reduciendo la velocidad de caída y previniendo el daño por impacto."
+Traslación,Transmutación,Rápido,-,1,3,1,False,False,0,3,Pliegas el espacio para teletransportarte instantáneamente 15 metros en la dirección hacia la que miras (Blink).
+Puerta dimensional,Transmutación,Rápido,-,2,4,1,False,False,0,4,Abres un agujero de gusano inestable que te teletransporta a ti y a un objetivo aliado voluntario hasta 50 metros.
+Portal,Transmutación,Básico,-,2,4,1,False,True,2,5,Creas un portal estable hacia una gran ciudad o lugar previamente marcado por ti en un ritual de viaje. Todo el grupo puede cruzarlo.
+Reflejos temporales,Transmutación,Truco,-,1,0,1,False,False,1,2,"Aceleras tus propios reflejos microsegundos hacia el futuro, previniendo o ignorando un ataque de oportunidad inminente."
+Ralentización,Transmutación,Rápido,-,1,3,1,False,False,2,3,Vuelves denso el flujo del tiempo alrededor del objetivo. Su velocidad de movimiento se reduce a la mitad y ataca último en su turno.
+Alterar tiempo,Transmutación,Básico,-,2,6,1,False,False,2,5,"Marcas tu línea temporal (salud y posición actuales). Tras unos turnos o si lo activas de nuevo, retrocedes el tiempo y vuelves a ese estado exacto."
+Distorsión temporal,Transmutación,Cataclismo,-,5,11,3,True,False,2,9,Rasgas el tejido del tiempo (Time Warp) acelerando a todo tu grupo. Ganan acciones extra y máxima velocidad de movimiento temporalmente.
+Prestidigitación material,Transmutación,Truco,-,1,0,1,False,False,0,1,Manipulas temporalmente la materia de un objeto pequeño no mágico (ej: volver líquida una cerradura o ablandar metal).
+Alterar tamaño,Transmutación,Rápido,-,1,3,1,False,False,2,3,"Transmutas la biología de un aliado o enemigo para hacerlo el doble o la mitad de su tamaño habitual, afectando a su daño físico."
+Polimorfia,Transmutación,Básico,-,2,5,1,False,False,2,4,Transformas por completo a un humanoide o bestia en una inofensiva oveja. Recibir cualquier tipo de daño revierte la transmutación.
+Polimorfia en masa,Transmutación,Potente,-,4,9,2,True,False,2,7,Una inmensa onda de energía transmutadora transforma en ovejas hasta a 5 enemigos en un radio de 10 metros.

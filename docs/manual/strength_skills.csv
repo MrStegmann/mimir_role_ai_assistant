@@ -1,0 +1,22 @@
+﻿Nombre,Descripción,Tipo,Coste de Acciones,Coste de Ranuras,Turnos de Efecto,Turnos de Enfriamiento (Cooldown)
+Bloquear y empuja,"Cuando te defiendes con éxito usando un escudo, puedes intentar derribar a tu objetivo.",Pasiva,0,1,0,3
+Bloqueo agresivo,"Cuando te defiendes con éxito usando un escudo, ganas ventaja en tu siguiente ataque.",Pasiva,0,1,0,3
+Carga barbárica,"Carga contra su objetivo dentro de 15 metros de distancia. Recibirá un dado de daño por parte de su objetivo. Sin embargo, derribará a su objetivo haciendo 1d6 de daño más su brutalidad.",Activa,1,1,0,3
+Contraataque rabioso,"Tras una defensa fallida y perder vida, puedes realizar un contraataque.
+
+Este contraataque debe suceder después de recibir daño y sigue las normas básicas de contraataque.
+
+Solo se puede usar tras recibir daño. Si en el siguiente turno, te defiendes exitosamente, esta habilidad no estará disponible.",Activa,1,1,0,4
+Contragolpe,"Cuando te defiendes, ya sea parando o bloqueando, pero fallas tu defensa, devuelves el golpe contra tu atacante acertando directamente.
+Esta habilidad debe usarse ANTES del turno defensivo.
+Contragolpe se consume siempre, tengas o no éxito en la defensa.",Activa,1,1,1,4
+Desmoralizar,"Desmoraliza a los enemigos cercanos a él, provocandoles desventaja en sus tiradas de ataque y defensa.
+
+Lanza un D20 + Fuerza + Brutalidad.
+Los enemigos lanzan un tirada de salvación D20 + Voluntad + Res. Pér. Control enfrentada.
+
+Si es crítico, los enemigos entran en pánico, haciendole imposible realizar cualquier acción, excepto la de huir, durante 4 turnos.",Activa,2,1,4,3
+Devastar,"Una vez cada tres turnos, si el objetivo te ha ganado en defensa, puedes ignorar su defensa y golpearle igualmente como si hubieras acertado.",Activa,1,1,0,3
+Furia,Entra en estado de furia que hace que sus ataques tengan ventaja sobre sus objetivos. Los enemigos dentro del rango efectivo de acción sufrirán desventaja contra el personaje.,Activa,1,1,3,4
+Indefensos,"Cada vez que un ataque acertado es absorbido por un escudo, la mitad del daño afectará directamente al objetivo como daño verdadero.",Pasiva,0,1,0,0
+Romper los huesos,"Realiza un golpe brutal sobre alguna extremidad con la intención de romper los huesos. Usará brutalidad para realizar esta acción y su objetivo usará su defensa para evitarlo. Si se logra, dependiendo de la extremidad afectada (piernas o manos), quedará Cojo o Manco.",Activa,1,1,0,4

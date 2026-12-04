@@ -48,8 +48,8 @@ ataque: 1d20 + Nigromántico (1d6 + 1)
     md_file = tmp_path / "guia_combate_test.md"
     md_file.write_text(md_content, encoding="utf-8")
 
-    # Even with a small max_chars, tables and fenced blocks MUST NOT be split
-    chunks = chunk_markdown_file(md_file, max_chars=120)
+    # When within max_chars, table and fenced block stay intact in single ChunkUnits
+    chunks = chunk_markdown_file(md_file, max_chars=450)
     assert len(chunks) >= 3
 
     # Verify table chunk is intact in a single ChunkUnit and retains parent heading hierarchy + semantic header
@@ -61,6 +61,7 @@ ataque: 1d20 + Nigromántico (1d6 + 1)
         f"Categoría: {table_chunk.payload.categoria}"
     )
     assert f"Nivel/Rango: {table_chunk.payload.nivel_rango}]" in table_chunk.text
+    assert "Guía de Combate > 1. Distancias > Tabla de Alcances" in table_chunk.payload.fuente
     assert "Guía de Combate > 1. Distancias > Tabla de Alcances" in table_chunk.text
     assert "| Rifle | 50m | Francotirador |" in table_chunk.text
 
@@ -69,6 +70,37 @@ ataque: 1d20 + Nigromántico (1d6 + 1)
     assert len(fence_chunks) == 1
     assert "ataque: 1d20 + Nigromántico (1d6 + 1)" in fence_chunks[0].text
     assert "Guía de Combate > 2. Bloques de Estadísticas" in fence_chunks[0].text
+
+
+def test_markdown_oversized_table_splits_with_repeated_headers_and_full_heading_fuente(tmp_path: Path) -> None:
+    rows = "\n".join(
+        f"| Arma {i} | {10 + i}m | Descripción detallada del arma táctica número {i} |"
+        for i in range(1, 20)
+    )
+    md_content = f"""# Guía de Combate
+
+## 1. Equipo
+
+### Balance v1.0
+
+| Arma | Alcance | Notas |
+| :--- | :---: | :--- |
+{rows}
+"""
+    md_file = tmp_path / "guia_combate_tabla_grande.md"
+    md_file.write_text(md_content, encoding="utf-8")
+
+    chunks = chunk_markdown_file(md_file, max_chars=450)
+    assert len(chunks) >= 3
+    for idx, chunk in enumerate(chunks, start=1):
+        assert "| Arma | Alcance | Notas |" in chunk.text
+        assert "| :--- | :---: | :--- |" in chunk.text
+        assert (
+            f"guia_combate_tabla_grande.md :: Guía de Combate > 1. Equipo > Balance v1.0 (Parte {idx}/{len(chunks)})"
+            == chunk.payload.fuente
+        )
+    assert any("| Arma 1 |" in c.text for c in chunks)
+    assert any("| Arma 19 |" in c.text for c in chunks)
 
 
 def test_markdown_oversized_prose_splits_on_paragraph_boundaries(tmp_path: Path) -> None:

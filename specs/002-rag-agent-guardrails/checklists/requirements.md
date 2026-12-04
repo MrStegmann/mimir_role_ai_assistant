@@ -1,8 +1,9 @@
-# Specification Quality Checklist: Agente Conversacional con Guardrails Anti-Alucinación y Creación Guiada de Personajes
+# Specification Quality Checklist: Agente Conversacional con Guardrails Anti-Alucinación, RAG para Ollama y Creación Guiada de Personajes
 
 **Purpose**: Validate specification completeness and quality before proceeding to planning  
 **Created**: 2026-11-27  
-**Feature**: [spec.md](file:///d:/Github/DMAI/specs/002-rag-agent-guardrails/spec.md)
+**Updated**: 2026-12-02  
+**Feature**: [spec.md](file:///c:/Users/pjste/Documents/GitHub/dm_ai_assistant/specs/002-rag-agent-guardrails/spec.md)
 
 ## Content Quality
 
@@ -31,5 +32,9 @@
 
 ## Notes
 
-- Validation completed against `docs/scrum/sprint-2/TODO` (HU-2.1 to HU-2.4 and T-2.1.1 to T-2.4.2) and `.specify/memory/constitution.md` (v2.0.0: modelo ultraligero fijo `Qwen/Qwen2.5-0.5B-Instruct`, MongoDB y Qdrant siempre por URI, sin TinyDB, cero datos sensibles).
-- All checklist items passed; specification is ready for `/speckit-converge` or `/speckit-implement`.
+- Updated on 2026-12-02 to align with `.specify/memory/constitution.md` (v3.0.0) and user requirements:
+  - RAG (Qdrant + MongoDB) and anti-hallucination guardrails made accessible for the local **Ollama** LLM (configured via environment variables without hardcoded values).
+  - Greetings are always answered naturally by the Ollama LLM (superseding the previous rigid fixed-template rule for greetings).
+  - Strict domain boundary restricted exclusively to information stored in **Qdrant** and **MongoDB**.
+  - Strict zero-gap-filling rule: the LLM must synthesize responses solely from retrieved information and explicitly state that it does not have the information whenever any detail is missing.
+- All checklist items passed; specification is ready for `/speckit-plan` (to update `plan.md`, `contracts/`, and `tasks.md` in `specs/002-rag-agent-guardrails`) or `/speckit-clarify`.

@@ -118,6 +118,8 @@ class HybridRetriever:
                 categoria=raw_payload["categoria"],
                 nivel_rango=str(raw_payload["nivel_rango"]),
                 fuente=str(raw_payload["fuente"]),
+                version=str(raw_payload.get("version") or "v1.0"),
+                status=raw_payload.get("status") or "oficial",
             )
             results.append(
                 SearchResult(

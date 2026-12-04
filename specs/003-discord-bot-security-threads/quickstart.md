@@ -1,37 +1,40 @@
-# Quickstart & Validation Guide: Bot de Discord, Seguridad y Gestión de Hilos Privados
+# Quickstart & Validation Guide: Bot de Discord, Seguridad, Hilos Privados y Consumo Directo de Ollama
 
 **Feature**: `003-discord-bot-security-threads`  
-**Date**: 2026-11-27
+**Date**: 2026-12-02  
+**References**: [spec.md](spec.md) | [data-model.md](data-model.md) | [contracts/discord-bot-contracts.md](contracts/discord-bot-contracts.md)
 
 ## 1. Prerrequisitos
 
-1. **Servicios base disponibles**: Instancias de **Qdrant** y **MongoDB** accesibles por URI (`QDRANT_URI` y `MONGO_URI`) y servicio `api-agent` en ejecución.
-2. **Aplicación de Discord configurada en Discord Developer Portal**:
-   - Bot creado y token generado (`DISCORD_TOKEN`).
-   - **Privileged Gateway Intents** habilitados:
+1. **Ollama local en ejecución en este mismo equipo**:
+   - Servicio de Ollama arrancado y accesible en la dirección que definirás en `OLLAMA_BASE_URL` dentro de `.env`.
+   - Modelo elegido en `OLLAMA_MODEL` descargado y disponible localmente en Ollama (verificable con `ollama list`).
+2. **MongoDB accesible por URI**:
+   - Instancia de MongoDB alcanzable mediante `MONGO_URI` y base de datos `MONGODB_DB` para persistir `discord_threads` y `discord_session_history` (ver [data-model.md](data-model.md)).
+   - *Nota*: `discord-bot` ya **no** requiere que `api-agent` ni Qdrant estén en ejecución para responder en Discord.
+3. **Aplicación de Discord configurada en Discord Developer Portal**:
+   - Bot creado con token (`DISCORD_TOKEN`) y **Privileged Gateway Intents** habilitados:
      - `SERVER MEMBERS INTENT` (`GUILD_MEMBERS`)
      - `MESSAGE CONTENT INTENT` (`MESSAGE_CONTENT`)
-   - Bot invitado al servidor (`GUILD_ID`) con permisos:
-     - `Send Messages`
-     - `Send Messages in Threads`
-     - `Create Private Threads`
-     - `Read Message History`
-     - `Use Application Commands` (`applications.commands` scope)
-3. **Permisos del canal especializado (`SPECIALIZED_CHANNEL_ID`) en Discord**:
-   - Denegar explícitamente el permiso **`Manage Threads`** (`Gestionar hilos`) para `@everyone` y para el rol `PLAYER_ROLE_ID` en el canal especializado. Esto impide que los jugadores vean o entren en hilos privados de otros jugadores.
+   - Bot invitado al servidor (`GUILD_ID`) con permisos: `Send Messages`, `Send Messages in Threads`, `Create Private Threads`, `Read Message History` y `Use Application Commands` (`applications.commands`).
+4. **Permisos del canal especializado (`SPECIALIZED_CHANNEL_ID`)**:
+   - Denegar explícitamente **`Manage Threads`** (`Gestionar hilos`) para `@everyone` y para `PLAYER_ROLE_ID` en el canal especializado (FR-009).
    - Permitir `Use Application Commands` y `Send Messages in Threads` para `PLAYER_ROLE_ID`.
 
-## 2. Configuración de Entorno (Sin Datos Sensibles Expuestos)
+## 2. Configuración de Entorno (`.env`, Cero Hardcoding)
 
-Completar en el archivo local `.env` (ignorado por control de versiones, basado en `.env.example`) los siguientes parámetros con valores propios del entorno sin incluirlos nunca en documentación ni reportes:
+Definir exclusivamente en el archivo local `.env` (ignorado por Git, tomando como referencia las claves de `.env.example` sin exponer valores reales en documentación ni código):
 
-- `DISCORD_TOKEN` (token secreto del bot)
-- `GUILD_ID`, `PLAYER_ROLE_ID`, `SPECIALIZED_CHANNEL_ID` (enteros positivos de Discord)
-- `MONGO_URI` y `MONGODB_DB` (conexión por URI a MongoDB para `discord_threads`)
-- `AGENT_API_URL` (p. ej. `http://api-agent:8000` en Docker Compose o `http://localhost:8000` en local)
-- `AGENT_API_TIMEOUT_SECONDS` (p. ej. `120.0`) y `DISCORD_MAX_MESSAGE_LEN` (`2000`)
+- **Obligatorias de Ollama (sin valores por defecto en el codebase)**:
+  - `OLLAMA_BASE_URL` — URL base HTTP/HTTPS de tu instancia local de Ollama.
+  - `OLLAMA_MODEL` — nombre exacto del modelo disponible en Ollama.
+- **Opcionales de ajuste de Ollama y sesión**:
+  - `OLLAMA_TIMEOUT_SECONDS` — tiempo máximo de espera HTTP por consulta (`> 0`).
+  - `SESSION_HISTORY_WINDOW` — cantidad de mensajes recientes enviados por sesión (`1..100`).
+- **Obligatorias de Discord y MongoDB**:
+  - `DISCORD_TOKEN`, `GUILD_ID`, `PLAYER_ROLE_ID`, `SPECIALIZED_CHANNEL_ID`, `DISCORD_MAX_MESSAGE_LEN`, `MONGO_URI`, `MONGODB_DB` (y `USER_COOLDOWN_SECONDS` opcional).
 
-## 3. Ejecución de Pruebas Automatizadas (Sin conexión a Discord ni MongoDB real)
+## 3. Validación Automatizada (Sin Credenciales ni Servicios Externos Reales)
 
 Desde `discord/`:
 
@@ -40,26 +43,42 @@ uv sync --group dev
 uv run pytest
 ```
 
-**Resultado esperado**: Todas las pruebas unitarias y asíncronas (`auth`, `splitter`, `thread_store`, `agent_client`, `session_queue` y handlers simulados) pasan sin necesidad de credenciales reales de Discord ni de MongoDB.
+**Resultado esperado**:
+- Pasan todas las pruebas unitarias e integración (`test_config`, `test_auth`, `test_splitter`, `test_session_queue`, `test_rate_limiter`, `test_ollama_client`, `test_history_store`, `test_thread_store`, `test_bot_handlers`).
+- `test_config` verifica que la ausencia o valor vacío de `OLLAMA_BASE_URL` u `OLLAMA_MODEL` provoca `ValidationError` inmediato y que no existen valores hardcodeados ni defaults en `discord/src/` (SC-007).
 
-## 4. Validación End-to-End en Discord
+## 4. Arranque Local del Bot contra Ollama
+
+Desde `discord/` (con `.env` configurado en la raíz del repositorio y Ollama activo en el equipo):
+
+```powershell
+uv run python -m dmai_discord.main
+```
+
+**Verificación de arranque fail-fast (SC-007)**:
+1. Ocultar temporalmente `OLLAMA_BASE_URL` o `OLLAMA_MODEL` en el entorno y ejecutar el comando anterior.
+   - **Esperado**: El proceso termina inmediatamente con error explícito de validación de Pydantic antes de conectarse a Discord.
+2. Restaurar ambas variables en `.env` y ejecutar de nuevo.
+   - **Esperado**: Los logs muestran la sincronización de `/asistente` en `GUILD_ID` y la conexión exitosa a Discord Gateway.
+
+## 5. Validación End-to-End en Discord
 
 ### Escenario A: Guardia de Seguridad en DM (US1 / SC-001)
-1. Un usuario **sin** `PLAYER_ROLE_ID` (o fuera de `GUILD_ID`) envía un DM al bot.
-   - **Esperado**: El bot responde con acceso denegado genérico y los logs de `api-agent` **no** muestran ninguna petición `POST /agent/query`.
-2. Un usuario **con** `PLAYER_ROLE_ID` envía un DM al bot.
-   - **Esperado**: Aparece *"escribiendo..."* y recibe la respuesta de `api-agent` bajo `session_key = discord:dm:<user_id>`.
+1. Un usuario sin `PLAYER_ROLE_ID` (o fuera de `GUILD_ID`) envía un DM al bot.
+   - **Esperado**: Recibe aviso genérico de acceso denegado; los logs de Ollama no registran ninguna petición `/api/chat`.
+2. Un jugador con `PLAYER_ROLE_ID` envía un DM al bot.
+   - **Esperado**: Discord muestra *"escribiendo..."* y devuelve la respuesta generada por el modelo configurado en `OLLAMA_MODEL` bajo `session_key = discord:dm:<user_id>` (US3 / SC-006).
 
-### Escenario B: Comando `/asistente` e Hilos Privados (US2 / SC-002, SC-003)
+### Escenario B: `/asistente`, Hilos Privados e Historial Aislado (US2, US3 / SC-002, SC-003, SC-006)
 1. En `SPECIALIZED_CHANNEL_ID`, un jugador con `PLAYER_ROLE_ID` ejecuta `/asistente`.
-   - **Esperado**: En `< 3s`, se crea un hilo privado no invitable, el jugador recibe confirmación efímera y mensaje de bienvenida en el hilo, y se registra el documento en la colección `discord_threads` de MongoDB vía `MONGO_URI`.
-2. Un usuario sin `PLAYER_ROLE_ID` o en otro canal ejecuta `/asistente`.
-   - **Esperado**: Recibe rechazo efímero y no se crea ningún hilo.
-3. Otro usuario (p. ej. moderador) escribe dentro del hilo privado del jugador.
-   - **Esperado**: El bot ignora el mensaje sin responder ni llamar a `api-agent`.
+   - **Esperado**: En `< 3s` se crea un hilo privado no invitable, se registra en `discord_threads` vía `MONGO_URI`, aparece el mensaje de bienvenida y el jugador recibe confirmación efímera.
+2. El jugador envía dos mensajes consecutivos en el hilo (el segundo haciendo referencia al primero) y luego abre un segundo hilo con `/asistente` haciendo una pregunta sobre el primero.
+   - **Esperado**: El primer hilo mantiene continuidad conversacional mediante `discord_session_history`; el segundo hilo responde sin mezclar el historial del primero.
+3. Otro usuario escribe dentro del hilo privado registrado.
+   - **Esperado**: El bot ignora el mensaje silenciosamente sin llamar a Ollama ni alterar `discord_session_history`.
 
-### Escenario C: Typing, Errores y Respuestas Largas (US3, US4 / SC-004, SC-005)
-1. El jugador envía una consulta que dispara una respuesta de `> 2000` caracteres con bloques ` ``` `.
-   - **Esperado**: Discord muestra *"escribiendo..."* durante la inferencia y entrega múltiples mensajes consecutivos de `<= 2000` caracteres con bloques de código correctamente cerrados y reabiertos.
-2. Con `api-agent` detenido o simulando timeout, el jugador envía una consulta.
-   - **Esperado**: El bot envía un aviso amigable de error temporal; al reactivar `api-agent`, la siguiente consulta en el mismo hilo funciona sin reiniciar el bot.
+### Escenario C: Errores de Ollama y División de Respuestas Largas (US4, US5 / SC-004, SC-005)
+1. Detener temporalmente el servicio local de Ollama (o provocar un timeout corto en `OLLAMA_TIMEOUT_SECONDS`) y enviar un mensaje en un hilo autorizado.
+   - **Esperado**: El bot responde con un aviso amigable sin exponer detalles internos; al reactivar Ollama, la siguiente consulta en el mismo hilo funciona normalmente sin reiniciar el bot.
+2. Solicitar una respuesta extensa (`> 2000` caracteres) con listas y bloques ` ``` `.
+   - **Esperado**: Discord muestra *"escribiendo..."* durante la generación y entrega mensajes secuenciales de `<= 2000` caracteres con bloques de código correctamente cerrados y reabiertos (ver contratos en [contracts/discord-bot-contracts.md](contracts/discord-bot-contracts.md)).

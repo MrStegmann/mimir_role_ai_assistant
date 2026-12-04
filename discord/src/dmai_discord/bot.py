@@ -380,7 +380,6 @@ class DMAIDiscordBot(commands.Bot):
                 limit=self.settings.session_history_window,
             )
 
-            guarded_sources: list[str] = []
             try:
                 async with channel.typing():
                     context_api_url = getattr(self.settings, "rag_context_api_url", None)
@@ -435,7 +434,6 @@ class DMAIDiscordBot(commands.Bot):
                                 await channel.send(chunk)
                             return
 
-                        guarded_sources = list(guarded.sources or [])
                         ollama_response = await self.ollama_client.chat(
                             session_key=session_key,
                             user_message=guarded.user_prompt or query_text,
@@ -466,6 +464,8 @@ class DMAIDiscordBot(commands.Bot):
                 return
 
             response_text = (ollama_response.message.content or "").strip()
+            if "Fuentes del manual:" in response_text:
+                response_text = response_text.split("Fuentes del manual:", 1)[0].rstrip()
             if not response_text:
                 logger.warning(
                     f"Respuesta vacía tras consulta a Ollama "
@@ -473,19 +473,6 @@ class DMAIDiscordBot(commands.Bot):
                 )
                 await channel.send(OllamaEmptyResponseError().user_message)
                 return
-
-            if guarded_sources:
-                unique_sources: list[str] = []
-                for src in guarded_sources:
-                    cleaned_src = src.strip()
-                    if cleaned_src and cleaned_src not in unique_sources:
-                        unique_sources.append(cleaned_src)
-                if unique_sources:
-                    if "Fuentes del manual:" in response_text:
-                        idx = response_text.find("Fuentes del manual:")
-                        response_text = response_text[:idx].rstrip()
-                    sources_lines = "\n".join(f"- {src}" for src in unique_sources)
-                    response_text = f"{response_text}\n\nFuentes del manual:\n{sources_lines}"
 
             try:
                 await self.history_store.append_exchange(

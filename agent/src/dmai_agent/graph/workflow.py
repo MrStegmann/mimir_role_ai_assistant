@@ -27,7 +27,6 @@ from dmai_agent.graph.prompts import (
     build_mixed_greeting_out_of_domain_response,
     build_query_rewriter_prompt,
     build_user_context_prompt,
-    ensure_sources_appended,
     extract_unique_sources,
 )
 from dmai_agent.graph.state import AgentGraphState
@@ -624,10 +623,7 @@ class AgentWorkflow:
                 generation_ms=generation_ms,
             )
             timeout_sources = extract_unique_sources(prompt_docs[:2])
-            fallback_body = ensure_sources_appended(
-                self._build_timeout_fallback(prompt_docs),
-                timeout_sources,
-            )
+            fallback_body = self._build_timeout_fallback(prompt_docs)
             return {
                 "decision": "llm_timeout_fallback",
                 "response": fallback_body,
@@ -645,21 +641,25 @@ class AgentWorkflow:
                 "generation_ms": generation_ms,
             }
 
+        cleaned_llm_output = raw_llm_output.strip()
+        if "Fuentes del manual:" in cleaned_llm_output:
+            cleaned_llm_output = cleaned_llm_output.split("Fuentes del manual:", 1)[0].rstrip()
+
         if intent == "character_creation" and current_sheet is not None:
             sheet_block = format_character_sheet_summary(current_sheet)
             if sheet_consultation_notes:
                 notes_block = "### Conexión con tu Ficha Activa\n" + "\n".join(
                     f"- {note}" for note in sheet_consultation_notes
                 )
-                combined_output = f"{raw_llm_output.strip()}\n\n{notes_block}\n\n{sheet_block}"
+                combined_output = f"{cleaned_llm_output}\n\n{notes_block}\n\n{sheet_block}"
             else:
-                combined_output = f"{raw_llm_output.strip()}\n\n{sheet_block}"
+                combined_output = f"{cleaned_llm_output}\n\n{sheet_block}"
             next_step = compute_next_suggested_step(current_sheet)
         else:
-            combined_output = raw_llm_output.strip()
+            combined_output = cleaned_llm_output
             next_step = compute_next_suggested_step(current_sheet) if current_sheet is not None else None
 
-        final_response = ensure_sources_appended(combined_output, prompt_sources)
+        final_response = combined_output
 
         return {
             "decision": "llm_generated",

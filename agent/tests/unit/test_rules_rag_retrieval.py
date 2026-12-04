@@ -134,6 +134,17 @@ async def test_invalid_payload_and_empty_text_are_discarded() -> None:
     assert evidence_gate(bundle) is True
 
 
+@pytest.mark.parametrize("score", [0.0, -0.1, 1.1, float("nan"), float("inf")])
+async def test_invalid_scores_outside_strict_open_closed_interval_are_discarded(
+    score: float,
+) -> None:
+    retriever = _StaticRetriever([make_result("bad", score), make_result("ok", 0.9)])
+    bundle, _ = await retrieve_and_merge(
+        retriever, ["iniciativa"], threshold=0.0, per_query_k=5, total_k=6
+    )
+    assert [item.chunk_id for item in bundle.items] == ["ok"]
+
+
 async def test_qdrant_error_maps_to_fr020_not_no_data() -> None:
     with pytest.raises(RulesRAGUnavailableError) as exc_info:
         await retrieve_and_merge(

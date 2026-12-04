@@ -11,10 +11,11 @@ from dmai_agent.graph.rules_rag import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     OUT_OF_DOMAIN_MESSAGE,
     TEMPORARY_UNAVAILABLE_MESSAGE,
+    RulesRAGResult,
     RulesRAGSubgraph,
     build_rules_rag_subgraph,
 )
-from dmai_agent.graph.rules_rag.schemas import CleanTurn
+from dmai_agent.graph.rules_rag.schemas import CleanTurn, MAX_STATE_QUERY_CHARS
 from dmai_agent.rag.schemas import ChunkPayload, SearchResult
 from tests.conftest import FakeHybridRetriever, ScriptedLLMClient
 
@@ -98,6 +99,8 @@ async def test_verified_flow_returns_generated_answer_with_sources() -> None:
     assert result["attempts"] == 1
     assert result["max_score"] == 0.92
     assert result["evidence_count"] == 2
+    assert set(result) == set(RulesRAGResult.model_fields)
+    RulesRAGResult.model_validate(result)
     assert len(retriever.calls) == 1
     assert len(llm.calls) == 2  # generation + fidelity only (no history rewrite)
 
@@ -198,7 +201,7 @@ async def test_generation_and_fidelity_never_see_history() -> None:
     assert generation_calls and fidelity_calls
     for call in generation_calls + fidelity_calls:
         assert "MARCADOR_HISTORIAL" not in call["user_prompt"]
-    assert result["used_history_for_rewrite"] is True
+    assert set(result) == set(RulesRAGResult.model_fields)
 
 
 async def test_invalid_fidelity_output_maps_to_temporary_unavailable() -> None:
@@ -283,3 +286,126 @@ async def test_concurrent_sessions_are_isolated() -> None:
     assert "cordura" in second["response"].lower()
     assert first["session_key"] == "discord:thread:a"
     assert second["session_key"] == "discord:dm:b"
+
+
+async def test_result_is_strict_rules_rag_contract_without_internal_state() -> None:
+    responder = Responder(
+        drafts=["La iniciativa se determina con 1d10 más Agilidad."],
+        verdicts=[True],
+    )
+    subgraph, _retriever, _llm = build_subgraph(
+        responder, [make_result("combate-1", 0.9)]
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:contract", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert set(result) == set(RulesRAGResult.model_fields)
+    assert "evidence" not in result
+    assert "fidelity" not in result
+    assert "history" not in result
+    RulesRAGResult.model_validate(result)
+
+
+@pytest.mark.parametrize(
+    "bad_state",
+    [
+        {"session_key": "not-a-session", "query": "¿Qué es el karma?"},
+        {"session_key": "discord:thread:1", "query": "   "},
+        {
+            "session_key": "discord:thread:1",
+            "query": "x" * (MAX_STATE_QUERY_CHARS + 1),
+        },
+    ],
+)
+async def test_invalid_input_fails_closed_without_leaking_or_invoking(
+    bad_state: dict[str, str],
+) -> None:
+    subgraph, retriever, llm = build_subgraph(
+        Responder(drafts=["no"], verdicts=[True]), [make_result("x", 0.9)]
+    )
+    result = await subgraph.ainvoke(bad_state)
+
+    assert result["decision"] == "temporary_unavailable"
+    assert result["response"] == TEMPORARY_UNAVAILABLE_MESSAGE
+    assert result["error_code"] == "invalid_input"
+    assert result["sources"] == []
+    assert retriever.calls == []
+    assert llm.calls == []
+
+
+async def test_long_history_is_truncated_and_projected_without_sources() -> None:
+    responder = Responder(
+        drafts=["La iniciativa se determina con 1d10 más Agilidad."],
+        verdicts=[True],
+    )
+    subgraph, _retriever, llm = build_subgraph(
+        responder, [make_result("combate-1", 0.9)]
+    )
+
+    class TurnLike:
+        def __init__(self, role: str, content: str) -> None:
+            self.role = role
+            self.content = content
+            self.sources = ["secreto.md :: no-debe-filtrarse"]
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:long-history",
+            "query": "¿Y cómo se tira la iniciativa?",
+            "history": [
+                TurnLike("user", "x" * 5000),
+                TurnLike("assistant", "y" * 5000),
+            ],
+        }
+    )
+
+    assert result["decision"] == "llm_generated"
+    assert all("secreto.md" not in call["user_prompt"] for call in llm.calls)
+    assert all(len(call["user_prompt"]) < 12000 for call in llm.calls)
+
+
+async def test_logs_measured_queue_wait_and_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dmai_agent.graph.rules_rag.subgraph as subgraph_module
+    from dmai_agent.concurrency.inference_gate import InferenceGate
+    from tests.conftest import DeterministicFakeLLMClient
+
+    class CaptureLogger:
+        def __init__(self) -> None:
+            self.records: list[dict[str, object]] = []
+
+        def bind(self, **kwargs: object) -> "CaptureLogger":
+            self.records.append(dict(kwargs))
+            return self
+
+        def info(self, _message: str) -> None:
+            return None
+
+        def warning(self, _message: str) -> None:
+            return None
+
+    capture = CaptureLogger()
+    monkeypatch.setattr(subgraph_module, "logger", capture)
+
+    gate = InferenceGate(max_concurrency=1, queue_timeout_seconds=5.0)
+    subgraph = build_rules_rag_subgraph(
+        llm_client=DeterministicFakeLLMClient(delay_seconds=0.05),
+        retriever=FakeHybridRetriever(results=[make_result("combate-1", 0.9)]),
+        inference_gate=gate,
+    )
+    await asyncio.gather(
+        subgraph.ainvoke(
+            {"session_key": "discord:thread:t1", "query": "¿Qué es el karma?"}
+        ),
+        subgraph.ainvoke(
+            {"session_key": "discord:thread:t2", "query": "¿Qué es la cordura?"}
+        ),
+    )
+
+    records = [record for record in capture.records if "latency_ms" in record]
+    assert len(records) == 2
+    assert max(float(record["queue_wait_ms"]) for record in records) > 0.0
+    assert all(float(record["generation_ms"]) > 0.0 for record in records)
+    assert all(
+        float(record["generation_ms"]) < float(record["latency_ms"]) for record in records
+    )

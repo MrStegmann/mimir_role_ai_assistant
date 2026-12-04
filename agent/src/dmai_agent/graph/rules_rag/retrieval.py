@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any, Sequence
 
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
@@ -18,7 +19,13 @@ def _valid_result(item: Any, threshold: float) -> bool:
         return False
     if not isinstance(item.text, str) or not item.text.strip():
         return False
-    if float(item.score) < float(threshold):
+    try:
+        score = float(item.score)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(score) or score <= 0.0 or score > 1.0:
+        return False
+    if score < float(threshold):
         return False
     payload = item.payload
     if (

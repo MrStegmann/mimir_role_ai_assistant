@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Sequence
 
-from dmai_agent.concurrency.inference_gate import InferenceBusyError, InferenceGate
+from dmai_agent.concurrency.inference_gate import (
+    InferenceBusyError,
+    InferenceGate,
+    timed_inference_slot,
+)
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.prompts import (
     GENERATION_SYSTEM_PROMPT,
@@ -42,12 +46,7 @@ async def _invoke(
     timeout_seconds: float,
 ) -> str:
     async def _call() -> str:
-        if inference_gate is None:
-            return await llm_client.generate(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-            )
-        async with inference_gate.slot():
+        async with timed_inference_slot(inference_gate):
             return await llm_client.generate(
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,

@@ -41,11 +41,19 @@ DOMAIN_TOPIC_HINTS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+CONVERSATIONAL_DEPENDENCY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(eso|esa|este|esta|esto|ellos|ellas|aquel|aquella|mismo|misma|"
+        r"alli|ahi|anterior|dicho|dicha)\b"
+    ),
+    re.compile(r"^[¿¡\s]*(y|pero|entonces|ademas|tambien)\b"),
+)
+
 
 class RulesDomainFilter:
     """Pure, sub-5ms deterministic classifier; never invokes an LLM or Qdrant."""
 
-    def classify(self, query: str) -> DomainDecision:
+    def classify(self, query: str, *, has_history: bool = False) -> DomainDecision:
         raw = (query or "").strip()
         if not raw:
             return DomainDecision(
@@ -98,16 +106,27 @@ class RulesDomainFilter:
             )
 
         if not DOMAIN_TOPIC_HINTS[0].search(norm):
-            # A non-empty query without any rules/lore hint is still accepted structurally:
-            # the mandatory evidence gate prevents generation without retrieved manual chunks.
-            return DomainDecision(
-                accepted=True,
-                reason_code="accepted_rules_query",
-                rationale=(
-                    "Consulta admitida estructuralmente; la evidencia recuperada decidirá "
-                    "si puede responderse."
-                ),
-                rejected_terms=[],
+            if has_history and any(
+                pattern.search(norm) for pattern in CONVERSATIONAL_DEPENDENCY_PATTERNS
+            ):
+                # FR-006: an elliptical follow-up depends on the previous clean turn.
+                # The evidence gate still prevents any answer without manual support.
+                return DomainDecision(
+                    accepted=True,
+                    reason_code="accepted_rules_query",
+                    rationale=(
+                        "Consulta de seguimiento dependiente del historial reciente; "
+                        "la evidencia recuperada decidirá si puede responderse."
+                    ),
+                    rejected_terms=[],
+                )
+            # FR-002/US2: a non-empty query with no rules/lore signal at all is a
+            # general/foreign request. Reject it before retrieval so it maps to FR-003,
+            # not to the FR-017 "no evidence in the manual" cutoff.
+            return self._reject(
+                "out_of_domain_general",
+                "La consulta es general o ajena y no contiene indicios de reglas o lore del manual.",
+                [],
             )
 
         return DomainDecision(

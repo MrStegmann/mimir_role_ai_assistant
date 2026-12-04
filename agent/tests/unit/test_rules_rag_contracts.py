@@ -131,6 +131,39 @@ def test_evidence_bundle_rejects_below_threshold_and_excess_items() -> None:
         )
 
 
+@pytest.mark.parametrize("score", [0.0, -0.1, 1.1, float("nan"), float("inf")])
+def test_evidence_bundle_rejects_scores_outside_strict_open_closed_interval(
+    score: float,
+) -> None:
+    with pytest.raises(ValidationError):
+        EvidenceBundle(
+            items=[_result("a", score)],
+            per_query_k=5,
+            total_k=6,
+            threshold=0.0,
+            queries_used=["q"],
+        )
+
+
+def test_evidence_bundle_rejects_unsorted_or_duplicate_items() -> None:
+    with pytest.raises(ValidationError):
+        EvidenceBundle(
+            items=[_result("a", 0.5), _result("b", 0.9)],
+            per_query_k=5,
+            total_k=6,
+            threshold=0.48,
+            queries_used=["q"],
+        )
+    with pytest.raises(ValidationError):
+        EvidenceBundle(
+            items=[_result("same", 0.9), _result("same", 0.8)],
+            per_query_k=5,
+            total_k=6,
+            threshold=0.48,
+            queries_used=["q"],
+        )
+
+
 def test_fidelity_verdict_consistency_is_fail_closed() -> None:
     claim = UnsupportedClaim(claim="Cuesta 3 puntos de maná.", reason="No consta en la evidencia.")
     rejected = FidelityVerdict(supported=False, unsupported_claims=[claim])

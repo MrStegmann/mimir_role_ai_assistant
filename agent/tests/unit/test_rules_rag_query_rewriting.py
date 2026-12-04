@@ -124,8 +124,23 @@ async def test_inference_busy_maps_to_fr020() -> None:
         ("¿Y cómo se recupera?", True),
         ("¿Y eso?", True),
         ("¿Cuánto cuesta?", True),
+        ("¿Qué es la iniciativa?", False),
+        ("¿Cómo funciona el combate?", False),
+        ("¿Qué es el karma?", False),
         ("Explícame con detalle el funcionamiento del karma y la cordura en el manual.", False),
     ],
 )
 def test_history_reference_detection(query: str, expected: bool) -> None:
     assert history_reference_required(query) is expected
+
+
+async def test_short_self_contained_query_does_not_use_history() -> None:
+    llm = ScriptedLLMClient(lambda system, user: '{"queries": ["NO DEBE USARSE"]}')
+    queries, used_history = await construct_autonomous_queries(
+        llm,
+        "¿Qué es la iniciativa?",
+        history=[CleanTurn(role="user", content="¿Cómo funciona el karma?")],
+    )
+    assert queries == ["¿Qué es la iniciativa?"]
+    assert used_history is False
+    assert llm.calls == []

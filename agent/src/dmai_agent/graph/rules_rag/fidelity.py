@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Sequence
 
-from dmai_agent.concurrency.inference_gate import InferenceBusyError, InferenceGate
+from dmai_agent.concurrency.inference_gate import (
+    InferenceBusyError,
+    InferenceGate,
+    timed_inference_slot,
+)
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.prompts import FIDELITY_SYSTEM_PROMPT, build_fidelity_user_prompt
 from dmai_agent.graph.rules_rag.schemas import FidelityVerdict, UnsupportedClaim
@@ -38,12 +42,7 @@ async def verify_fidelity(
     prompt = build_fidelity_user_prompt(query, evidence, draft)
 
     async def _invoke() -> str:
-        if inference_gate is None:
-            return await llm_client.generate(
-                system_prompt=FIDELITY_SYSTEM_PROMPT,
-                user_prompt=prompt,
-            )
-        async with inference_gate.slot():
+        async with timed_inference_slot(inference_gate):
             return await llm_client.generate(
                 system_prompt=FIDELITY_SYSTEM_PROMPT,
                 user_prompt=prompt,

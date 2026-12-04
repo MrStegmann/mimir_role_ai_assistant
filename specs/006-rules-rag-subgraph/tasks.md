@@ -298,3 +298,9 @@ Setup + Foundational juntos; luego **A:US1, B:US2, C:US4, D:US3**; integrar sin 
 - [X] T082 `agent/src/dmai_agent/llm/ollama_client.py` + `agent/src/dmai_agent/api/app.py` + `agent/src/dmai_agent/graph/rules_rag/` garantizar inferencia **determinista** para `rules_rag` (FR-018; `do_sample=False`/equivalente Ollama `temperature=0.0`, sin muestreo; pasos `query_construction`, `generate_draft`, `regenerate_once`, `fidelity_verify` y `InferenceGate`; no depender de `OLLAMA_TEMPERATURE` general; conservar `LLMClient` y configuración obligatoria `.env` sin *hardcodes* de conexión/modelo; prueba de determinismo; adaptar a Constitución v3.0.0/Ollama sin romper T021/T066/T073) (partial)
 - [X] T083 `agent/src/dmai_agent/graph/rules_rag/schemas.py` + `agent/src/dmai_agent/graph/rules_rag/query_rewriting.py` endurecer `AutonomousQuerySet` (`extra="forbid"`, 1..2 consultas, `strip`, no vacías, autocontenidas, sin pronombres colgantes ni elipsis no resuelta, sin fragmentos del manual/`sources`, sin otros turnos/sesiones, `max_length`; salida inválida → fallback `[original_query_cleaned]` FR-008 o FR-020 según inferencia; pruebas en `agent/tests/unit/test_rules_rag_contracts.py` + `agent/tests/unit/test_rules_rag_query_rewriting.py`) (T011; FR-005/FR-008; `data-model.md` §4) (partial)
 
+---
+
+## Phase 10: Convergence
+
+- [ ] T084 `agent/src/dmai_agent/config.py` preserve threshold precedence `RULES_RAG_SCORE_THRESHOLD` > `RAG_SCORE_THRESHOLD` > `0.48`: `RULES_RAG_SCORE_THRESHOLD=0.48` effective default; `RULES_RAG_SCORE_THRESHOLD` explicitly undefined/empty uses `RAG_SCORE_THRESHOLD`; do not let legacy `rag_score_threshold=0.015` shadow rules_rag default when `RAG_SCORE_THRESHOLD` is not explicitly set; explicitly empty `RAG_SCORE_THRESHOLD` falls back to `0.48`; keep range `0..1`, legacy `rag_score_threshold` unchanged, and add unset/empty/explicit tests per T081/FR-009/plan Conflictos #2 (partial)
+

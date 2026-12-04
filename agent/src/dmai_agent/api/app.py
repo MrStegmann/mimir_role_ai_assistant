@@ -29,6 +29,7 @@ from dmai_agent.concurrency.inference_gate import InferenceGate
 from dmai_agent.concurrency.write_serializer import WriteSerializer
 from dmai_agent.config import Settings, get_settings
 from dmai_agent.graph.workflow import AgentWorkflow
+from dmai_agent.graph.rules_rag import build_rules_rag_subgraph
 from dmai_agent.llm.ollama_client import LLMClient, OllamaLLMClient
 from dmai_agent.observability.health import HealthChecker
 from dmai_agent.observability.logging_setup import configure_logging
@@ -184,6 +185,22 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         context_max_chars=settings.rag_context_max_chars,
         inference_gate=inference_gate,
     )
+    rules_rag_subgraph = build_rules_rag_subgraph(
+        llm_client=llm_client,
+        retriever=retriever,
+        inference_gate=inference_gate,
+        history_turns=settings.rules_rag_history_turns,
+        score_threshold=settings.effective_rules_rag_score_threshold,
+        per_query_k=settings.rules_rag_per_query_k,
+        total_k=settings.rules_rag_total_k,
+        max_generation_attempts=settings.rules_rag_max_generation_attempts,
+        max_answer_chars=settings.rules_rag_max_answer_chars,
+        rewrite_timeout_seconds=settings.rules_rag_rewrite_timeout_seconds,
+        verify_timeout_seconds=settings.rules_rag_verify_timeout_seconds,
+        retrieval_timeout_seconds=settings.rules_rag_retrieval_timeout_seconds,
+        generation_timeout_seconds=settings.llm_generation_timeout_seconds,
+    )
+    workflow.rules_rag_subgraph = rules_rag_subgraph
 
     admin_store = AdminStore(
         uri=settings.mongo_uri,

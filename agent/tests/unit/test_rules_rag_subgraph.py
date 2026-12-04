@@ -1,0 +1,285 @@
+"""Subgraph wiring tests for rules_rag (T030/T051/T052/T059, US1/US3/US4)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from dmai_agent.graph.rules_rag import (
+    INSUFFICIENT_EVIDENCE_MESSAGE,
+    OUT_OF_DOMAIN_MESSAGE,
+    TEMPORARY_UNAVAILABLE_MESSAGE,
+    RulesRAGSubgraph,
+    build_rules_rag_subgraph,
+)
+from dmai_agent.graph.rules_rag.schemas import CleanTurn
+from dmai_agent.rag.schemas import ChunkPayload, SearchResult
+from tests.conftest import FakeHybridRetriever, ScriptedLLMClient
+
+
+def make_result(chunk_id: str, score: float, text: str = "La iniciativa usa 1d10 más Agilidad.") -> SearchResult:
+    return SearchResult(
+        chunk_id=chunk_id,
+        text=text,
+        score=score,
+        payload=ChunkPayload(
+            doc_id="guia_combate",
+            tipo="regla",
+            categoria="combate",
+            nivel_rango="general",
+            fuente=f"guia_combate.md :: {chunk_id}",
+        ),
+    )
+
+
+class Responder:
+    """Routes LLM calls by system prompt: rewrite, generate, or fidelity."""
+
+    def __init__(self, drafts, verdicts, queries=None) -> None:
+        self.drafts = list(drafts)
+        self.verdicts = list(verdicts)
+        self.queries = queries or ["iniciativa en combate"]
+        self._draft_index = 0
+        self._verdict_index = 0
+
+    @staticmethod
+    def _verdict_json(supported: bool, claims=None) -> str:
+        return json.dumps(
+            {
+                "supported": supported,
+                "unsupported_claims": claims or [],
+                "notes": None,
+            }
+        )
+
+    def __call__(self, system_prompt: str, user_prompt: str) -> str:
+        lowered = system_prompt.lower()
+        if "reescritor" in lowered:
+            return json.dumps({"queries": self.queries})
+        if "auditor" in lowered:
+            verdict = self.verdicts[min(self._verdict_index, len(self.verdicts) - 1)]
+            self._verdict_index += 1
+            return (
+                self._verdict_json(True)
+                if verdict is True
+                else self._verdict_json(False, verdict)
+            )
+        draft = self.drafts[min(self._draft_index, len(self.drafts) - 1)]
+        self._draft_index += 1
+        return draft
+
+
+def build_subgraph(llm_responder: Responder, results: list[SearchResult], **kwargs) -> tuple[RulesRAGSubgraph, FakeHybridRetriever, ScriptedLLMClient]:
+    retriever = FakeHybridRetriever(results=results)
+    llm = ScriptedLLMClient(llm_responder)
+    subgraph = build_rules_rag_subgraph(llm_client=llm, retriever=retriever, **kwargs)
+    return subgraph, retriever, llm
+
+
+async def test_verified_flow_returns_generated_answer_with_sources() -> None:
+    responder = Responder(
+        drafts=["La iniciativa se determina con 1d10 más el modificador de Agilidad."],
+        verdicts=[True],
+    )
+    subgraph, retriever, llm = build_subgraph(
+        responder,
+        [make_result("combate-1", 0.92), make_result("combate-2", 0.71)],
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:mvp", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "llm_generated"
+    assert result["response"] == "La iniciativa se determina con 1d10 más el modificador de Agilidad."
+    assert result["sources"] == ["guia_combate.md :: combate-1", "guia_combate.md :: combate-2"]
+    assert result["llm_invoked"] is True
+    assert result["attempts"] == 1
+    assert result["max_score"] == 0.92
+    assert result["evidence_count"] == 2
+    assert len(retriever.calls) == 1
+    assert len(llm.calls) == 2  # generation + fidelity only (no history rewrite)
+
+
+async def test_out_of_domain_is_cut_off_without_retrieval_or_llm() -> None:
+    subgraph, retriever, llm = build_subgraph(
+        Responder(drafts=["no"], verdicts=[True]), [make_result("x", 0.9)]
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:cutoff", "query": "¿Cómo se juega a D&D 5e?"}
+    )
+
+    assert result["decision"] == "out_of_domain_cutoff"
+    assert result["response"] == OUT_OF_DOMAIN_MESSAGE
+    assert result["llm_invoked"] is False
+    assert result["sources"] == []
+    assert retriever.calls == []
+    assert llm.calls == []
+
+
+async def test_no_evidence_is_cut_off_before_generation() -> None:
+    subgraph, retriever, llm = build_subgraph(
+        Responder(drafts=["no debe generarse"], verdicts=[True]),
+        [make_result("low", 0.20), make_result("lower", 0.10)],
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:nodata", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "no_data_cutoff"
+    assert result["response"] == INSUFFICIENT_EVIDENCE_MESSAGE
+    assert result["llm_invoked"] is False
+    assert result["sources"] == []
+    assert len(retriever.calls) == 1
+    assert llm.calls == []
+
+
+async def test_retry_then_success_uses_exactly_one_retry() -> None:
+    claim = [{"claim": "La iniciativa usa 1d20", "reason": "No consta", "evidence_refs": []}]
+    responder = Responder(
+        drafts=["La iniciativa usa 1d20.", "La iniciativa se determina con 1d10 más Agilidad."],
+        verdicts=[claim, True],
+    )
+    subgraph, _retriever, llm = build_subgraph(responder, [make_result("combate-1", 0.9)])
+
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:retry", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "llm_generated"
+    assert result["attempts"] == 2
+    assert result["response"].startswith("La iniciativa se determina con 1d10")
+    assert len(llm.calls) == 4  # generate, verify, regenerate, verify
+    assert any("[CORRECCIONES OBLIGATORIAS" in call["user_prompt"] for call in llm.calls)
+
+
+async def test_second_failed_verification_returns_insufficient_without_looping() -> None:
+    claim = [{"claim": "Cuesta 5 puntos", "reason": "No consta", "evidence_refs": []}]
+    responder = Responder(drafts=["Inventado 1", "Inventado 2"], verdicts=[claim, claim])
+    subgraph, _retriever, llm = build_subgraph(responder, [make_result("combate-1", 0.9)])
+
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:fail", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "no_data_cutoff"
+    assert result["response"] == INSUFFICIENT_EVIDENCE_MESSAGE
+    assert result["attempts"] == 2
+    assert len(llm.calls) == 4
+
+
+async def test_generation_and_fidelity_never_see_history() -> None:
+    responder = Responder(
+        drafts=["La iniciativa se determina con 1d10 más Agilidad."],
+        verdicts=[True],
+        queries=["iniciativa en combate"],
+    )
+    subgraph, _retriever, llm = build_subgraph(responder, [make_result("combate-1", 0.9)])
+    history = [
+        CleanTurn(role="user", content="MARCADOR_HISTORIAL_UNO sobre karma"),
+        CleanTurn(role="assistant", content="MARCADOR_HISTORIAL_DOS respuesta previa"),
+    ]
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:history",
+            "query": "¿Y cómo se tira la iniciativa?",
+            "history": history,
+        }
+    )
+
+    assert result["decision"] == "llm_generated"
+    rewrite_calls = [call for call in llm.calls if "reescritor" in call["system_prompt"].lower()]
+    generation_calls = [call for call in llm.calls if "dm-ai" in call["system_prompt"].lower()]
+    fidelity_calls = [call for call in llm.calls if "auditor" in call["system_prompt"].lower()]
+    assert len(rewrite_calls) == 1
+    assert "MARCADOR_HISTORIAL_UNO" in rewrite_calls[0]["user_prompt"]
+    assert generation_calls and fidelity_calls
+    for call in generation_calls + fidelity_calls:
+        assert "MARCADOR_HISTORIAL" not in call["user_prompt"]
+    assert result["used_history_for_rewrite"] is True
+
+
+async def test_invalid_fidelity_output_maps_to_temporary_unavailable() -> None:
+    class BadFidelity(ScriptedLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
+            if "auditor" in system_prompt.lower():
+                return "no-json"
+            if "reescritor" in system_prompt.lower():
+                return json.dumps({"queries": ["iniciativa"]})
+            return "Borrador con contenido."
+
+    subgraph = build_rules_rag_subgraph(
+        llm_client=BadFidelity(lambda system, user: "x"),
+        retriever=FakeHybridRetriever(results=[make_result("combate-1", 0.9)]),
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:bad", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "temporary_unavailable"
+    assert result["response"] == TEMPORARY_UNAVAILABLE_MESSAGE
+    assert result["sources"] == []
+    assert result["error_code"] == "invalid_structured_output"
+
+
+async def test_retrieval_failure_maps_to_temporary_unavailable() -> None:
+    class BrokenRetriever:
+        def search(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError("qdrant down with mongodb://secret-host")
+
+    subgraph = build_rules_rag_subgraph(
+        llm_client=ScriptedLLMClient(lambda system, user: "x"),
+        retriever=BrokenRetriever(),
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:down", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "temporary_unavailable"
+    assert result["response"] == TEMPORARY_UNAVAILABLE_MESSAGE
+    assert "mongodb://" not in result["response"]
+    assert result["error_code"] == "qdrant_unavailable"
+
+
+async def test_generation_timeout_maps_to_temporary_unavailable() -> None:
+    from tests.conftest import DeterministicFakeLLMClient
+
+    subgraph = build_rules_rag_subgraph(
+        llm_client=DeterministicFakeLLMClient(delay_seconds=0.2),
+        retriever=FakeHybridRetriever(results=[make_result("combate-1", 0.9)]),
+        generation_timeout_seconds=0.02,
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:timeout", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "temporary_unavailable"
+    assert result["response"] == TEMPORARY_UNAVAILABLE_MESSAGE
+    assert result["error_code"] == "inference_timeout"
+
+
+async def test_concurrent_sessions_are_isolated() -> None:
+    class EchoSessionLLM(ScriptedLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
+            if "auditor" in system_prompt.lower():
+                return '{"supported": true, "unsupported_claims": [], "notes": null}'
+            if "reescritor" in system_prompt.lower():
+                return '{"queries": ["tema"]}'
+            return f"Respuesta para: {user_prompt.splitlines()[-1]}"
+
+    subgraph = build_rules_rag_subgraph(
+        llm_client=EchoSessionLLM(lambda system, user: "x"),
+        retriever=FakeHybridRetriever(results=[make_result("combate-1", 0.9)]),
+    )
+    first, second = await asyncio.gather(
+        subgraph.ainvoke({"session_key": "discord:thread:a", "query": "¿Qué es el karma?"}),
+        subgraph.ainvoke({"session_key": "discord:dm:b", "query": "¿Qué es la cordura?"}),
+    )
+    assert "karma" in first["response"].lower()
+    assert "cordura" in second["response"].lower()
+    assert first["session_key"] == "discord:thread:a"
+    assert second["session_key"] == "discord:dm:b"

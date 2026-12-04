@@ -1,0 +1,163 @@
+"""Retrieval/merge/gate tests for rules_rag (T032/T043, US1/US2): FR-009/FR-010/FR-020."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
+from dmai_agent.graph.rules_rag.retrieval import evidence_gate, retrieve_and_merge
+from dmai_agent.rag.schemas import ChunkPayload, SearchResult
+
+
+def make_result(chunk_id: str, score: float, fuente: str | None = None, text: str | None = None) -> SearchResult:
+    return SearchResult(
+        chunk_id=chunk_id,
+        text=text if text is not None else f"Contenido del fragmento {chunk_id}.",
+        score=score,
+        payload=ChunkPayload(
+            doc_id="guia_combate",
+            tipo="regla",
+            categoria="combate",
+            nivel_rango="general",
+            fuente=fuente or f"guia_combate.md :: Seccion {chunk_id}",
+        ),
+    )
+
+
+class _StaticRetriever:
+    def __init__(self, results: list[SearchResult]) -> None:
+        self.results = results
+        self.calls: list[dict[str, object]] = []
+
+    def search(self, query, filters=None, limit=None, score_threshold=None):  # type: ignore[no-untyped-def]
+        self.calls.append(
+            {"query": query, "filters": filters, "limit": limit, "score_threshold": score_threshold}
+        )
+        return list(self.results)
+
+
+class _FailingRetriever:
+    def search(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("qdrant connection refused")
+
+
+class _SlowRetriever:
+    def search(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        import time
+
+        time.sleep(0.2)
+        return []
+
+
+async def test_retrieves_per_query_threshold_merge_dedup_and_cap() -> None:
+    shared = make_result("shared", 0.6)
+    retriever = _StaticRetriever(
+        [
+            shared,
+            make_result("a", 0.95),
+            make_result("b", 0.70),
+            make_result("c", 0.50),
+            make_result("below", 0.40),
+        ]
+    )
+    bundle, per_query = await retrieve_and_merge(
+        retriever,
+        ["iniciativa", "turnos"],
+        threshold=0.48,
+        per_query_k=5,
+        total_k=6,
+    )
+
+    assert len(per_query) == 2
+    assert [item.chunk_id for item in bundle.items] == ["a", "b", "shared", "c"]
+    assert [item.score for item in bundle.items] == sorted(
+        [item.score for item in bundle.items], reverse=True
+    )
+    assert all(item.score >= 0.48 for item in bundle.items)
+    assert bundle.max_score == 0.95
+    assert bundle.queries_used == ["iniciativa", "turnos"]
+    assert bundle.dedup_removed == 4
+    assert len(retriever.calls) == 2
+    assert all(call["limit"] == 5 for call in retriever.calls)
+    assert all(call["score_threshold"] == 0.48 for call in retriever.calls)
+
+
+async def test_merge_deduplicates_by_best_score() -> None:
+    retriever = _StaticRetriever(
+        [
+            make_result("same", 0.6),
+            make_result("same", 0.9),
+            make_result("same", 0.5),
+        ]
+    )
+    bundle, _ = await retrieve_and_merge(
+        retriever, ["uno", "dos"], threshold=0.48, per_query_k=5, total_k=6
+    )
+    assert len(bundle.items) == 1
+    assert bundle.items[0].score == 0.9
+    assert bundle.dedup_removed == 5
+
+
+async def test_total_cap_is_respected() -> None:
+    results = [make_result(f"c{index}", 0.9 - index * 0.01) for index in range(10)]
+    retriever = _StaticRetriever(results)
+    bundle, _ = await retrieve_and_merge(
+        retriever, ["a", "b"], threshold=0.48, per_query_k=5, total_k=6
+    )
+    assert len(bundle.items) == 6
+
+
+async def test_all_results_below_threshold_yield_empty_bundle_and_gate_false() -> None:
+    retriever = _StaticRetriever([make_result("low", 0.30)])
+    bundle, _ = await retrieve_and_merge(
+        retriever, ["iniciativa"], threshold=0.48, per_query_k=5, total_k=6
+    )
+    assert bundle.items == []
+    assert bundle.max_score is None
+    assert evidence_gate(bundle) is False
+
+
+async def test_invalid_payload_and_empty_text_are_discarded() -> None:
+    retriever = _StaticRetriever(
+        [
+            make_result("ok", 0.9),
+            make_result("empty-text", 0.8, text="   "),
+            {"chunk_id": "not-a-result", "score": 0.95},  # type: ignore[list-item]
+        ]
+    )
+    bundle, _ = await retrieve_and_merge(
+        retriever, ["iniciativa"], threshold=0.48, per_query_k=5, total_k=6
+    )
+    assert [item.chunk_id for item in bundle.items] == ["ok"]
+    assert evidence_gate(bundle) is True
+
+
+async def test_qdrant_error_maps_to_fr020_not_no_data() -> None:
+    with pytest.raises(RulesRAGUnavailableError) as exc_info:
+        await retrieve_and_merge(
+            _FailingRetriever(), ["iniciativa"], threshold=0.48, per_query_k=5, total_k=6
+        )
+    assert exc_info.value.error_code == "qdrant_unavailable"
+
+
+async def test_qdrant_timeout_maps_to_fr020() -> None:
+    with pytest.raises(RulesRAGUnavailableError) as exc_info:
+        await retrieve_and_merge(
+            _SlowRetriever(),
+            ["iniciativa"],
+            threshold=0.48,
+            per_query_k=5,
+            total_k=6,
+            timeout_seconds=0.01,
+        )
+    assert exc_info.value.error_code == "qdrant_timeout"
+
+
+def test_evidence_gate_requires_at_least_one_item() -> None:
+    retriever = _StaticRetriever([make_result("ok", 0.9)])
+    bundle = asyncio.run(
+        retrieve_and_merge(retriever, ["q"], threshold=0.48, per_query_k=5, total_k=6)
+    )[0]
+    assert evidence_gate(bundle) is True

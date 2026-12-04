@@ -1,0 +1,224 @@
+"""Pydantic v2 contracts for the rules/lore RAG subgraph (data-model.md §2–§9)."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from dmai_agent.rag.schemas import SearchResult
+
+RulesDomainReason = Literal[
+    "accepted_rules_query",
+    "out_of_domain_general",
+    "out_of_domain_external_system",
+    "prompt_injection",
+    "internal_config_request",
+    "empty",
+    "off_domain_topic",
+    "mixed_external_comparison",
+]
+
+RulesRAGDecision = Literal[
+    "out_of_domain_cutoff",
+    "no_data_cutoff",
+    "llm_generated",
+    "temporary_unavailable",
+]
+
+MAX_QUERY_CHARS = 600
+MAX_CLEAN_TURN_CHARS = 4000
+
+
+class CleanTurn(BaseModel):
+    """Clean history turn: role/content only, never retrieved fragments or sources."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=MAX_CLEAN_TURN_CHARS)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _clean_content(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("content debe ser una cadena de texto.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("content no puede estar vacío.")
+        return cleaned
+
+
+class DomainDecision(BaseModel):
+    """Deterministic domain classification result (no LLM, no internal instructions revealed)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    accepted: bool
+    reason_code: RulesDomainReason
+    rationale: str = Field(..., min_length=1, max_length=500)
+    rejected_terms: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("rationale", mode="before")
+    @classmethod
+    def _clean_rationale(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("rationale no puede estar vacío.")
+        return value.strip()
+
+    @field_validator("rejected_terms", mode="before")
+    @classmethod
+    def _sanitize_terms(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("rejected_terms debe ser una lista.")
+        cleaned: list[str] = []
+        for item in value:
+            text = str(item).strip()
+            if text and text not in cleaned:
+                cleaned.append(text[:80])
+        return cleaned[:10]
+
+
+class AutonomousQuerySet(BaseModel):
+    """Structured output of query_construction: 1–2 self-contained search queries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    queries: list[str] = Field(..., min_length=1, max_length=2)
+
+    @field_validator("queries", mode="before")
+    @classmethod
+    def _clean_queries(cls, value: Any) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("queries debe ser una lista de cadenas.")
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("Cada consulta debe ser una cadena.")
+            text = re.sub(r"\s+", " ", item).strip().strip("\"'`").strip()
+            if not text:
+                continue
+            if text not in cleaned:
+                cleaned.append(text[:MAX_QUERY_CHARS])
+        if not cleaned:
+            raise ValueError("queries debe contener al menos una consulta no vacía.")
+        return cleaned
+
+
+class EvidenceBundle(BaseModel):
+    """Merged, deduplicated, score-desc evidence under the configured threshold and caps."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[SearchResult] = Field(default_factory=list)
+    per_query_k: int = Field(..., ge=1)
+    total_k: int = Field(..., ge=1)
+    threshold: float = Field(..., ge=0.0, le=1.0)
+    queries_used: list[str] = Field(default_factory=list)
+    max_score: float | None = None
+    dedup_removed: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_caps_and_scores(self) -> "EvidenceBundle":
+        if len(self.items) > self.total_k:
+            raise ValueError("items no puede superar total_k.")
+        for item in self.items:
+            if float(item.score) < float(self.threshold):
+                raise ValueError("Todos los fragmentos deben cumplir score >= threshold.")
+        return self
+
+
+class UnsupportedClaim(BaseModel):
+    """A concrete draft claim that is not explicitly supported by retrieved evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim: str = Field(..., min_length=1, max_length=1000)
+    reason: str = Field(..., min_length=1, max_length=500)
+    evidence_refs: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("claim", "reason", mode="before")
+    @classmethod
+    def _clean_text(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("El campo no puede estar vacío.")
+        return value.strip()
+
+
+class FidelityVerdict(BaseModel):
+    """Structured fidelity audit; schema violations are fail-closed (FR-020)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    supported: bool
+    unsupported_claims: list[UnsupportedClaim] = Field(default_factory=list)
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_claims_consistency(self) -> "FidelityVerdict":
+        if self.supported and self.unsupported_claims:
+            raise ValueError("Un veredicto aprobado no puede incluir afirmaciones no respaldadas.")
+        if not self.supported and not self.unsupported_claims:
+            raise ValueError("Un veredicto rechazado debe enumerar al menos una afirmación.")
+        return self
+
+
+class RulesRAGResult(BaseModel):
+    """Internal subgraph result, adapted by the top-level router to AgentQueryResponse."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str
+    response: str
+    decision: RulesRAGDecision
+    sources: list[str] = Field(default_factory=list)
+    max_score: float | None = None
+    llm_invoked: bool = False
+    attempts: int = Field(default=0, ge=0, le=2)
+    autonomous_queries: list[str] = Field(default_factory=list)
+    evidence_count: int = Field(default=0, ge=0)
+    error_code: str | None = None
+
+
+def parse_model_json(raw_text: str, model_type: type[BaseModel]) -> BaseModel:
+    """Parse the first JSON object in raw LLM text and validate it against a Pydantic model."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("Salida estructurada vacía.")
+    text = raw_text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    decoder = json.JSONDecoder()
+    obj: Any = None
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            candidate, _ = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(candidate, dict):
+            obj = candidate
+            break
+    if obj is None:
+        raise ValueError("No se encontró un objeto JSON válido.")
+    return model_type.model_validate(obj)
+
+
+__all__ = [
+    "AutonomousQuerySet",
+    "CleanTurn",
+    "DomainDecision",
+    "EvidenceBundle",
+    "FidelityVerdict",
+    "MAX_QUERY_CHARS",
+    "RulesDomainReason",
+    "RulesRAGDecision",
+    "RulesRAGResult",
+    "UnsupportedClaim",
+    "parse_model_json",
+]

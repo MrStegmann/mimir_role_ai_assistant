@@ -137,6 +137,30 @@ class DeterministicFakeLLMClient:
         self.closed = True
 
 
+class ScriptedLLMClient:
+    """Deterministic LLMClient double whose output depends on the system prompt.
+
+    Used by rules_rag tests to emulate query-construction JSON, free-text generation,
+    and fidelity JSON in the same subgraph invocation without any network access.
+    """
+
+    def __init__(self, responder: Any) -> None:
+        self.responder = responder
+        self.calls: list[dict[str, str]] = []
+        self.closed = False
+
+    @property
+    def is_loaded(self) -> bool:
+        return not self.closed
+
+    async def generate(self, system_prompt: str, user_prompt: str) -> str:
+        self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
+        return str(self.responder(system_prompt, user_prompt))
+
+    def close(self) -> None:
+        self.closed = True
+
+
 @dataclass(frozen=True)
 class _FakeDeleteResult:
     deleted_count: int

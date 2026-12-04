@@ -1,0 +1,111 @@
+"""Verified draft generation and the single controlled retry (FR-011…FR-016)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Sequence
+
+from dmai_agent.concurrency.inference_gate import InferenceBusyError, InferenceGate
+from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
+from dmai_agent.graph.rules_rag.prompts import (
+    GENERATION_SYSTEM_PROMPT,
+    STRICT_REGENERATION_SYSTEM_PROMPT,
+    build_generation_user_prompt,
+    build_regeneration_user_prompt,
+)
+from dmai_agent.graph.rules_rag.schemas import UnsupportedClaim
+from dmai_agent.rag.schemas import SearchResult
+
+
+def truncate_answer(text: str, max_chars: int) -> str:
+    """Keep the answer within max_chars at a sentence or word boundary (never mid-word)."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[: max(1, max_chars - 1)]
+    for delimiter in (". ", ".\n", "! ", "? ", "\n"):
+        idx = window.rfind(delimiter)
+        if idx >= int(max_chars * 0.5):
+            return window[: idx + 1].rstrip()
+    idx = window.rfind(" ")
+    if idx > 0:
+        return window[:idx].rstrip() + "…"
+    return window.rstrip() + "…"
+
+
+async def _invoke(
+    llm_client: Any,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    inference_gate: InferenceGate | None,
+    timeout_seconds: float,
+) -> str:
+    async def _call() -> str:
+        if inference_gate is None:
+            return await llm_client.generate(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+        async with inference_gate.slot():
+            return await llm_client.generate(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
+
+    try:
+        return await asyncio.wait_for(_call(), timeout=timeout_seconds)
+    except InferenceBusyError as exc:
+        raise RulesRAGUnavailableError("inference_busy", str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        raise RulesRAGUnavailableError("inference_timeout", "generation timeout") from exc
+    except RulesRAGUnavailableError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail-closed FR-020
+        raise RulesRAGUnavailableError("inference_unavailable", str(exc)) from exc
+
+
+async def generate_draft(
+    llm_client: Any,
+    query: str,
+    evidence: Sequence[SearchResult],
+    *,
+    inference_gate: InferenceGate | None = None,
+    timeout_seconds: float = 90.0,
+    max_answer_chars: int = 1800,
+) -> str:
+    """Generate the first draft using ONLY the current query and retrieved evidence (no history)."""
+    prompt = build_generation_user_prompt(query, evidence)
+    raw = await _invoke(
+        llm_client,
+        GENERATION_SYSTEM_PROMPT,
+        prompt,
+        inference_gate=inference_gate,
+        timeout_seconds=timeout_seconds,
+    )
+    return truncate_answer(str(raw), max_answer_chars)
+
+
+async def regenerate_once(
+    llm_client: Any,
+    query: str,
+    evidence: Sequence[SearchResult],
+    unsupported_claims: Sequence[UnsupportedClaim],
+    *,
+    inference_gate: InferenceGate | None = None,
+    timeout_seconds: float = 90.0,
+    max_answer_chars: int = 1800,
+) -> str:
+    """Exactly one stricter regeneration using the same evidence and mandatory corrections."""
+    prompt = build_regeneration_user_prompt(query, evidence, unsupported_claims)
+    raw = await _invoke(
+        llm_client,
+        STRICT_REGENERATION_SYSTEM_PROMPT,
+        prompt,
+        inference_gate=inference_gate,
+        timeout_seconds=timeout_seconds,
+    )
+    return truncate_answer(str(raw), max_answer_chars)
+
+
+__all__ = ["generate_draft", "regenerate_once", "truncate_answer"]

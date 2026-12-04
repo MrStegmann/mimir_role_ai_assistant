@@ -1,0 +1,120 @@
+"""Qdrant hybrid retrieval, merge, dedup and strict threshold gate (FR-009/FR-010)."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Sequence
+
+from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
+from dmai_agent.graph.rules_rag.schemas import EvidenceBundle
+from dmai_agent.rag.schemas import SearchResult
+
+
+def _valid_result(item: Any, threshold: float) -> bool:
+    """Reject fragments with invalid payload/text or score below the strict threshold."""
+    if not isinstance(item, SearchResult):
+        return False
+    if not isinstance(item.chunk_id, str) or not item.chunk_id.strip():
+        return False
+    if not isinstance(item.text, str) or not item.text.strip():
+        return False
+    if float(item.score) < float(threshold):
+        return False
+    payload = item.payload
+    if (
+        not payload.doc_id
+        or not payload.tipo
+        or not payload.categoria
+        or not payload.nivel_rango
+        or not payload.fuente
+    ):
+        return False
+    return True
+
+
+async def _search_one(
+    retriever: Any,
+    query: str,
+    *,
+    limit: int,
+    threshold: float,
+    timeout_seconds: float,
+) -> list[SearchResult]:
+    try:
+        results = await asyncio.wait_for(
+            asyncio.to_thread(
+                retriever.search,
+                query=query,
+                filters=None,
+                limit=limit,
+                score_threshold=threshold,
+            ),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        raise RulesRAGUnavailableError("qdrant_timeout", "retrieval timeout") from exc
+    except RulesRAGUnavailableError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail-closed FR-020
+        raise RulesRAGUnavailableError("qdrant_unavailable", str(exc)) from exc
+    return list(results or [])
+
+
+async def retrieve_and_merge(
+    retriever: Any,
+    queries: Sequence[str],
+    *,
+    threshold: float,
+    per_query_k: int = 5,
+    total_k: int = 6,
+    timeout_seconds: float = 15.0,
+) -> tuple[EvidenceBundle, list[list[SearchResult]]]:
+    """Retrieve per query (k≤5), merge, dedup by chunk_id (best score) and cap total to 6."""
+    queries_used = [q for q in (queries or []) if isinstance(q, str) and q.strip()][:2]
+    if not queries_used:
+        raise RulesRAGUnavailableError("retrieval_error", "No hay consultas autónomas.")
+
+    per_query: list[list[SearchResult]] = []
+    for query in queries_used:
+        raw_results = await _search_one(
+            retriever,
+            query,
+            limit=per_query_k,
+            threshold=threshold,
+            timeout_seconds=timeout_seconds,
+        )
+        per_query.append([item for item in raw_results if _valid_result(item, threshold)])
+
+    merged: dict[str, SearchResult] = {}
+    dedup_removed = 0
+    for results in per_query:
+        for item in results:
+            previous = merged.get(item.chunk_id)
+            if previous is None:
+                merged[item.chunk_id] = item
+            else:
+                dedup_removed += 1
+                if float(item.score) > float(previous.score):
+                    merged[item.chunk_id] = item
+
+    ordered = sorted(merged.values(), key=lambda item: float(item.score), reverse=True)[:total_k]
+    max_score = max((float(item.score) for item in ordered), default=None)
+
+    bundle = EvidenceBundle(
+        items=ordered,
+        per_query_k=per_query_k,
+        total_k=total_k,
+        threshold=threshold,
+        queries_used=queries_used,
+        max_score=max_score,
+        dedup_removed=dedup_removed,
+    )
+    return bundle, per_query
+
+
+def evidence_gate(bundle: EvidenceBundle) -> bool:
+    """Tool-First gate: at least one fragment explicitly above the strict threshold."""
+    return bool(bundle.items) and all(float(item.score) >= bundle.threshold for item in bundle.items)
+
+
+__all__ = ["evidence_gate", "retrieve_and_merge"]

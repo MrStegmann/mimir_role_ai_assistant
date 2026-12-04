@@ -1,0 +1,120 @@
+"""Deterministic prompts (Spanish) for the rules/lore RAG subgraph."""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+from dmai_agent.graph.rules_rag.schemas import CleanTurn, UnsupportedClaim
+from dmai_agent.rag.schemas import SearchResult
+
+DOMAIN_FILTER_IS_DETERMINISTIC = True
+
+QUERY_CONSTRUCTION_SYSTEM_PROMPT = """Eres un reescritor de consultas para el manual de rol *El Gran Libro de las Cosas*.
+Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma {"queries": ["..."]}.
+Reglas:
+1. Genera entre 1 y 2 consultas de búsqueda autocontenidas, en español, sin pronombres colgantes.
+2. Si la consulta actual es un seguimiento implícito (pronombres, elipsis o frases cortas como "¿y cómo se recupera?"), incorpora el tema del historial limpio.
+3. Si la consulta cambia de tema, ignora por completo los temas anteriores.
+4. No incluyas fragmentos del manual, fuentes, explicaciones ni texto adicional.
+5. No inventes reglas ni términos que no aparezcan en la consulta o el historial."""
+
+FIDELITY_SYSTEM_PROMPT = """Eres un auditor documental estricto de *El Gran Libro de las Cosas*.
+Devuelve EXCLUSIVAMENTE un objeto JSON con la forma:
+{"supported": true|false, "unsupported_claims": [{"claim": "...", "reason": "...", "evidence_refs": []}], "notes": null}
+Reglas:
+1. Marca supported=true SOLO si cada regla, cifra, coste, tirada, modificador, requisito y efecto del borrador está respaldado explícitamente por la evidencia.
+2. Cualquier invención, mezcla, equivalencia con otros sistemas, laguna rellenada o contradicción debe listarse en unsupported_claims.
+3. Si supported=false, unsupported_claims no puede estar vacío.
+4. No uses conocimiento previo ni reglas externas. No añadas texto fuera del JSON."""
+
+GENERATION_SYSTEM_PROMPT = """Eres DM-AI, mentor de jugadores de *El Gran Libro de las Cosas*.
+Responde en español, con tono claro, cercano y didáctico, de forma concisa (idealmente menos de 1800 caracteres).
+Reglas obligatorias:
+1. Usa EXCLUSIVAMENTE la evidencia del manual incluida en el mensaje.
+2. Prohibido usar conocimiento previo o reglas de D&D, Pathfinder, World of Warcraft u otros sistemas.
+3. No inventes cifras, costes, requisitos, duraciones, efectos ni límites ausentes en la evidencia.
+4. Si la evidencia cubre solo parte de la pregunta, explica lo respaldado y señala explícitamente qué falta.
+5. No incluyas un bloque de fuentes ni nombres de archivo; las fuentes se devuelven por separado.
+6. No repitas el historial de conversación ni datos de otras sesiones."""
+
+STRICT_REGENERATION_SYSTEM_PROMPT = GENERATION_SYSTEM_PROMPT + """
+MODO ESTRICTO DE CORRECCIÓN: elimina o corrige obligatoriamente cada afirmación no respaldada indicada.
+No añadas ninguna afirmación nueva que no esté explícitamente en la evidencia."""
+
+
+def build_query_construction_prompt(
+    query: str,
+    history: Sequence[CleanTurn] | None = None,
+) -> str:
+    """Build the query-construction user prompt with optional clean history."""
+    cleaned_history = [
+        turn for turn in (history or []) if turn.role in ("user", "assistant") and turn.content.strip()
+    ]
+    sections: list[str] = []
+    if cleaned_history:
+        lines = [
+            f"{'Jugador' if turn.role == 'user' else 'Asistente'}: {turn.content.strip()}"
+            for turn in cleaned_history
+        ]
+        sections.append("[HISTORIAL LIMPIO RECIENTE]\n" + "\n".join(lines))
+    sections.append(f"[CONSULTA ACTUAL]\n{query.strip()}")
+    return "\n\n".join(sections)
+
+
+def build_generation_user_prompt(query: str, evidence: Sequence[SearchResult]) -> str:
+    """Build the generation prompt containing only the current query and retrieved evidence."""
+    blocks: list[str] = ["[EVIDENCIA DEL MANUAL]"]
+    for index, item in enumerate(evidence, start=1):
+        blocks.append(
+            f"--- Fragmento {index} (Fuente: {item.payload.fuente} | Tipo: {item.payload.tipo} | "
+            f"Categoría: {item.payload.categoria} | Nivel/Rango: {item.payload.nivel_rango}) ---\n"
+            f"{item.text.strip()}"
+        )
+    blocks.append(f"[CONSULTA DEL JUGADOR]\n{query.strip()}")
+    return "\n\n".join(blocks)
+
+
+def build_regeneration_user_prompt(
+    query: str,
+    evidence: Sequence[SearchResult],
+    unsupported_claims: Sequence[UnsupportedClaim],
+) -> str:
+    """Build the single-retry prompt with mandatory corrections (same evidence, no history)."""
+    claims = "\n".join(
+        f"- {claim.claim} (motivo: {claim.reason})" for claim in unsupported_claims
+    )
+    return (
+        f"{build_generation_user_prompt(query, evidence)}\n\n"
+        "[CORRECCIONES OBLIGATORIAS — AFIRMACIONES NO RESPALDADAS]\n"
+        f"{claims or '- Ninguna'}\n"
+        "Corrige o elimina cada afirmación. No añadas datos ausentes en la evidencia."
+    )
+
+
+def build_fidelity_user_prompt(
+    query: str,
+    evidence: Sequence[SearchResult],
+    draft: str,
+) -> str:
+    """Build the fidelity audit prompt (query, evidence, draft; no history)."""
+    evidence_text = "\n\n".join(
+        f"[{item.chunk_id}] {item.payload.fuente}\n{item.text.strip()}" for item in evidence
+    )
+    return (
+        f"[CONSULTA]\n{query.strip()}\n\n"
+        f"[EVIDENCIA]\n{evidence_text}\n\n"
+        f"[BORRADOR A AUDITAR]\n{draft.strip()}"
+    )
+
+
+__all__ = [
+    "DOMAIN_FILTER_IS_DETERMINISTIC",
+    "FIDELITY_SYSTEM_PROMPT",
+    "GENERATION_SYSTEM_PROMPT",
+    "QUERY_CONSTRUCTION_SYSTEM_PROMPT",
+    "STRICT_REGENERATION_SYSTEM_PROMPT",
+    "build_fidelity_user_prompt",
+    "build_generation_user_prompt",
+    "build_query_construction_prompt",
+    "build_regeneration_user_prompt",
+]

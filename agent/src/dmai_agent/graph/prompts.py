@@ -26,6 +26,7 @@ REGLAS OBLIGATORIAS DE CERO INVENCIÓN, CONTRADICCIONES Y TRAZABILIDAD:
 5. DETECCIÓN DE CONTRADICCIONES Y PRECEDENCIA DE VERSIONES: Si dos fragmentos del manual se contradicen en una cifra, regla o condición, prioriza la versión más reciente (por ejemplo `v2.0` sobre `v1.0`) o la guía especializada de esa mecánica, e informa explícitamente al jugador de la discrepancia.
 6. SIN MENCIÓN DE FUENTES: NO menciones nombres de archivos, guías, secciones ni incluyas un bloque de `Fuentes del manual:` en tu respuesta al jugador.
 7. No truncas la respuesta final ni el contexto relevante: si el contexto se agota, resume únicamente lo que consta sin inventar nada.
+8. OMITE SECCIONES QUE NO APLIQUEN: no rellenes apartados vacíos ni menciones temas ausentes del contexto.
 """
 
 

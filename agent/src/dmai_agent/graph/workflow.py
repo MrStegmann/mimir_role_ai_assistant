@@ -66,6 +66,7 @@ class AgentWorkflow:
         llm_generation_timeout_seconds: float | None = None,
         context_max_chars: int | None = None,
         inference_gate: InferenceGate | None = None,
+        rules_rag_subgraph: Any | None = None,
     ) -> None:
         self.retriever = retriever
         self.llm_client = llm_client
@@ -80,6 +81,7 @@ class AgentWorkflow:
         self.llm_generation_timeout_seconds = llm_generation_timeout_seconds
         self.context_max_chars = context_max_chars
         self.inference_gate = inference_gate or InferenceGate()
+        self.rules_rag_subgraph = rules_rag_subgraph
         self._graph = self._build_graph()
 
     def _resolve_generation_budget_seconds(self) -> float:
@@ -624,6 +626,11 @@ class AgentWorkflow:
             )
             timeout_sources = extract_unique_sources(prompt_docs[:2])
             fallback_body = self._build_timeout_fallback(prompt_docs)
+            if timeout_sources:
+                fallback_body = (
+                    f"{fallback_body}\n\nFuentes del manual:\n"
+                    + "\n".join(f"- {source}" for source in timeout_sources)
+                )
             return {
                 "decision": "llm_timeout_fallback",
                 "response": fallback_body,
@@ -660,6 +667,11 @@ class AgentWorkflow:
             next_step = compute_next_suggested_step(current_sheet) if current_sheet is not None else None
 
         final_response = combined_output
+        if intent == "rules_query" and prompt_sources:
+            final_response = (
+                f"{final_response}\n\nFuentes del manual:\n"
+                + "\n".join(f"- {source}" for source in prompt_sources)
+            )
 
         return {
             "decision": "llm_generated",
@@ -908,6 +920,12 @@ class AgentWorkflow:
     async def ainvoke(self, session_key: str, query: str) -> AgentGraphState:
         """Execute the deterministic workflow, persist turn if available, and emit structured loguru trace."""
         start_perf = time.perf_counter()
+        if self.rules_rag_subgraph is not None:
+            intent, _mixed = self.prefilter.classify_with_flags(query)
+            if intent not in ("greeting", "character_creation"):
+                return await self._ainvoke_rules_rag(
+                    session_key=session_key, query=query, intent=intent
+                )
         initial_state: AgentGraphState = {
             "session_key": session_key,
             "query": query,
@@ -980,3 +998,57 @@ class AgentWorkflow:
         )
 
         return result
+
+    async def _ainvoke_rules_rag(
+        self, session_key: str, query: str, intent: str = "rules_query"
+    ) -> AgentGraphState:
+        """Delegate rules/lore turns to the isolated rules_rag subgraph (FR-019)."""
+        history: list[Any] = []
+        persistence_available = True
+        if self.persistence is not None:
+            loaded_history, _sheet, _pending, ok = await self.persistence.load_session_context(
+                session_key,
+                window=self.session_history_window,
+            )
+            persistence_available = ok
+            if ok:
+                history = loaded_history
+
+        subgraph_result = await self.rules_rag_subgraph.ainvoke(
+            {
+                "session_key": session_key,
+                "query": query,
+                "history": history[-self.rewriter_history_window :],
+            }
+        )
+
+        response_text = str(subgraph_result.get("response", "")).strip()
+        sources = list(subgraph_result.get("sources", []))
+        if self.persistence is not None:
+            saved_ok = await self.persistence.save_turn(
+                session_key=session_key,
+                user_query=query,
+                assistant_response=response_text,
+                sources=sources,
+                character_sheet=None,
+            )
+            persistence_available = persistence_available and saved_ok
+        if not persistence_available and PERSISTENCE_UNAVAILABLE_SUFFIX not in response_text:
+            response_text = f"{response_text}{PERSISTENCE_UNAVAILABLE_SUFFIX}"
+
+        return {
+            "session_key": session_key,
+            "query": query,
+            "intent": intent,
+            "decision": subgraph_result.get("decision", "temporary_unavailable"),
+            "response": response_text,
+            "sources": sources,
+            "max_score": subgraph_result.get("max_score"),
+            "llm_invoked": bool(subgraph_result.get("llm_invoked", False)),
+            "persistence_available": persistence_available,
+            "character_sheet": None,
+            "next_suggested_step": None,
+            "attempts": int(subgraph_result.get("attempts", 0)),
+            "autonomous_queries": list(subgraph_result.get("autonomous_queries", [])),
+            "error_code": subgraph_result.get("error_code"),
+        }

@@ -302,5 +302,5 @@ Setup + Foundational juntos; luego **A:US1, B:US2, C:US4, D:US3**; integrar sin 
 
 ## Phase 10: Convergence
 
-- [ ] T084 `agent/src/dmai_agent/config.py` preserve threshold precedence `RULES_RAG_SCORE_THRESHOLD` > `RAG_SCORE_THRESHOLD` > `0.48`: `RULES_RAG_SCORE_THRESHOLD=0.48` effective default; `RULES_RAG_SCORE_THRESHOLD` explicitly undefined/empty uses `RAG_SCORE_THRESHOLD`; do not let legacy `rag_score_threshold=0.015` shadow rules_rag default when `RAG_SCORE_THRESHOLD` is not explicitly set; explicitly empty `RAG_SCORE_THRESHOLD` falls back to `0.48`; keep range `0..1`, legacy `rag_score_threshold` unchanged, and add unset/empty/explicit tests per T081/FR-009/plan Conflictos #2 (partial)
+- [X] T084 `agent/src/dmai_agent/config.py` preserve threshold precedence `RULES_RAG_SCORE_THRESHOLD` > `RAG_SCORE_THRESHOLD` > `0.48`: `RULES_RAG_SCORE_THRESHOLD=0.48` effective default; `RULES_RAG_SCORE_THRESHOLD` explicitly undefined/empty uses `RAG_SCORE_THRESHOLD`; do not let legacy `rag_score_threshold=0.015` shadow rules_rag default when `RAG_SCORE_THRESHOLD` is not explicitly set; explicitly empty `RAG_SCORE_THRESHOLD` falls back to `0.48`; keep range `0..1`, legacy `rag_score_threshold` unchanged, and add unset/empty/explicit tests per T081/FR-009/plan Conflictos #2 (partial)
 

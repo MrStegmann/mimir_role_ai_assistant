@@ -350,10 +350,19 @@ class Settings(BaseSettings):
 
     @property
     def effective_rules_rag_score_threshold(self) -> float:
-        """Strict threshold for the rules_rag subgraph with legacy RAG_SCORE_THRESHOLD fallback."""
+        """Strict threshold for rules_rag: RULES_* > explicit RAG_* > 0.48.
+
+        ``rag_score_threshold`` keeps a legacy default (0.015) for non-rules paths.
+        For rules_rag that implicit default must not shadow the documented rules
+        default, so a non-None ``rag_score_threshold`` is only used when it was
+        explicitly supplied (environment, ``.env`` or constructor).
+        """
         if self.rules_rag_score_threshold is not None:
             return float(self.rules_rag_score_threshold)
-        if self.rag_score_threshold is not None:
+        if (
+            self.rag_score_threshold is not None
+            and "rag_score_threshold" in self.model_fields_set
+        ):
             return float(self.rag_score_threshold)
         return 0.48
 

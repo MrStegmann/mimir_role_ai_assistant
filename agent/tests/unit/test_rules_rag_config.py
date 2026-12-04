@@ -52,3 +52,22 @@ def test_final_fallback_is_documented_default_when_rag_also_empty(
 
     assert settings.rag_score_threshold is None
     assert settings.effective_rules_rag_score_threshold == pytest.approx(0.48)
+
+
+def test_neither_knob_set_uses_rules_default_not_legacy_rag_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(monkeypatch)
+
+    assert settings.rules_rag_score_threshold is None
+    assert settings.rag_score_threshold == pytest.approx(0.015)
+    assert settings.effective_rules_rag_score_threshold == pytest.approx(0.48)
+
+
+def test_explicit_rag_default_value_still_wins_when_rules_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(monkeypatch, RAG_SCORE_THRESHOLD="0.015")
+
+    assert "rag_score_threshold" in settings.model_fields_set
+    assert settings.effective_rules_rag_score_threshold == pytest.approx(0.015)

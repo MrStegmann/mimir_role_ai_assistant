@@ -17,6 +17,7 @@ DecisionType = Literal[
     "llm_timeout_fallback",
     "sheet_action",
     "system_busy",
+    "temporary_unavailable",
 ]
 
 

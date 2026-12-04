@@ -3,8 +3,50 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar, Token
 from typing import AsyncIterator
+
+_rules_rag_timing: ContextVar[dict[str, float] | None] = ContextVar(
+    "rules_rag_inference_timing", default=None
+)
+
+
+def begin_inference_timing() -> tuple[dict[str, float], Token[dict[str, float] | None]]:
+    """Start a per-invocation timing collector safe for concurrent sessions."""
+    timing: dict[str, float] = {"queue_wait_ms": 0.0, "generation_ms": 0.0}
+    return timing, _rules_rag_timing.set(timing)
+
+
+def end_inference_timing(token: Token[dict[str, float] | None]) -> None:
+    """Stop the current invocation's timing collector."""
+    _rules_rag_timing.reset(token)
+
+
+@asynccontextmanager
+async def timed_inference_slot(gate: InferenceGate | None) -> AsyncIterator[None]:
+    """Acquire an optional inference slot while measuring queue wait and inference time."""
+    timing = _rules_rag_timing.get()
+    if gate is None:
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            if timing is not None:
+                timing["generation_ms"] += (time.perf_counter() - started) * 1000.0
+        return
+
+    queue_started = time.perf_counter()
+    async with gate.slot():
+        if timing is not None:
+            timing["queue_wait_ms"] += (time.perf_counter() - queue_started) * 1000.0
+        generation_started = time.perf_counter()
+        try:
+            yield
+        finally:
+            if timing is not None:
+                timing["generation_ms"] += (time.perf_counter() - generation_started) * 1000.0
 
 
 class InferenceBusyError(TimeoutError):

@@ -1,0 +1,502 @@
+"""Deterministic LangGraph subgraph for rules/lore queries (FR-001…FR-020)."""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Literal
+
+from langgraph.graph import END, START, StateGraph
+from loguru import logger
+
+from dmai_agent.concurrency.inference_gate import (
+    InferenceGate,
+    begin_inference_timing,
+    end_inference_timing,
+)
+from dmai_agent.graph.rules_rag.domain_filter import RulesDomainFilter
+from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
+from dmai_agent.graph.rules_rag.fidelity import verify_fidelity
+from dmai_agent.graph.rules_rag.generation import generate_draft, regenerate_once
+from dmai_agent.graph.rules_rag.messages import (
+    INSUFFICIENT_EVIDENCE_MESSAGE,
+    OUT_OF_DOMAIN_MESSAGE,
+    TEMPORARY_UNAVAILABLE_MESSAGE,
+)
+from dmai_agent.graph.rules_rag.query_rewriting import construct_autonomous_queries
+from dmai_agent.graph.rules_rag.retrieval import evidence_gate, retrieve_and_merge
+from dmai_agent.graph.rules_rag.schemas import (
+    MAX_CLEAN_TURN_CHARS,
+    MAX_STATE_QUERY_CHARS,
+    CleanTurn,
+    RulesRAGResult,
+)
+from dmai_agent.graph.rules_rag.state import RulesRAGState
+from dmai_agent.llm.ollama_client import DeterministicLLMClient
+from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN
+
+
+def _coerce_clean_history(history: Any) -> list[CleanTurn]:
+    """Project any conversation-like history to CleanTurn without fragments/sources."""
+    clean: list[CleanTurn] = []
+    for item in list(history or []):
+        role = getattr(item, "role", None)
+        content = getattr(item, "content", None)
+        if role not in ("user", "assistant") or not isinstance(content, str) or not content.strip():
+            continue
+        # Never carry retrieved-manual markers into the only stage that sees history.
+        text = content
+        for marker in ("[CONTEXTO DEL MANUAL]", "--- Fragmento ", "Fuentes del manual:"):
+            index = text.find(marker)
+            if index != -1:
+                text = text[:index].rstrip()
+        if text.strip():
+            clean.append(
+                CleanTurn(
+                    role=role,
+                    content=text.strip()[:MAX_CLEAN_TURN_CHARS],
+                )
+            )
+    return clean
+
+
+class RulesRAGSubgraph:
+    """Compiled subgraph plus a fail-closed outer boundary for FR-020."""
+
+    def __init__(
+        self,
+        llm_client: Any,
+        retriever: Any,
+        *,
+        inference_gate: InferenceGate | None = None,
+        history_turns: int = 4,
+        score_threshold: float = 0.48,
+        per_query_k: int = 5,
+        total_k: int = 6,
+        max_generation_attempts: int = 2,
+        max_answer_chars: int = 1800,
+        rewrite_timeout_seconds: float = 8.0,
+        verify_timeout_seconds: float = 20.0,
+        retrieval_timeout_seconds: float = 15.0,
+        generation_timeout_seconds: float = 90.0,
+        domain_filter: RulesDomainFilter | None = None,
+    ) -> None:
+        self.llm_client = (
+            llm_client
+            if isinstance(llm_client, DeterministicLLMClient)
+            else DeterministicLLMClient(llm_client)
+        )
+        self.retriever = retriever
+        self.inference_gate = inference_gate
+        self.history_turns = max(2, min(int(history_turns), 4))
+        self.score_threshold = float(score_threshold)
+        self.per_query_k = int(per_query_k)
+        self.total_k = int(total_k)
+        self.max_generation_attempts = max(1, min(int(max_generation_attempts), 2))
+        self.max_answer_chars = int(max_answer_chars)
+        self.rewrite_timeout_seconds = float(rewrite_timeout_seconds)
+        self.verify_timeout_seconds = float(verify_timeout_seconds)
+        self.retrieval_timeout_seconds = float(retrieval_timeout_seconds)
+        self.generation_timeout_seconds = float(generation_timeout_seconds)
+        self.domain_filter = domain_filter or RulesDomainFilter()
+        self.graph = self._build_graph()
+
+    # ------------------------------------------------------------------ graph
+    def _build_graph(self) -> Any:
+        builder = StateGraph(RulesRAGState)
+        builder.add_node("domain_filter", self._node_domain_filter)
+        builder.add_node("query_construction", self._node_query_construction)
+        builder.add_node("retrieve_merge", self._node_retrieve_merge)
+        builder.add_node("evidence_gate", self._node_evidence_gate)
+        builder.add_node("generate_draft", self._node_generate_draft)
+        builder.add_node("fidelity_verify", self._node_fidelity_verify)
+        builder.add_node("regenerate_once", self._node_regenerate_once)
+        builder.add_node("respond_verified", self._node_respond_verified)
+        builder.add_node("respond_insufficient", self._node_respond_insufficient)
+
+        builder.add_edge(START, "domain_filter")
+        builder.add_conditional_edges(
+            "domain_filter",
+            self._route_after_domain,
+            {"accept": "query_construction", "cutoff": END},
+        )
+        builder.add_edge("query_construction", "retrieve_merge")
+        builder.add_edge("retrieve_merge", "evidence_gate")
+        builder.add_conditional_edges(
+            "evidence_gate",
+            self._route_after_gate,
+            {"generate": "generate_draft", "cutoff": END},
+        )
+        builder.add_edge("generate_draft", "fidelity_verify")
+        builder.add_conditional_edges(
+            "fidelity_verify",
+            self._route_after_fidelity,
+            {
+                "verified": "respond_verified",
+                "retry": "regenerate_once",
+                "insufficient": "respond_insufficient",
+            },
+        )
+        builder.add_edge("regenerate_once", "fidelity_verify")
+        builder.add_edge("respond_verified", END)
+        builder.add_edge("respond_insufficient", END)
+        return builder.compile()
+
+    # ----------------------------------------------------------------- nodes
+    async def _node_domain_filter(self, state: RulesRAGState) -> dict[str, Any]:
+        history = _coerce_clean_history(state.get("history"))
+        decision = self.domain_filter.classify(
+            state.get("query", ""),
+            has_history=bool(history),
+        )
+        base: dict[str, Any] = {
+            "domain": decision,
+            "history": history[-self.history_turns :],
+            "llm_invoked": False,
+            "sources": [],
+            "max_score": None,
+            "attempts": 0,
+        }
+        if not decision.accepted:
+            base.update(
+                {
+                    "decision": "out_of_domain_cutoff",
+                    "response": OUT_OF_DOMAIN_MESSAGE,
+                    "autonomous_queries": [],
+                    "evidence_count": 0,
+                }
+            )
+        return base
+
+    async def _node_query_construction(self, state: RulesRAGState) -> dict[str, Any]:
+        queries, used_history = await construct_autonomous_queries(
+            self.llm_client,
+            state.get("query", ""),
+            state.get("history", []),
+            inference_gate=self.inference_gate,
+            timeout_seconds=self.rewrite_timeout_seconds,
+        )
+        return {
+            "autonomous_queries": queries,
+            "used_history_for_rewrite": used_history,
+        }
+
+    async def _node_retrieve_merge(self, state: RulesRAGState) -> dict[str, Any]:
+        queries = list(state.get("autonomous_queries", []))
+        bundle, per_query = await retrieve_and_merge(
+            self.retriever,
+            queries,
+            threshold=self.score_threshold,
+            per_query_k=self.per_query_k,
+            total_k=self.total_k,
+            timeout_seconds=self.retrieval_timeout_seconds,
+        )
+        return {
+            "retrieved_per_query": per_query,
+            "evidence": bundle,
+            "max_score": bundle.max_score,
+        }
+
+    async def _node_evidence_gate(self, state: RulesRAGState) -> dict[str, Any]:
+        bundle = state.get("evidence")
+        sufficient = bool(bundle is not None and evidence_gate(bundle))
+        update: dict[str, Any] = {"has_sufficient_evidence": sufficient}
+        if not sufficient:
+            update.update(
+                {
+                    "decision": "no_data_cutoff",
+                    "response": INSUFFICIENT_EVIDENCE_MESSAGE,
+                    "llm_invoked": False,
+                    "sources": [],
+                }
+            )
+        return update
+
+    async def _node_generate_draft(self, state: RulesRAGState) -> dict[str, Any]:
+        bundle = state.get("evidence")
+        items = list(bundle.items) if bundle is not None else []
+        attempts = int(state.get("attempts", 0)) + 1
+        draft = await generate_draft(
+            self.llm_client,
+            state.get("query", ""),
+            items,
+            inference_gate=self.inference_gate,
+            timeout_seconds=self.generation_timeout_seconds,
+            max_answer_chars=self.max_answer_chars,
+        )
+        return {"draft": draft, "attempts": attempts, "llm_invoked": True}
+
+    async def _node_fidelity_verify(self, state: RulesRAGState) -> dict[str, Any]:
+        bundle = state.get("evidence")
+        items = list(bundle.items) if bundle is not None else []
+        verdict = await verify_fidelity(
+            self.llm_client,
+            state.get("query", ""),
+            items,
+            state.get("draft", ""),
+            inference_gate=self.inference_gate,
+            timeout_seconds=self.verify_timeout_seconds,
+        )
+        update: dict[str, Any] = {
+            "fidelity": verdict,
+            "unsupported_claims": list(verdict.unsupported_claims),
+        }
+        if verdict.supported:
+            update.update(
+                {
+                    "decision": "llm_generated",
+                    "response": self._sources_safe_response(state.get("draft", "")),
+                }
+            )
+        elif int(state.get("attempts", 0)) >= self.max_generation_attempts:
+            update.update(
+                {
+                    "decision": "no_data_cutoff",
+                    "response": INSUFFICIENT_EVIDENCE_MESSAGE,
+                }
+            )
+        return update
+
+    async def _node_regenerate_once(self, state: RulesRAGState) -> dict[str, Any]:
+        bundle = state.get("evidence")
+        items = list(bundle.items) if bundle is not None else []
+        draft = await regenerate_once(
+            self.llm_client,
+            state.get("query", ""),
+            items,
+            list(state.get("unsupported_claims", [])),
+            inference_gate=self.inference_gate,
+            timeout_seconds=self.generation_timeout_seconds,
+            max_answer_chars=self.max_answer_chars,
+        )
+        return {
+            "draft": draft,
+            "attempts": int(state.get("attempts", 0)) + 1,
+            "llm_invoked": True,
+        }
+
+    async def _node_respond_verified(self, state: RulesRAGState) -> dict[str, Any]:
+        bundle = state.get("evidence")
+        sources: list[str] = []
+        seen: set[str] = set()
+        if bundle is not None:
+            for item in bundle.items:
+                fuente = item.payload.fuente.strip()
+                if fuente and fuente not in seen:
+                    seen.add(fuente)
+                    sources.append(fuente)
+        return self._validated_result(
+            state,
+            decision="llm_generated",
+            response=self._sources_safe_response(state.get("draft", "")),
+            sources=sources,
+        )
+
+    async def _node_respond_insufficient(self, state: RulesRAGState) -> dict[str, Any]:
+        return self._validated_result(
+            state,
+            decision="no_data_cutoff",
+            response=INSUFFICIENT_EVIDENCE_MESSAGE,
+            sources=[],
+        )
+
+    # --------------------------------------------------------------- routing
+    @staticmethod
+    def _route_after_domain(state: RulesRAGState) -> Literal["accept", "cutoff"]:
+        domain = state.get("domain")
+        return "accept" if domain is not None and domain.accepted else "cutoff"
+
+    @staticmethod
+    def _route_after_gate(state: RulesRAGState) -> Literal["generate", "cutoff"]:
+        return "generate" if bool(state.get("has_sufficient_evidence")) else "cutoff"
+
+    def _route_after_fidelity(
+        self, state: RulesRAGState
+    ) -> Literal["verified", "retry", "insufficient"]:
+        verdict = state.get("fidelity")
+        if verdict is not None and verdict.supported:
+            return "verified"
+        if int(state.get("attempts", 0)) < self.max_generation_attempts:
+            return "retry"
+        return "insufficient"
+
+    # --------------------------------------------------------------- helpers
+    @staticmethod
+    def _sources_safe_response(draft: str) -> str:
+        text = (draft or "").strip()
+        if "Fuentes del manual:" in text:
+            text = text.split("Fuentes del manual:", 1)[0].rstrip()
+        return text
+
+    def _result_payload(
+        self,
+        state: dict[str, Any],
+        *,
+        decision: str | None = None,
+        response: str | None = None,
+        sources: list[str] | None = None,
+        error_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Project internal state to the exact RulesRAGResult contract (extra=forbid)."""
+        bundle = state.get("evidence")
+        evidence_count = (
+            len(bundle.items)
+            if bundle is not None
+            else int(state.get("evidence_count", 0) or 0)
+        )
+        max_score = state.get("max_score")
+        if max_score is None and bundle is not None:
+            max_score = bundle.max_score
+        return {
+            "session_key": str(state.get("session_key", "")),
+            "response": str(
+                response
+                if response is not None
+                else state.get("response") or TEMPORARY_UNAVAILABLE_MESSAGE
+            ),
+            "decision": (
+                decision
+                if decision is not None
+                else state.get("decision") or "temporary_unavailable"
+            ),
+            "sources": list(sources if sources is not None else state.get("sources", [])),
+            "max_score": max_score,
+            "llm_invoked": bool(state.get("llm_invoked", False)),
+            "attempts": int(state.get("attempts", 0) or 0),
+            "autonomous_queries": list(state.get("autonomous_queries", []) or []),
+            "evidence_count": evidence_count,
+            "error_code": error_code if error_code is not None else state.get("error_code"),
+        }
+
+    def _validated_result(self, state: dict[str, Any], **overrides: Any) -> dict[str, Any]:
+        return RulesRAGResult.model_validate(self._result_payload(state, **overrides)).model_dump()
+
+    def _prepare_input(self, state: RulesRAGState | dict[str, Any]) -> dict[str, Any]:
+        """Validate and normalize the only inputs the subgraph accepts (T080)."""
+        if not isinstance(state, dict):
+            raise ValueError("El estado de entrada debe ser un objeto.")
+
+        raw_session_key = state.get("session_key")
+        if not isinstance(raw_session_key, str):
+            raise ValueError("session_key debe ser una cadena.")
+        session_key = raw_session_key.strip()
+        if not SESSION_KEY_PATTERN.match(session_key):
+            raise ValueError("session_key no cumple el patrón permitido.")
+
+        raw_query = state.get("query")
+        if not isinstance(raw_query, str):
+            raise ValueError("query debe ser una cadena.")
+        query = raw_query.strip()
+        if not query or len(query) > MAX_STATE_QUERY_CHARS:
+            raise ValueError("query debe contener entre 1 y 4000 caracteres.")
+
+        history = _coerce_clean_history(state.get("history"))
+        return {
+            "session_key": session_key,
+            "query": query,
+            "history": history[-self.history_turns :],
+            "attempts": 0,
+            "llm_invoked": False,
+            "sources": [],
+        }
+
+    # ------------------------------------------------------------ public API
+    async def ainvoke(self, state: RulesRAGState | dict[str, Any]) -> dict[str, Any]:
+        """Execute the subgraph; any failure maps deterministically to FR-020."""
+        start = time.perf_counter()
+        timing, timing_token = begin_inference_timing()
+        session_key = ""
+        try:
+            try:
+                initial = self._prepare_input(state)
+                session_key = initial["session_key"]
+            except (TypeError, ValueError):
+                logger.bind(
+                    event="rules_rag",
+                    session_key="",
+                    decision="temporary_unavailable",
+                    error_code="invalid_input",
+                ).warning("rules_rag invalid input")
+                invalid_state = {
+                    "session_key": "",
+                    "response": TEMPORARY_UNAVAILABLE_MESSAGE,
+                    "decision": "temporary_unavailable",
+                    "sources": [],
+                    "attempts": 0,
+                    "llm_invoked": False,
+                    "error_code": "invalid_input",
+                }
+                return self._validated_result(invalid_state)
+
+            try:
+                result = await self.graph.ainvoke(initial)
+            except Exception as exc:  # noqa: BLE001 - fail-closed boundary
+                error_code = (
+                    exc.error_code
+                    if isinstance(exc, RulesRAGUnavailableError)
+                    else "internal_error"
+                )
+                logger.bind(
+                    event="rules_rag",
+                    session_key=session_key,
+                    decision="temporary_unavailable",
+                    error_code=error_code,
+                ).warning("rules_rag unavailable")
+                result = {
+                    **initial,
+                    "decision": "temporary_unavailable",
+                    "response": TEMPORARY_UNAVAILABLE_MESSAGE,
+                    "sources": [],
+                    "llm_invoked": bool(initial.get("llm_invoked", False)),
+                    "error_code": error_code,
+                }
+        finally:
+            end_inference_timing(timing_token)
+
+        validated = self._validated_result(result)
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        bundle = result.get("evidence")
+        logger.bind(
+            event="rules_rag",
+            session_key=session_key,
+            decision=validated.get("decision"),
+            error_code=validated.get("error_code"),
+            domain_reason=getattr(result.get("domain"), "reason_code", None),
+            n_queries=len(validated.get("autonomous_queries", [])),
+            queries_used=validated.get("autonomous_queries", []),
+            used_history_for_rewrite=bool(result.get("used_history_for_rewrite", False)),
+            retrieval_scores=[
+                round(float(item.score), 6)
+                for group in result.get("retrieved_per_query", [])
+                for item in group
+            ],
+            evaluated_scores=[
+                round(float(item.score), 6)
+                for group in result.get("retrieved_per_query", [])
+                for item in group
+            ],
+            score_threshold=self.score_threshold,
+            max_score=validated.get("max_score"),
+            merged_count=validated.get("evidence_count", 0),
+            dedup_removed=getattr(bundle, "dedup_removed", 0),
+            evidence_count=validated.get("evidence_count", 0),
+            attempts=validated.get("attempts", 0),
+            supported=getattr(result.get("fidelity"), "supported", None),
+            unsupported_count=len(result.get("unsupported_claims", [])),
+            llm_invoked=bool(validated.get("llm_invoked", False)),
+            queue_wait_ms=round(timing["queue_wait_ms"], 2),
+            generation_ms=round(timing["generation_ms"], 2),
+            latency_ms=latency_ms,
+        ).info("rules_rag")
+        return validated
+
+
+def build_rules_rag_subgraph(
+    llm_client: Any,
+    retriever: Any,
+    **kwargs: Any,
+) -> RulesRAGSubgraph:
+    """Factory used by the top-level router and by tests."""
+    return RulesRAGSubgraph(llm_client=llm_client, retriever=retriever, **kwargs)
+
+
+__all__ = ["RulesRAGSubgraph", "build_rules_rag_subgraph"]

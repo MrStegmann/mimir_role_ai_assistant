@@ -123,6 +123,80 @@ class Settings(BaseSettings):
         description="Presupuesto de caracteres del contexto recuperado enviado al LLM.",
     )
 
+    # Rules/Lore RAG subgraph (feature 006) — sanitized knobs, no secrets
+    rules_rag_history_turns: int = Field(
+        default=4,
+        ge=2,
+        le=4,
+        validation_alias=AliasChoices("RULES_RAG_HISTORY_TURNS", "rules_rag_history_turns"),
+        description="Turnos limpios máximos usados solo para reescribir la consulta (2–4).",
+    )
+    rules_rag_score_threshold: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices(
+            "RULES_RAG_SCORE_THRESHOLD", "rules_rag_score_threshold"
+        ),
+        description=(
+            "Umbral estricto del subgrafo rules_rag; si no está definido o está vacío "
+            "usa RAG_SCORE_THRESHOLD y, en último término, 0.48."
+        ),
+    )
+    rules_rag_per_query_k: int = Field(
+        default=5,
+        ge=1,
+        validation_alias=AliasChoices("RULES_RAG_PER_QUERY_K", "rules_rag_per_query_k"),
+        description="Resultados Qdrant recuperados por consulta autónoma (>= 1).",
+    )
+    rules_rag_total_k: int = Field(
+        default=6,
+        ge=1,
+        validation_alias=AliasChoices("RULES_RAG_TOTAL_K", "rules_rag_total_k"),
+        description="Evidencia total tras merge/dedup (>= 1).",
+    )
+    rules_rag_max_generation_attempts: int = Field(
+        default=2,
+        ge=1,
+        le=2,
+        validation_alias=AliasChoices(
+            "RULES_RAG_MAX_GENERATION_ATTEMPTS", "rules_rag_max_generation_attempts"
+        ),
+        description="Máximo de intentos de generación (cap duro 2: inicial + un reintento).",
+    )
+    rules_rag_max_answer_chars: int = Field(
+        default=1800,
+        ge=200,
+        validation_alias=AliasChoices(
+            "RULES_RAG_MAX_ANSWER_CHARS", "rules_rag_max_answer_chars"
+        ),
+        description="Longitud objetivo de la respuesta final en caracteres.",
+    )
+    rules_rag_rewrite_timeout_seconds: float = Field(
+        default=8.0,
+        gt=0.0,
+        validation_alias=AliasChoices(
+            "RULES_RAG_REWRITE_TIMEOUT_SECONDS", "rules_rag_rewrite_timeout_seconds"
+        ),
+        description="Timeout de la construcción de consultas autónomas (> 0).",
+    )
+    rules_rag_verify_timeout_seconds: float = Field(
+        default=20.0,
+        gt=0.0,
+        validation_alias=AliasChoices(
+            "RULES_RAG_VERIFY_TIMEOUT_SECONDS", "rules_rag_verify_timeout_seconds"
+        ),
+        description="Timeout de la verificación de fidelidad (> 0).",
+    )
+    rules_rag_retrieval_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0.0,
+        validation_alias=AliasChoices(
+            "RULES_RAG_RETRIEVAL_TIMEOUT_SECONDS", "rules_rag_retrieval_timeout_seconds"
+        ),
+        description="Timeout de la recuperación Qdrant por consulta (> 0).",
+    )
+
     # Concurrency Control & Observability (Sprint 5)
     inference_max_concurrency: int = Field(
         default=1,
@@ -275,6 +349,60 @@ class Settings(BaseSettings):
         return self.log_level
 
     @property
+    def effective_rules_rag_score_threshold(self) -> float:
+        """Strict threshold for rules_rag: RULES_* > explicit RAG_* > 0.48.
+
+        ``rag_score_threshold`` keeps a legacy default (0.015) for non-rules paths.
+        For rules_rag that implicit default must not shadow the documented rules
+        default, so a non-None ``rag_score_threshold`` is only used when it was
+        explicitly supplied (environment, ``.env`` or constructor).
+        """
+        if self.rules_rag_score_threshold is not None:
+            return float(self.rules_rag_score_threshold)
+        if (
+            self.rag_score_threshold is not None
+            and "rag_score_threshold" in self.model_fields_set
+        ):
+            return float(self.rag_score_threshold)
+        return 0.48
+
+    @property
+    def RULES_RAG_HISTORY_TURNS(self) -> int:
+        return self.rules_rag_history_turns
+
+    @property
+    def RULES_RAG_SCORE_THRESHOLD(self) -> float:
+        return self.effective_rules_rag_score_threshold
+
+    @property
+    def RULES_RAG_PER_QUERY_K(self) -> int:
+        return self.rules_rag_per_query_k
+
+    @property
+    def RULES_RAG_TOTAL_K(self) -> int:
+        return self.rules_rag_total_k
+
+    @property
+    def RULES_RAG_MAX_GENERATION_ATTEMPTS(self) -> int:
+        return self.rules_rag_max_generation_attempts
+
+    @property
+    def RULES_RAG_MAX_ANSWER_CHARS(self) -> int:
+        return self.rules_rag_max_answer_chars
+
+    @property
+    def RULES_RAG_REWRITE_TIMEOUT_SECONDS(self) -> float:
+        return self.rules_rag_rewrite_timeout_seconds
+
+    @property
+    def RULES_RAG_VERIFY_TIMEOUT_SECONDS(self) -> float:
+        return self.rules_rag_verify_timeout_seconds
+
+    @property
+    def RULES_RAG_RETRIEVAL_TIMEOUT_SECONDS(self) -> float:
+        return self.rules_rag_retrieval_timeout_seconds
+
+    @property
     def qdrant_url(self) -> str:
         return self.qdrant_uri
 
@@ -282,7 +410,7 @@ class Settings(BaseSettings):
     def mongodb_uri(self) -> str:
         return self.mongo_uri
 
-    @field_validator("rag_score_threshold", "qdrant_api", mode="before")
+    @field_validator("rag_score_threshold", "rules_rag_score_threshold", "qdrant_api", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():

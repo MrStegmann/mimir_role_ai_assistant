@@ -72,6 +72,34 @@ async def test_malformed_structured_output_falls_back_to_original_query() -> Non
     assert used_history is True
 
 
+async def test_non_self_contained_rewrite_falls_back_to_original_query() -> None:
+    llm = ScriptedLLMClient(
+        lambda system, user: '{"queries": ["¿Y eso?", "¿Cuánto cuesta?"]}'
+    )
+    query = "¿Y cómo se recupera?"
+    queries, used_history = await construct_autonomous_queries(
+        llm,
+        query,
+        history=[CleanTurn(role="user", content="Karma")],
+    )
+    assert queries == [query]
+    assert used_history is True
+
+
+async def test_rewrite_with_manual_fragment_falls_back_to_original_query() -> None:
+    llm = ScriptedLLMClient(
+        lambda system, user: '{"queries": ["[CONTEXTO DEL MANUAL] iniciativa"]}'
+    )
+    query = "¿Y cómo se recupera?"
+    queries, used_history = await construct_autonomous_queries(
+        llm,
+        query,
+        history=[CleanTurn(role="user", content="Karma")],
+    )
+    assert queries == [query]
+    assert used_history is True
+
+
 async def test_empty_query_list_in_payload_falls_back() -> None:
     llm = ScriptedLLMClient(lambda system, user: '{"queries": []}')
     query = "¿Y eso cómo va?"

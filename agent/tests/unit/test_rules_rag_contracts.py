@@ -102,6 +102,43 @@ def test_autonomous_query_set_enforces_one_to_two_cleaned_queries() -> None:
         AutonomousQuerySet(queries=["a"], extra_field="x")  # type: ignore[call-arg]
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "¿Y eso?",
+        "¿Cuánto cuesta?",
+        "¿Cómo se tira?",
+        "¿Y cómo se recupera?",
+        "[CONTEXTO DEL MANUAL] regla de iniciativa",
+        "iniciativa --- Fragmento 3",
+        "regla de combate Fuentes del manual: guia.md",
+        "doc_id: guia_combate iniciativa",
+        "iniciativa combate guia_combate.md :: Iniciativa",
+        "session_key discord:thread:1 iniciativa",
+    ],
+)
+def test_autonomous_query_set_rejects_non_self_contained_or_leaked_queries(
+    query: str,
+) -> None:
+    with pytest.raises(ValidationError):
+        AutonomousQuerySet(queries=[query])
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "iniciativa en combate",
+        "recuperación de puntos de vida",
+        "descanso largo",
+        "¿Cómo funciona la iniciativa en combate?",
+        "reglas de magia arcana",
+    ],
+)
+def test_autonomous_query_set_accepts_self_contained_queries(query: str) -> None:
+    parsed = AutonomousQuerySet(queries=[query])
+    assert parsed.queries == [query]
+
+
 def test_evidence_bundle_rejects_below_threshold_and_excess_items() -> None:
     bundle = EvidenceBundle(
         items=[_result("a", 0.9)],

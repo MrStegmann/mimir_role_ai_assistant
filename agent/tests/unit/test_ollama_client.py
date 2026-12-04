@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from dmai_agent.llm.ollama_client import (
+    DeterministicLLMClient,
     OllamaConnectionError,
     OllamaLLMClient,
     OllamaResponseError,
@@ -55,7 +56,71 @@ async def test_ollama_client_sends_expected_chat_payload_and_returns_content() -
 
 
 @pytest.mark.asyncio
-async def test_ollama_client_check_health_true_and_false() -> None:
+async def test_ollama_client_temperature_override_forces_deterministic_sampling() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "Respuesta determinista."}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = OllamaLLMClient(
+            base_url="http://localhost:11434",
+            model="llama3.1:8b",
+            temperature=0.7,
+            http_client=http_client,
+        )
+        await client.generate("SYS", "USER", temperature=0.0)
+
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert body["options"] == {"temperature": 0.0}
+
+
+class _TemperatureRecordingLLM:
+    def __init__(self) -> None:
+        self.temperatures: list[float | None] = []
+
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float | None = None,
+    ) -> str:
+        self.temperatures.append(temperature)
+        return "ok"
+
+    def close(self) -> None:
+        return None
+
+
+class _TwoArgLLM:
+    async def generate(self, system_prompt: str, user_prompt: str) -> str:
+        return "ok"
+
+    def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_deterministic_adapter_forces_zero_for_temperature_aware_clients() -> None:
+    base = _TemperatureRecordingLLM()
+    wrapped = DeterministicLLMClient(base)
+
+    assert await wrapped.generate("SYS", "USER") == "ok"
+    assert base.temperatures == [0.0]
+
+
+@pytest.mark.asyncio
+async def test_deterministic_adapter_preserves_clients_without_override() -> None:
+    wrapped = DeterministicLLMClient(_TwoArgLLM())
+
+    assert await wrapped.generate("SYS", "USER") == "ok"
+
     def ok_handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "http://localhost:11434/api/tags"
         return httpx.Response(200, json={"models": []})

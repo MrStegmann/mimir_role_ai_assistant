@@ -409,3 +409,51 @@ async def test_logs_measured_queue_wait_and_generation(monkeypatch: pytest.Monke
     assert all(
         float(record["generation_ms"]) < float(record["latency_ms"]) for record in records
     )
+
+
+class TemperatureAwareLLM:
+    """Fake client that records the deterministic override passed by the subgraph."""
+
+    def __init__(self, responder: Responder) -> None:
+        self._responder = responder
+        self.temperatures: list[float | None] = []
+
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float | None = None,
+    ) -> str:
+        self.temperatures.append(temperature)
+        return self._responder(system_prompt, user_prompt)
+
+    def close(self) -> None:
+        return None
+
+
+async def test_subgraph_forces_deterministic_temperature_for_every_llm_step() -> None:
+    responder = Responder(
+        drafts=["La iniciativa se tira con 1d10 más Agilidad."],
+        verdicts=[True],
+    )
+    llm = TemperatureAwareLLM(responder)
+    subgraph = build_rules_rag_subgraph(
+        llm_client=llm,
+        retriever=FakeHybridRetriever(results=[make_result("combate-1", 0.9)]),
+    )
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:deterministic",
+            "query": "¿Y cómo se tira?",
+            "history": [
+                CleanTurn(role="user", content="¿Cómo funciona la iniciativa en combate?"),
+                CleanTurn(role="assistant", content="La iniciativa ordena los turnos."),
+            ],
+        }
+    )
+
+    assert result["decision"] == "llm_generated"
+    assert len(llm.temperatures) >= 3  # rewrite + generation + fidelity
+    assert all(value == 0.0 for value in llm.temperatures)

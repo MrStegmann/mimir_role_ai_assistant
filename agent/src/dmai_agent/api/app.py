@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 
 from fastapi import FastAPI, HTTPException, Request
@@ -20,6 +20,8 @@ from dmai_agent.api.schemas import (
     AgentQueryRequest,
     AgentQueryResponse,
     CharacterSheetResponse,
+    GuardedContextRequest,
+    GuardedContextResponse,
     HealthResponse,
     LivenessResponse,
 )
@@ -27,90 +29,17 @@ from dmai_agent.concurrency.inference_gate import InferenceGate
 from dmai_agent.concurrency.write_serializer import WriteSerializer
 from dmai_agent.config import Settings, get_settings
 from dmai_agent.graph.workflow import AgentWorkflow
-from dmai_agent.llm.chat_model import LLMClient, LocalLLMClient
-from dmai_agent.llm.loader import LoadedModelHandle, load_local_model, resolve_quantization_and_device
+from dmai_agent.llm.ollama_client import LLMClient, OllamaLLMClient
 from dmai_agent.observability.health import HealthChecker
 from dmai_agent.observability.logging_setup import configure_logging
 from dmai_agent.persistence.admin_store import AdminStore
 from dmai_agent.persistence.mongo_store import MongoPersistenceService
-from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, compute_next_suggested_step
+from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, ConversationTurn, compute_next_suggested_step
 from dmai_agent.rag.document_registry import DocumentRegistry
 from dmai_agent.rag.embeddings import BgeM3EmbeddingProvider
 from dmai_agent.rag.qdrant_store import QdrantCorpusStore, build_qdrant_client
 from dmai_agent.rag.retriever import HybridRetriever
 from dmai_agent.rag.sync_service import CorpusSyncService
-
-
-class DeferredLocalLLMClient:
-    """Single-load LLMClient wrapper that warms up the local model in a background worker thread."""
-
-    def __init__(
-        self,
-        settings: Settings,
-        loader_fn: Callable[[Settings], LoadedModelHandle] = load_local_model,
-        client_factory: Callable[[LoadedModelHandle, int], LLMClient] | None = None,
-    ) -> None:
-        self._settings = settings
-        self._loader_fn = loader_fn
-        self._client_factory = client_factory or (
-            lambda handle, max_tokens: LocalLLMClient(
-                handle=handle,
-                max_new_tokens=max_tokens,
-                max_time=settings.llm_generation_timeout_seconds,
-            )
-        )
-        quant_initial, _, _ = resolve_quantization_and_device(
-            settings.llm_quantization,
-            settings.llm_device,
-        )
-        self.model_id: str = settings.llm_model_id
-        self.quantization_active: str = quant_initial
-        self._delegate: LLMClient | None = None
-        self._load_lock = asyncio.Lock()
-        self._closed = False
-
-    @property
-    def is_loaded(self) -> bool:
-        if self._closed or self._delegate is None:
-            return False
-        return bool(getattr(self._delegate, "is_loaded", True))
-
-    def _load_sync(self) -> LLMClient:
-        handle = self._loader_fn(self._settings)
-        self.model_id = handle.model_id
-        self.quantization_active = handle.quantization_active
-        return self._client_factory(handle, self._settings.llm_max_new_tokens)
-
-    async def ensure_loaded(self) -> LLMClient:
-        """Load the underlying local model once in a background thread under an asyncio.Lock."""
-        if self._closed:
-            raise RuntimeError("DeferredLocalLLMClient ya fue cerrado.")
-        if self._delegate is not None:
-            return self._delegate
-        async with self._load_lock:
-            if self._closed:
-                raise RuntimeError("DeferredLocalLLMClient ya fue cerrado.")
-            if self._delegate is None:
-                client = await asyncio.to_thread(self._load_sync)
-                if self._closed:
-                    client.close()
-                    raise RuntimeError("DeferredLocalLLMClient ya fue cerrado.")
-                self._delegate = client
-            return self._delegate
-
-    async def generate(self, system_prompt: str, user_prompt: str) -> str:
-        """Wait for single-load model initialization if needed, then generate deterministically."""
-        client = await self.ensure_loaded()
-        return await client.generate(system_prompt=system_prompt, user_prompt=user_prompt)
-
-    def close(self) -> None:
-        """Mark closed and release underlying delegate if already loaded."""
-        if self._closed:
-            return
-        self._closed = True
-        if self._delegate is not None:
-            self._delegate.close()
-            self._delegate = None
 
 
 @dataclass
@@ -131,7 +60,6 @@ class AgentRuntime:
     corpus_sync: CorpusSyncService | None = None
     inference_gate: InferenceGate | None = None
     write_serializer: WriteSerializer | None = None
-    _warmup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.inference_gate is None:
@@ -181,41 +109,12 @@ class AgentRuntime:
         ):
             self.corpus_sync.registry.write_serializer = self.write_serializer
 
-    async def _run_warmup(self) -> None:
-        ensure_fn = getattr(self.llm_client, "ensure_loaded", None)
-        if not callable(ensure_fn):
-            return
-        try:
-            await ensure_fn()
-            self.model_loaded = bool(getattr(self.llm_client, "is_loaded", True))
-            self.model_id = str(getattr(self.llm_client, "model_id", self.model_id))
-            self.quantization_active = str(
-                getattr(self.llm_client, "quantization_active", self.quantization_active)
-            )
-            logger.info(
-                "Carga en segundo plano del modelo local completada",
-                model_id=self.model_id,
-                quantization=self.quantization_active,
-            )
-        except asyncio.CancelledError:
-            logger.info("Carga en segundo plano del modelo local cancelada por cierre de lifespan.")
-            raise
-        except Exception as exc:
-            self.model_loaded = False
-            logger.error(f"Error durante la carga en segundo plano del modelo local: {exc}")
-
-    def start_background_warmup(self) -> None:
-        """Start background LLM loading if llm_client supports deferred warmup."""
-        if callable(getattr(self.llm_client, "ensure_loaded", None)) and self._warmup_task is None:
-            self._warmup_task = asyncio.create_task(self._run_warmup())
-
     async def aclose(self) -> None:
-        """Cancel any in-flight warmup task and cleanly release resources."""
-        if self._warmup_task is not None and not self._warmup_task.done():
-            self._warmup_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await self._warmup_task
-        self._warmup_task = None
+        """Cleanly release async/sync resources."""
+        aclose_fn = getattr(self.llm_client, "aclose", None)
+        if callable(aclose_fn):
+            with suppress(Exception):
+                await aclose_fn()
         self.close()
 
     def close(self) -> None:
@@ -236,7 +135,7 @@ class AgentRuntime:
 
 
 def build_default_runtime(settings: Settings) -> AgentRuntime:
-    """Initialize Qdrant, deferred single-load LocalLLMClient, MongoPersistenceService, and AgentWorkflow."""
+    """Initialize Qdrant, OllamaLLMClient, MongoPersistenceService, and AgentWorkflow."""
     qdrant_client = build_qdrant_client(
         qdrant_uri=settings.qdrant_uri,
         qdrant_api=settings.qdrant_api,
@@ -245,6 +144,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
     embedding_provider = BgeM3EmbeddingProvider(
         model_name=settings.embedding_model_name,
         device=settings.embedding_device,
+        max_length=settings.embedding_max_length,
     )
     threshold = settings.rag_score_threshold
     retriever = HybridRetriever(
@@ -254,7 +154,12 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         default_score_threshold=threshold,
     )
 
-    llm_client = DeferredLocalLLMClient(settings=settings)
+    llm_client = OllamaLLMClient(
+        base_url=settings.ollama_base_url,
+        model=settings.ollama_model,
+        timeout_seconds=settings.ollama_timeout_seconds,
+        temperature=settings.ollama_temperature,
+    )
     write_serializer = WriteSerializer()
     inference_gate = InferenceGate(
         max_concurrency=settings.inference_max_concurrency,
@@ -274,8 +179,8 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         score_threshold=threshold,
         top_k=settings.rag_top_k,
         session_history_window=settings.session_history_window,
-        generation_timeout_seconds=settings.llm_generation_timeout_seconds + 10.0,
-        llm_generation_timeout_seconds=settings.llm_generation_timeout_seconds,
+        generation_timeout_seconds=settings.ollama_timeout_seconds,
+        llm_generation_timeout_seconds=settings.ollama_timeout_seconds,
         context_max_chars=settings.rag_context_max_chars,
         inference_gate=inference_gate,
     )
@@ -340,7 +245,15 @@ def create_app(
             await runtime.corpus_sync.registry.ensure_indexes()
         if runtime.admin_auth is not None and runtime.admin_store is not None:
             await runtime.admin_auth.sync_admin_user(runtime.admin_store)
-        runtime.start_background_warmup()
+        embedding_provider = getattr(runtime.retriever, "embedding_provider", None)
+        warmup_fn = getattr(embedding_provider, "warmup", None)
+        if callable(warmup_fn):
+            try:
+                await asyncio.to_thread(warmup_fn)
+            except Exception as exc:
+                logger.warning(
+                    f"No se pudo precalentar el modelo de embeddings en el arranque (se cargará bajo demanda): {exc}"
+                )
         try:
             yield
         finally:
@@ -428,6 +341,42 @@ def create_app(
             persistence_available=bool(state.get("persistence_available", True)),
             character_sheet=sheet,
             next_suggested_step=next_step,
+        )
+
+    @application.post("/agent/context", response_model=GuardedContextResponse)
+    async def post_agent_context(
+        payload: GuardedContextRequest,
+        request: Request,
+    ) -> GuardedContextResponse:
+        """Dual-mode FR-001 endpoint returning validated Qdrant/MongoDB prompts or deterministic cutoff for direct Ollama consumers."""
+        runtime: AgentRuntime = request.app.state.runtime
+        recent_turns = (
+            [
+                ConversationTurn(role=msg.role, content=msg.content)
+                for msg in payload.recent_history[-4:]
+            ]
+            if payload.recent_history
+            else None
+        )
+        ctx = await runtime.workflow.prepare_context(
+            session_key=payload.session_key,
+            query=payload.query,
+            recent_history=recent_turns,
+        )
+        return GuardedContextResponse(
+            session_key=payload.session_key,
+            intent=ctx["intent"],
+            decision=ctx["decision"],
+            allow_llm=bool(ctx["allow_llm"]),
+            cutoff_message=ctx.get("cutoff_message"),
+            system_prompt=ctx.get("system_prompt"),
+            user_prompt=ctx.get("user_prompt"),
+            rewritten_query=ctx.get("rewritten_query"),
+            sources=list(ctx.get("sources", [])),
+            max_score=ctx.get("max_score"),
+            persistence_available=bool(ctx.get("persistence_available", True)),
+            character_sheet=ctx.get("character_sheet"),
+            next_suggested_step=ctx.get("next_suggested_step"),
         )
 
     @application.get(

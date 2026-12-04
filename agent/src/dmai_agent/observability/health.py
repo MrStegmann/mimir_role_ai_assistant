@@ -25,8 +25,8 @@ class HealthChecker:
         collection_name: str,
         component_timeout_seconds: float = 2.0,
         storage_collection: Any | None = None,
-        fallback_model_id: str = "Qwen/Qwen2.5-0.5B-Instruct",
-        fallback_quantization: str = "fp32",
+        fallback_model_id: str = "",
+        fallback_quantization: str = "ollama",
         fallback_model_loaded: bool | None = None,
     ) -> None:
         if component_timeout_seconds <= 0:
@@ -42,6 +42,13 @@ class HealthChecker:
         self.fallback_model_loaded = fallback_model_loaded
 
     async def _check_model_inner(self) -> ComponentHealth:
+        check_health_fn = getattr(self.llm_client, "check_health", None)
+        if callable(check_health_fn):
+            healthy = await check_health_fn(timeout_seconds=self.component_timeout_seconds)
+            if healthy:
+                return ComponentHealth(status="healthy", reason="ok")
+            return ComponentHealth(status="unhealthy", reason="unreachable")
+
         if hasattr(self.llm_client, "is_loaded"):
             loaded = bool(getattr(self.llm_client, "is_loaded"))
         elif self.fallback_model_loaded is not None:

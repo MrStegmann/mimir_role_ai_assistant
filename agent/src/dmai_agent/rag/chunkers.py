@@ -17,6 +17,7 @@ from dmai_agent.rag.metadata import (
     infer_categoria,
     infer_nivel_rango,
     infer_tipo,
+    infer_version,
 )
 from dmai_agent.rag.schemas import ChunkPayload, ChunkUnit, build_chunk_id
 
@@ -130,6 +131,7 @@ def _format_csv_rows_to_chunks(
             categoria=categoria,
             nivel_rango=nivel_rango,
             fuente=fuente,
+            version=infer_version(doc_id, filename),
         )
         enriched_text = enrich_chunk_text(raw_body, payload)
 
@@ -245,11 +247,80 @@ def _extract_markdown_sections(raw_text: str, fallback_title: str) -> list[_Mark
     return sections
 
 
+def _split_markdown_table(table_text: str, prefix_len: int, max_chars: int) -> list[str]:
+    """Split an oversized GFM table by row groups, repeating the header and separator row in each sub-table."""
+    raw_lines = [line.rstrip() for line in table_text.splitlines() if line.strip()]
+    if len(raw_lines) < 3:
+        return [table_text]
+
+    header_row = raw_lines[0]
+    sep_row = raw_lines[1]
+    if not (header_row.lstrip().startswith("|") and sep_row.lstrip().startswith("|") and "-" in sep_row):
+        return [table_text]
+
+    table_header = f"{header_row}\n{sep_row}"
+    base_overhead = prefix_len + len(table_header)
+    data_rows = raw_lines[2:]
+
+    sub_tables: list[str] = []
+    current_rows: list[str] = []
+    current_len = base_overhead
+
+    for row in data_rows:
+        row_addition = 1 + len(row)  # "\n" + row
+        if current_rows and (current_len + row_addition) > max_chars:
+            sub_tables.append(table_header + "\n" + "\n".join(current_rows))
+            current_rows = [row]
+            current_len = base_overhead + row_addition
+        else:
+            current_rows.append(row)
+            current_len += row_addition
+
+    if current_rows:
+        sub_tables.append(table_header + "\n" + "\n".join(current_rows))
+
+    return sub_tables or [table_text]
+
+
+def _split_oversized_prose(prose_text: str, prefix_len: int, max_chars: int) -> list[str]:
+    """Split an oversized prose or bullet-list block on line boundaries (keeping indented sub-bullets with parents)."""
+    lines = prose_text.splitlines()
+    if len(lines) <= 1:
+        return [prose_text]
+
+    # Group top-level items with any immediately following indented continuation/sub-bullet lines
+    items: list[str] = []
+    for line in lines:
+        if items and (line.startswith("  ") or line.startswith("\t")):
+            items[-1] = f"{items[-1]}\n{line}"
+        else:
+            items.append(line)
+
+    parts: list[str] = []
+    current_items: list[str] = []
+    current_len = prefix_len
+
+    for item in items:
+        addition = len(item) + (1 if current_items else 0)
+        if current_items and (current_len + addition) > max_chars:
+            parts.append("\n".join(current_items))
+            current_items = [item]
+            current_len = prefix_len + len(item)
+        else:
+            current_items.append(item)
+            current_len += addition
+
+    if current_items:
+        parts.append("\n".join(current_items))
+
+    return parts or [prose_text]
+
+
 def _split_section_blocks(
     section: _MarkdownSection,
     max_chars: int,
 ) -> list[str]:
-    """Assemble section blocks into chunk texts, never splitting tables or fenced stat blocks."""
+    """Assemble section blocks into chunk texts <= max_chars, splitting oversized tables and prose/list blocks."""
     header_prefix = " > ".join(section.heading_path)
     prefix_line = f"[{header_prefix}]"
 
@@ -258,28 +329,37 @@ def _split_section_blocks(
         return []
 
     full_text = f"{prefix_line}\n\n{full_body}"
-    has_protected = any(b.is_protected for b in section.blocks)
-
-    # Per research.md Section 1: only pure narrative sections (no table or fence) are split when exceeding max_chars
-    if len(full_text) <= max_chars or has_protected:
+    if len(full_text) <= max_chars:
         return [full_text]
 
-    # Split oversized prose-only sections on paragraph boundaries (\n\n) repeating parent heading path
+    prefix_overhead = len(prefix_line) + 2
+
+    # Expand oversized tables into header-preserving row groups and oversized prose/lists on line boundaries; keep fences atomic.
+    units: list[str] = []
+    for block in section.blocks:
+        text = block.text.strip()
+        if not text:
+            continue
+        if block.kind == "table" and (prefix_overhead + len(text)) > max_chars:
+            units.extend(_split_markdown_table(text, prefix_len=prefix_overhead, max_chars=max_chars))
+        elif block.kind == "prose" and (prefix_overhead + len(text)) > max_chars:
+            units.extend(_split_oversized_prose(text, prefix_len=prefix_overhead, max_chars=max_chars))
+        else:
+            units.append(text)
+
+    # Group units on block boundaries repeating the parent heading path
     sub_texts: list[str] = []
     current_parts: list[str] = []
-    current_len = len(prefix_line) + 2
+    current_len = prefix_overhead
 
-    for block in section.blocks:
-        para = block.text.strip()
-        if not para:
-            continue
-        addition = len(para) + (2 if current_parts else 0)
+    for unit in units:
+        addition = len(unit) + (2 if current_parts else 0)
         if current_parts and (current_len + addition) > max_chars:
             sub_texts.append(f"{prefix_line}\n\n" + "\n\n".join(current_parts))
-            current_parts = [para]
-            current_len = len(prefix_line) + 2 + len(para)
+            current_parts = [unit]
+            current_len = prefix_overhead + len(unit)
         else:
-            current_parts.append(para)
+            current_parts.append(unit)
             current_len += addition
 
     if current_parts:
@@ -308,9 +388,9 @@ def chunk_markdown_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUni
 
         for part_idx, text in enumerate(chunk_texts, start=1):
             section_ref = (
-                section.heading_path[-1]
+                section_path_str
                 if total_parts == 1
-                else f"{section.heading_path[-1]} (Parte {part_idx}/{total_parts})"
+                else f"{section_path_str} (Parte {part_idx}/{total_parts})"
             )
             tipo = infer_tipo(doc_id, section_path=section_path_str)
             categoria = infer_categoria(doc_id, section_path=section_path_str)
@@ -322,6 +402,7 @@ def chunk_markdown_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUni
                 categoria=categoria,
                 nivel_rango=nivel_rango,
                 fuente=fuente,
+                version=infer_version(doc_id, file_path.name),
             )
             enriched_text = enrich_chunk_text(text, payload)
 
@@ -384,6 +465,7 @@ def chunk_text_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUnit]:
             categoria=categoria,
             nivel_rango=nivel_rango,
             fuente=fuente,
+            version=infer_version(doc_id, file_path.name),
         )
         enriched_text = enrich_chunk_text(text, payload)
         chunks.append(

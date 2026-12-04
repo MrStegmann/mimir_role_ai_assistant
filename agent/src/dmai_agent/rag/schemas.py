@@ -88,7 +88,7 @@ def build_chunk_id(doc_id: str, chunk_index: int) -> str:
 
 
 class ChunkPayload(BaseModel):
-    """Mandatory 5-field metadata contract stored in Qdrant payload."""
+    """Metadata contract stored in Qdrant payload (5 mandatory fields + optional version/status)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -97,8 +97,16 @@ class ChunkPayload(BaseModel):
     categoria: CategoriaDominio = Field(..., description="Dominio temático del vocabulario controlado.")
     nivel_rango: str = Field(..., description="Nivel, rango o categoría de poder (respaldo 'general').")
     fuente: str = Field(..., description="Referencia de trazabilidad '{filename} :: {section_or_row}'.")
+    version: str = Field(
+        default="v1.0",
+        description="Versión del documento del manual (ej. 'v1.0', 'v2.0').",
+    )
+    status: Literal["oficial", "borrador", "deprecado"] = Field(
+        default="oficial",
+        description="Estado editorial del documento del manual.",
+    )
 
-    @field_validator("doc_id", "nivel_rango", "fuente", mode="before")
+    @field_validator("doc_id", "nivel_rango", "fuente", "version", mode="before")
     @classmethod
     def _validate_non_empty_string(cls, value: object) -> str:
         if not isinstance(value, str):

@@ -41,8 +41,9 @@ PROFESION_RE = re.compile(
     r"(?:profesion)\s*(?:[:=]|es|sera)?\s*([A-Za-zÁÉÍÓÚáéíóúÑñ -]{3,40}?)(?=[,.;]|\s+(?:con|(?:y\s+)?(?:raza|linaje|atributos|talentos|rasgos|hechizos|aptitudes))|$)",
     re.IGNORECASE,
 )
+# Official 7 manual attributes: Fuerza, Destreza, Constitución, Inteligencia, Voluntad, Sabiduría, Carisma
 ATRIBUTO_PAIR_RE = re.compile(
-    r"\b(Fuerza|Agilidad|Intelecto|Esp[ií]ritu|Aguante|Carisma|Destreza|Constituci[oó]n|Sabidur[ií]a|Voluntad|Percepci[oó]n)\s*[:=]?\s*(\d{1,2})\b",
+    r"\b(Fuerza|Destreza|Constituci[oó]n|Inteligencia|Voluntad|Sabidur[ií]a|Carisma)\s*[:=]?\s*(\d{1,2})\b",
     re.IGNORECASE,
 )
 _FIELD_HEADER_STOP = (
@@ -116,7 +117,7 @@ _TOPIC_KEYWORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "atributos",
         re.compile(
-            r"\b(atributos?|fuerza|agilidad|intelecto|espiritu|aguante|carisma|destreza|constitucion|sabiduria|voluntad|percepcion)\b"
+            r"\b(atributos?|fuerza|destreza|constitucion|inteligencia|voluntad|sabiduria|carisma)\b"
         ),
     ),
     ("talentos", re.compile(r"\b(talentos?)\b")),
@@ -201,11 +202,13 @@ def build_character_consultation_notes(
                 attrs_fmt = ", ".join(f"{k}: {v}" for k, v in sheet.atributos.items())
                 notes.append(
                     f"Ya tienes atributos registrados en tu ficha ({attrs_fmt}). "
-                    "Puedes añadir o actualizar valores indicando, por ejemplo, `Fuerza 15, Intelecto 14`."
+                    "Puedes añadir o actualizar valores indicando, por ejemplo, `Fuerza 3, Inteligencia 2` "
+                    "(recuerda los techos del manual: Novato ≤ 3, Normal ≤ 6)."
                 )
             else:
                 notes.append(
-                    "Aún no tienes **Atributos** registrados en tu ficha; puedes asignarlos con pares como `Fuerza 14, Agilidad 12`."
+                    "Aún no tienes **Atributos** registrados en tu ficha; puedes asignarlos con pares como "
+                    "`Fuerza 2, Destreza 3` (techos del manual: Novato ≤ 3, Normal ≤ 6)."
                 )
         elif topic == "talentos":
             if sheet.talentos:

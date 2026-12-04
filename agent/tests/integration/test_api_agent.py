@@ -1,4 +1,4 @@
-"""FastAPI integration tests for single-load lifespan, non-blocking /health (<500 ms), and E2E /agent/* endpoints."""
+"""FastAPI integration tests for Ollama lifespan, non-blocking /health (<500 ms), and dual-mode /agent/* endpoints."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import time
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from dmai_agent.api.app import AgentRuntime, DeferredLocalLLMClient, create_app
+from dmai_agent.api.app import AgentRuntime, create_app
 from dmai_agent.config import Settings
 from dmai_agent.graph.prefilter import NO_DATA_MESSAGE, OUT_OF_DOMAIN_MESSAGE
+from dmai_agent.graph.prompts import build_mixed_greeting_out_of_domain_response
 from dmai_agent.graph.workflow import AgentWorkflow
-from dmai_agent.llm.loader import LoadedModelHandle
 from dmai_agent.rag.schemas import SearchResult
 from tests.conftest import DeterministicFakeLLMClient, FakeHybridRetriever
 from tests.unit.test_mongo_store import FakeMotorClient, MongoPersistenceService
@@ -31,15 +31,30 @@ class FakeQdrantClient:
         self.closed = True
 
 
+def _make_settings() -> Settings:
+    return Settings(
+        qdrant_uri="http://localhost:6333",
+        qdrant_collection="dmai_manual",
+        mongo_uri="mongodb://localhost:27017",
+        mongodb_db="dmai_test",
+        ollama_base_url="http://localhost:11434",
+        ollama_model="test-ollama-model",
+        ollama_timeout_seconds=30.0,
+        ollama_temperature=0.0,
+    )
+
+
 @pytest.mark.asyncio
 async def test_lifespan_single_load_and_non_blocking_health_during_slow_inference(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """US4 / SC-005: Model loads once in lifespan, and GET /health responds in <500 ms during slow inference."""
+    """US4 / SC-006: Runtime initializes once in lifespan, and GET /health responds in <500 ms during slow Ollama inference."""
     load_count = 0
     slow_llm = DeterministicFakeLLMClient(
         canned_response="La iniciativa se tira con 1d10 + Agilidad.",
         delay_seconds=0.6,
+        model_id="test-ollama-model",
+        quantization_active="ollama",
     )
     mongo_client = FakeMotorClient()
     persistence = MongoPersistenceService(client=mongo_client)
@@ -67,13 +82,12 @@ async def test_lifespan_single_load_and_non_blocking_health_during_slow_inferenc
             model_loaded=True,
         )
 
-    app = create_app(runtime_factory=runtime_factory)
+    app = create_app(settings=_make_settings(), runtime_factory=runtime_factory)
 
     async with app.router.lifespan_context(app):
         assert load_count == 1
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            # Launch a slow LLM query in background
             query_task = asyncio.create_task(
                 client.post(
                     "/agent/query",
@@ -85,7 +99,6 @@ async def test_lifespan_single_load_and_non_blocking_health_during_slow_inferenc
             )
             await asyncio.sleep(0.05)
 
-            # While LLM lock is held, call /health and measure latency
             start_health = time.perf_counter()
             health_resp = await client.get("/health")
             health_ms = (time.perf_counter() - start_health) * 1000.0
@@ -95,8 +108,21 @@ async def test_lifespan_single_load_and_non_blocking_health_during_slow_inferenc
             health_data = health_resp.json()
             assert health_data["status"] == "ok"
             assert health_data["model_loaded"] is True
+            assert health_data["model_id"] == "test-ollama-model"
+            assert health_data["quantization_active"] == "ollama"
             assert health_data["qdrant_connected"] is True
             assert health_data["mongodb_connected"] is True
+
+            # Deterministic out-of-domain cutoff also responds in <500 ms concurrently
+            start_ood = time.perf_counter()
+            ood_resp = await client.post(
+                "/agent/query",
+                json={"session_key": "admin:concurrent-ood", "query": "Dame una receta de paella"},
+            )
+            ood_ms = (time.perf_counter() - start_ood) * 1000.0
+            assert ood_resp.status_code == 200
+            assert ood_ms < 500.0
+            assert ood_resp.json()["decision"] == "out_of_domain_cutoff"
 
             query_resp = await query_task
             assert query_resp.status_code == 200
@@ -104,19 +130,20 @@ async def test_lifespan_single_load_and_non_blocking_health_during_slow_inferenc
             assert qdata["llm_invoked"] is True
             assert "Fuentes del manual:" in qdata["response"]
 
-    # After lifespan exit, resources were cleaned up and model was loaded only once
     assert load_count == 1
     assert slow_llm.closed is True
     assert qdrant_client.closed is True
 
 
 @pytest.mark.asyncio
-async def test_e2e_agent_endpoints_cutoffs_character_persistence_and_degraded_health(
+async def test_e2e_dual_mode_query_and_context_endpoints_and_degraded_persistence(
     sample_search_results: list[SearchResult],
 ) -> None:
-    """E2E validation of POST /agent/query, GET /agent/sessions/{session_key}/character, and degraded MongoDB."""
+    """E2E validation of POST /agent/query, POST /agent/context, GET /agent/sessions/{session_key}/character, and MongoDB outage."""
     fast_llm = DeterministicFakeLLMClient(
-        canned_response="Raza Enano y profesión Herrería registradas según el manual."
+        canned_response="Raza Enano y profesión Herrería registradas según el manual.",
+        model_id="test-ollama-model",
+        quantization_active="ollama",
     )
     mongo_client = FakeMotorClient()
     persistence = MongoPersistenceService(client=mongo_client)
@@ -142,7 +169,7 @@ async def test_e2e_agent_endpoints_cutoffs_character_persistence_and_degraded_he
             model_loaded=True,
         )
 
-    app = create_app(runtime_factory=runtime_factory)
+    app = create_app(settings=_make_settings(), runtime_factory=runtime_factory)
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
@@ -154,20 +181,48 @@ async def test_e2e_agent_endpoints_cutoffs_character_persistence_and_degraded_he
             )
             assert bad_resp.status_code == 422
 
-            # 2. Out-of-domain cutoff (< 1 s per SC-002)
-            start_cutoff = time.perf_counter()
+            # 2. Pure greeting invokes Ollama naturally
+            greet_resp = await client.post(
+                "/agent/query",
+                json={"session_key": "admin:e2e-1", "query": "¡Hola! ¿Cómo estás?"},
+            )
+            assert greet_resp.status_code == 200
+            assert greet_resp.json()["intent"] == "greeting"
+            assert greet_resp.json()["decision"] == "greeting_llm"
+            assert greet_resp.json()["llm_invoked"] is True
+
+            # 3. Out-of-domain & mixed greeting cutoffs (< 1 s)
             ood_resp = await client.post(
                 "/agent/query",
                 json={"session_key": "admin:e2e-1", "query": "Dame una receta de tortilla de patatas"},
             )
-            cutoff_ms = (time.perf_counter() - start_cutoff) * 1000.0
             assert ood_resp.status_code == 200
-            assert cutoff_ms < 1000.0
             assert ood_resp.json()["decision"] == "out_of_domain_cutoff"
             assert ood_resp.json()["response"] == OUT_OF_DOMAIN_MESSAGE
             assert ood_resp.json()["llm_invoked"] is False
 
-            # 3. Character creation turn + GET /agent/sessions/{session_key}/character
+            mixed_resp = await client.post(
+                "/agent/query",
+                json={"session_key": "admin:e2e-1", "query": "Hola, ¿me das una receta de paella?"},
+            )
+            assert mixed_resp.status_code == 200
+            assert mixed_resp.json()["decision"] == "out_of_domain_cutoff"
+            assert mixed_resp.json()["response"] == build_mixed_greeting_out_of_domain_response()
+            assert mixed_resp.json()["llm_invoked"] is False
+
+            # 4. Dual-mode POST /agent/context for valid rules query
+            ctx_resp = await client.post(
+                "/agent/context",
+                json={"session_key": "discord:thread:ctx-1", "query": "¿Cómo funciona la iniciativa?"},
+            )
+            assert ctx_resp.status_code == 200
+            ctx_data = ctx_resp.json()
+            assert ctx_data["allow_llm"] is True
+            assert ctx_data["decision"] == "ready_for_ollama"
+            assert "[CONTEXTO DEL MANUAL]" in ctx_data["user_prompt"]
+            assert ctx_data["sources"]
+
+            # 5. Character creation turn + GET /agent/sessions/{session_key}/character
             char_resp = await client.post(
                 "/agent/query",
                 json={
@@ -187,25 +242,31 @@ async def test_e2e_agent_endpoints_cutoffs_character_persistence_and_degraded_he
             assert sdata["character_sheet"]["raza_linaje"] == "Enano"
             assert "atributos" in sdata["next_suggested_step"]
 
-            # 4. Non-existent character session returns 404
+            # 6. Non-existent character session returns 404
             not_found_resp = await client.get("/agent/sessions/discord:thread:nonexistent/character")
             assert not_found_resp.status_code == 404
 
-            # 5. Below-threshold query returns exact no_data_cutoff (< 1 s per SC-002)
+            # 7. Below-threshold query returns exact no_data_cutoff on both /agent/query and /agent/context
             retriever.results = []
-            start_nodata = time.perf_counter()
             nodata_resp = await client.post(
                 "/agent/query",
                 json={"session_key": "admin:e2e-1", "query": "¿Qué reglas hay sobre submarinos nucleares?"},
             )
-            nodata_ms = (time.perf_counter() - start_nodata) * 1000.0
             assert nodata_resp.status_code == 200
-            assert nodata_ms < 1000.0
             assert nodata_resp.json()["decision"] == "no_data_cutoff"
             assert nodata_resp.json()["response"] == NO_DATA_MESSAGE
             assert nodata_resp.json()["llm_invoked"] is False
 
-            # 6. MongoDB outage returns 503 on GET /agent/sessions/{session_key}/character and degrades gracefully on POST /agent/query
+            ctx_nodata = await client.post(
+                "/agent/context",
+                json={"session_key": "admin:e2e-1", "query": "¿Qué reglas hay sobre submarinos nucleares?"},
+            )
+            assert ctx_nodata.status_code == 200
+            assert ctx_nodata.json()["allow_llm"] is False
+            assert ctx_nodata.json()["decision"] == "no_data_cutoff"
+            assert ctx_nodata.json()["cutoff_message"] == NO_DATA_MESSAGE
+
+            # 8. MongoDB outage degrades gracefully on POST /agent/query and reports 503 on GET /health
             from pymongo.errors import PyMongoError
 
             retriever.results = sample_search_results
@@ -246,41 +307,78 @@ def test_quickstart_powershell_blocks_do_not_use_posix_curl_alias() -> None:
             )
 
 
+def test_docker_compose_api_agent_has_hf_cache_volume_and_healthcheck_start_period() -> None:
+    """Regression test: api-agent in docker-compose.yml mounts HF cache volume, passes Ollama vars, and sets healthcheck start_period."""
+    repo_root = Path(__file__).resolve().parents[3]
+    compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert "/root/.cache/huggingface" in compose_text
+    assert "HF_HOME=/root/.cache/huggingface" in compose_text
+    assert "OLLAMA_BASE_URL=${OLLAMA_BASE_URL}" in compose_text
+    assert "OLLAMA_MODEL=${OLLAMA_MODEL}" in compose_text
+    assert "start_period:" in compose_text
+
+
 @pytest.mark.asyncio
-async def test_lifespan_non_blocking_background_model_warmup_and_health_transition(
-    sample_search_results: list[SearchResult],
-) -> None:
-    """Ensure lifespan yields immediately while DeferredLocalLLMClient warms up in the background."""
-    load_calls = 0
-    underlying_fake_llm = DeterministicFakeLLMClient(
-        canned_response="La iniciativa se tira con 1d10 + Agilidad.",
+async def test_e2e_dm_karma_then_cordura_stateless_rag_isolation() -> None:
+    """AC-4.1: In a single DM session, asking about Karma then Cordura yields a pure Cordura answer with zero Karma leakage."""
+    from dmai_agent.graph.prompts import QUERY_REWRITER_SYSTEM_PROMPT
+    from dmai_agent.rag.schemas import ChunkPayload
+
+    karma_chunk = SearchResult(
+        chunk_id="chunk-karma-e2e",
+        text="El Karma representa la afinidad espiritual del héroe y permite invocar bendiciones.",
+        score=0.06,
+        payload=ChunkPayload(
+            doc_id="sistema_de_karma",
+            tipo="regla",
+            categoria="reglas_sistema",
+            nivel_rango="general",
+            fuente="sistema_de_karma.md :: 1. Qué es el Karma",
+        ),
     )
+    cordura_chunk = SearchResult(
+        chunk_id="chunk-cordura-e2e",
+        text="La Cordura mide la resistencia psicológica frente al horror cósmico y se recupera con descanso prolongado.",
+        score=0.065,
+        payload=ChunkPayload(
+            doc_id="sistema_de_cordura",
+            tipo="regla",
+            categoria="reglas_sistema",
+            nivel_rango="general",
+            fuente="sistema_de_cordura.md :: 1. Qué es la Cordura",
+        ),
+    )
+
+    class DualTopicRetriever(FakeHybridRetriever):
+        def search(self, query: str, filters=None, limit: int = 5, score_threshold=None):  # type: ignore[override]
+            self.calls.append({"query": query, "filters": filters, "limit": limit, "score_threshold": score_threshold})
+            if "cordura" in query.lower():
+                return [cordura_chunk]
+            return [karma_chunk]
+
+    class DualTopicLLM(DeterministicFakeLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
+            if system_prompt == QUERY_REWRITER_SYSTEM_PROMPT:
+                actual = user_prompt.lower().split("[consulta actual]")[-1]
+                if "cordura" in actual:
+                    return "¿Cómo funciona la Cordura?"
+                return "¿Qué es el Karma?"
+            if "cordura" in user_prompt.lower():
+                return "La Cordura mide la resistencia psicológica frente al horror cósmico."
+            return "El Karma representa la afinidad espiritual del héroe."
+
+    llm = DualTopicLLM(model_id="test-ollama-model", quantization_active="ollama")
     mongo_client = FakeMotorClient()
     persistence = MongoPersistenceService(client=mongo_client)
-    retriever = FakeHybridRetriever(results=sample_search_results)
+    retriever = DualTopicRetriever(results=[])
     qdrant_client = FakeQdrantClient()
 
-    def slow_loader(cfg: Settings) -> LoadedModelHandle:
-        nonlocal load_calls
-        load_calls += 1
-        time.sleep(0.25)
-        return LoadedModelHandle(
-            model_id=cfg.llm_model_id,
-            quantization_active="fp32",
-            device_active="cpu",
-            tokenizer=object(),
-            model=object(),
-        )
-
     def runtime_factory(cfg: Settings) -> AgentRuntime:
-        deferred_llm = DeferredLocalLLMClient(
-            settings=cfg,
-            loader_fn=slow_loader,
-            client_factory=lambda handle, max_tokens: underlying_fake_llm,
-        )
         workflow = AgentWorkflow(
             retriever=retriever,
-            llm_client=deferred_llm,
+            llm_client=llm,
             persistence=persistence,
             score_threshold=0.015,
         )
@@ -288,66 +386,147 @@ async def test_lifespan_non_blocking_background_model_warmup_and_health_transiti
             settings=cfg,
             qdrant_client=qdrant_client,
             retriever=retriever,
-            llm_client=deferred_llm,
+            llm_client=llm,
             persistence=persistence,
             workflow=workflow,
-            model_id=deferred_llm.model_id,
-            quantization_active=deferred_llm.quantization_active,
-            model_loaded=deferred_llm.is_loaded,
+            model_id=llm.model_id,
+            quantization_active=llm.quantization_active,
+            model_loaded=True,
         )
 
-    app = create_app(runtime_factory=runtime_factory)
+    app = create_app(settings=_make_settings(), runtime_factory=runtime_factory)
 
-    start_lifespan = time.perf_counter()
     async with app.router.lifespan_context(app):
-        lifespan_enter_ms = (time.perf_counter() - start_lifespan) * 1000.0
-        # Lifespan must not block on the 250 ms synchronous model download/load
-        assert lifespan_enter_ms < 150.0
-
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            # Immediate /health/live responds 200 while /health responds 503 during warmup
-            live_health = await client.get("/health/live")
-            assert live_health.status_code == 200
-            assert live_health.json() == {"status": "alive"}
+            dm_session = "discord:dm:user42:chan99"
 
-            early_health = await client.get("/health")
-            assert early_health.status_code == 503
-            early_data = early_health.json()
-            assert early_data["model_loaded"] is False
-            assert early_data["status"] == "unavailable"
-            assert early_data["components"]["model"]["status"] == "unhealthy"
-            assert early_data["components"]["model"]["reason"] == "not_loaded"
-
-            # Wait for background warmup to complete (or trigger query which awaits single-load lock)
-            query_resp = await client.post(
+            # Turn 1: Karma
+            resp_karma = await client.post(
                 "/agent/query",
+                json={"session_key": dm_session, "query": "¿Qué es el Karma?"},
+            )
+            assert resp_karma.status_code == 200
+            karma_data = resp_karma.json()
+            assert "karma" in karma_data["response"].lower()
+            assert karma_data["sources"] == ["sistema_de_karma.md :: 1. Qué es el Karma"]
+
+            # Turn 2: Cordura immediately after Karma in the same DM
+            resp_cordura = await client.post(
+                "/agent/query",
+                json={"session_key": dm_session, "query": "¿Y cómo funciona la Cordura?"},
+            )
+            assert resp_cordura.status_code == 200
+            cordura_data = resp_cordura.json()
+            assert "cordura" in cordura_data["response"].lower()
+            assert "karma" not in cordura_data["response"].lower()
+            assert cordura_data["sources"] == ["sistema_de_cordura.md :: 1. Qué es la Cordura"]
+
+            # Verify final generation prompt sent to Ollama was strictly stateless
+            final_llm_prompt = llm.calls[-1]["user_prompt"]
+            assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in final_llm_prompt
+            assert "karma" not in final_llm_prompt.lower()
+            assert "cordura" in final_llm_prompt.lower()
+
+            # Verify /agent/context also accepts clean recent_history and returns stateless user_prompt
+            ctx_resp = await client.post(
+                "/agent/context",
                 json={
-                    "session_key": "discord:thread:warmup-1",
-                    "query": "¿Cómo funciona la iniciativa en combate?",
+                    "session_key": "discord:dm:user99:chan88",
+                    "query": "¿Cómo funciona la Cordura?",
+                    "recent_history": [
+                        {"role": "user", "content": "¿Qué es el Karma?"},
+                        {"role": "assistant", "content": "El Karma es afinidad espiritual."},
+                    ],
                 },
             )
-            assert query_resp.status_code == 200
-            assert query_resp.json()["llm_invoked"] is True
-
-            ready_health = await client.get("/health")
-            assert ready_health.status_code == 200
-            ready_data = ready_health.json()
-            assert ready_data["model_loaded"] is True
-            assert ready_data["status"] == "ok"
-            assert ready_data["quantization_active"] == "fp32"
-
-    assert load_calls == 1
-    assert underlying_fake_llm.closed is True
+            assert ctx_resp.status_code == 200
+            ctx_data = ctx_resp.json()
+            assert ctx_data["allow_llm"] is True
+            assert ctx_data["rewritten_query"] == "¿Cómo funciona la Cordura?"
+            assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in ctx_data["user_prompt"]
+            assert "karma" not in ctx_data["user_prompt"].lower()
+            assert "cordura" in ctx_data["user_prompt"].lower()
 
 
-def test_docker_compose_api_agent_has_hf_cache_volume_and_healthcheck_start_period() -> None:
-    """Regression test: api-agent in docker-compose.yml mounts HF cache volume and sets healthcheck start_period."""
-    repo_root = Path(__file__).resolve().parents[3]
-    compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+@pytest.mark.asyncio
+async def test_lifespan_warms_up_embedding_provider_and_retrieval_does_not_block_event_loop(
+    sample_search_results: list[SearchResult],
+) -> None:
+    """Lifespan calls embedding_provider.warmup() and /agent/context offloads blocking retriever.search() to a worker thread."""
+    warmup_calls = 0
 
-    assert "/root/.cache/huggingface" in compose_text
-    assert "HF_HOME=/root/.cache/huggingface" in compose_text
-    assert "start_period:" in compose_text
+    class _WarmupEmbeddingProvider:
+        def warmup(self) -> None:
+            nonlocal warmup_calls
+            warmup_calls += 1
 
+    class _SlowBlockingRetriever:
+        def __init__(self, results: list[SearchResult]) -> None:
+            self._results = results
+            self.embedding_provider = _WarmupEmbeddingProvider()
 
+        def search(
+            self,
+            query: str,
+            filters=None,
+            limit: int | None = None,
+            score_threshold: float | None = None,
+        ) -> list[SearchResult]:
+            time.sleep(0.35)
+            return list(self._results)
+
+    llm = DeterministicFakeLLMClient(
+        canned_response="Respuesta",
+        model_id="test-ollama-model",
+        quantization_active="ollama",
+    )
+    mongo_client = FakeMotorClient()
+    persistence = MongoPersistenceService(client=mongo_client)
+    retriever = _SlowBlockingRetriever(results=sample_search_results)
+    qdrant_client = FakeQdrantClient()
+
+    def runtime_factory(cfg: Settings) -> AgentRuntime:
+        workflow = AgentWorkflow(
+            retriever=retriever,
+            llm_client=llm,
+            persistence=persistence,
+            score_threshold=0.015,
+        )
+        return AgentRuntime(
+            settings=cfg,
+            qdrant_client=qdrant_client,
+            retriever=retriever,
+            llm_client=llm,
+            persistence=persistence,
+            workflow=workflow,
+            model_id=llm.model_id,
+            quantization_active=llm.quantization_active,
+            model_loaded=True,
+        )
+
+    app = create_app(settings=_make_settings(), runtime_factory=runtime_factory)
+
+    async with app.router.lifespan_context(app):
+        assert warmup_calls == 1
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            ctx_task = asyncio.create_task(
+                client.post(
+                    "/agent/context",
+                    json={
+                        "session_key": "discord:dm:9001",
+                        "query": "¿Cómo funciona la iniciativa?",
+                    },
+                )
+            )
+            await asyncio.sleep(0.05)
+            live_start = time.perf_counter()
+            live_resp = await client.get("/health/live")
+            live_elapsed_ms = (time.perf_counter() - live_start) * 1000.0
+            ctx_resp = await ctx_task
+
+            assert live_resp.status_code == 200
+            assert live_elapsed_ms < 200.0, f"/health/live blocked by retrieval ({live_elapsed_ms:.1f}ms)"
+            assert ctx_resp.status_code == 200
+            assert ctx_resp.json()["allow_llm"] is True

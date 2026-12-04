@@ -36,7 +36,7 @@ class BgeM3EmbeddingProvider:
         self,
         model_name: str,
         device: str,
-        max_length: int = 512,
+        max_length: int = 1024,
         batch_size: int = 16,
     ) -> None:
         self.model_name = model_name
@@ -46,6 +46,10 @@ class BgeM3EmbeddingProvider:
         self._tokenizer = None
         self._model = None
         self._special_token_ids: set[int] = set()
+
+    def warmup(self) -> None:
+        """Preload tokenizer and embedding model into memory during service startup."""
+        self._ensure_loaded()
 
     def _ensure_loaded(self) -> None:
         if self._model is not None and self._tokenizer is not None:

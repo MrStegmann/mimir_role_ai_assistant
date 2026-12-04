@@ -111,3 +111,40 @@ def test_100_percent_manual_corpus_metadata_compliance(manual_dir: Path) -> None
     # Verify all 8 TipoContenido values are represented across the official manual
     assert seen_tipos == set(VALID_TIPOS)
     assert len(seen_categorias) >= 15
+
+
+def test_updated_metadata_mappings_and_version_status_defaults() -> None:
+    from dmai_agent.rag.metadata import infer_version
+
+    assert infer_tipo("hechizos_de_elune") == "hechizo"
+    assert infer_categoria("hechizos_de_elune") == "elune"
+
+    assert infer_tipo("hechizos_de_nigromancia") == "hechizo"
+    assert infer_categoria("hechizos_de_nigromancia") == "nigromancia"
+
+    assert infer_categoria("gu_a_de_creaci_n_y_balance_de_hechizos_v1_0") == "reglas_sistema"
+
+    assert infer_version("gu_a_oficial_para_usuarios_de_la_luz_sagrada_v2_0") == "v2.0"
+    assert infer_version("gu_a_oficial_de_combate_v1_0") == "v1.0"
+
+    default_payload = ChunkPayload(
+        doc_id="hechizos_de_elune",
+        tipo="hechizo",
+        categoria="elune",
+        nivel_rango="Básico",
+        fuente="hechizos_de_elune.csv :: Fila 2",
+    )
+    assert default_payload.version == "v1.0"
+    assert default_payload.status == "oficial"
+
+    v2_payload = build_validated_payload(
+        doc_id="gu_a_oficial_para_usuarios_de_la_luz_sagrada_v2_0",
+        tipo="clase",
+        categoria="luz_sagrada",
+        nivel_rango="general",
+        fuente="gu_a_oficial_para_usuarios_de_la_luz_sagrada_v2_0.md :: Luz Sagrada",
+        version="v2.0",
+        status="oficial",
+    )
+    assert v2_payload.version == "v2.0"
+    assert v2_payload.status == "oficial"

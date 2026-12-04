@@ -1,77 +1,58 @@
-# Quickstart: Agente Conversacional con Guardrails y Creación Guiada
+# Quickstart: Validación de RAG y Guardrails para Ollama
 
-**Feature**: `002-rag-agent-guardrails` | **Date**: 2026-11-27
+**Feature**: `002-rag-agent-guardrails` | **Date**: 2026-12-02
 
-## 1. Prerrequisitos
+## Prerrequisitos
 
-- Python 3.11+ y `uv` instalado.
-- Instancias accesibles por URI de **Qdrant** y **MongoDB**.
-- Variables de entorno configuradas en `.env` (a partir de `.env.example`, sin exponer datos sensibles):
-  - `QDRANT_URI`, `QDRANT_API` (opcional según instancia), `QDRANT_COLLECTION`, `RAG_TOP_K`, `RAG_SCORE_THRESHOLD`
-  - `LLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct`, `LLM_QUANTIZATION`, `LLM_DEVICE`, `LLM_MAX_NEW_TOKENS`, `HF_TOKEN` (opcional)
-  - `MONGO_URI`, `MONGODB_DB`, `SESSION_HISTORY_WINDOW`
+1. Instancia local de **Ollama** ejecutándose con el modelo configurado descargado (`ollama list`).
+2. Corpus del manual indexado en **Qdrant** (`QDRANT_URI`) según `001-corpus-rag-qdrant`.
+3. Instancia de **MongoDB** accesible mediante `MONGO_URI`.
+4. Archivo `.env` en la raíz del repositorio (basado en `.env.example`) con todas las variables obligatorias, incluyendo `OLLAMA_BASE_URL` y `OLLAMA_MODEL` sin valores vacíos.
 
-## 2. Verificar Corpus Base en Qdrant y MongoDB
+## Arranque y Validación de Entorno
 
-1. Asegurar que el corpus de `docs/manual/` está indexado contra `QDRANT_URI` y registrado en la colección `documents` de `MONGO_URI`:
-   ```powershell
-   cd agent
-   uv run python -m dmai_agent.rag.ingest --manual-dir ../docs/manual
-   ```
-
-## 3. Ejecutar la Suite de Pruebas Automatizadas
-
-Desde `agent/`:
-```powershell
-uv run pytest
-```
-Esto valida de forma rápida (con dobles deterministas en memoria para el LLM, Qdrant y MongoDB):
-- Pre-filtro determinista (saludos, fuera de dominio, sistemas externos prohibidos, inyección de prompt, intención de personaje).
-- Flujo obligatorio *Tool-First* de LangGraph (ninguna generación sin consulta previa a Qdrant).
-- Corte exacto `"No tengo datos sobre esa consulta en el manual"` cuando no hay fragmentos sobre `RAG_SCORE_THRESHOLD`.
-- Calentamiento en segundo plano (`DeferredLocalLLMClient`), uso de `dtype` nativo, serialización asíncrona del modelo `Qwen/Qwen2.5-0.5B-Instruct` y respuesta no bloqueante de `/health`.
-- Persistencia de historial y ficha 1:1 en MongoDB vía URI + degradación con gracia si MongoDB no responde.
-
-## 4. Validación End-to-End del Servicio FastAPI
-
-1. Arrancar la API (calentamiento único no bloqueante de `Qwen/Qwen2.5-0.5B-Instruct` en `lifespan`):
+1. **Validación estricta de `.env` (FR-002)**:
+   - Ejecutar `api-agent` o `discord-bot` sin `OLLAMA_BASE_URL` o `OLLAMA_MODEL` definidos: el proceso debe fallar de forma inmediata y explícita con error de validación, sin usar ningún modelo ni URL hardcodeada.
+2. **Arranque normal con `uv`**:
    ```powershell
    cd agent
    uv run uvicorn dmai_agent.api.app:app --host 0.0.0.0 --port 8000
    ```
-2. Comprobar estado del servicio (`/health` responde `< 500 ms` e informa `model_id: "Qwen/Qwen2.5-0.5B-Instruct"`):
-   ```powershell
-   Invoke-RestMethod -Uri "http://localhost:8000/health"
-   ```
-3. Probar consulta válida con cita obligatoria:
-   ```powershell
-   $body = @{
-     session_key = "admin:smoke1"
-     query       = "¿Cómo funciona la iniciativa en combate?"
-   } | ConvertTo-Json -Compress
-   Invoke-RestMethod -Method Post -Uri "http://localhost:8000/agent/query" `
-     -ContentType "application/json; charset=utf-8" `
-     -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
-   ```
-   **Resultado esperado**: Respuesta generada con `Qwen/Qwen2.5-0.5B-Instruct` basada únicamente en el manual con bloque `Fuentes del manual:` y `llm_invoked: true`.
-4. Probar corte determinista fuera de dominio y sin datos:
-   ```powershell
-   $body = @{
-     session_key = "admin:smoke1"
-     query       = "Dame una receta de tortilla de patatas"
-   } | ConvertTo-Json -Compress
-   Invoke-RestMethod -Method Post -Uri "http://localhost:8000/agent/query" `
-     -ContentType "application/json; charset=utf-8" `
-     -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
-   ```
-   **Resultado esperado**: `decision: "out_of_domain_cutoff"`, `llm_invoked: false`, respuesta en `< 1 s`.
-5. Probar creación guiada y persistencia tras reinicio en MongoDB vía `MONGO_URI`:
-   - Enviar turnos a `POST /agent/query` definiendo raza, profesión o hechizos bajo `session_key: "discord:thread:test-1"`.
-   - Reiniciar `uvicorn` y consultar la ficha persistida:
-     ```powershell
-     Invoke-RestMethod -Uri "http://localhost:8000/agent/sessions/discord:thread:test-1/character"
-     ```
-   - **Resultado esperado**: La ficha parcial y el historial reciente siguen disponibles desde MongoDB.
-6. Probar degradación con gracia ante indisponibilidad temporal de `MONGO_URI`:
-   - Simular inaccesibilidad temporal del endpoint de MongoDB y enviar una consulta de reglas.
-   - **Resultado esperado**: El agente responde la regla usando Qdrant y notifica que la persistencia no está disponible (`persistence_available: false`) sin exponer datos de conexión.
+3. **Comprobación de salud no bloqueante (FR-003, SC-006)**:
+   - Consultar `GET http://localhost:8000/health` (incluso durante una generación activa en Ollama).
+   - Resultado esperado: HTTP `200`, respuesta en `< 500 ms`, `model_id` coincidente con `OLLAMA_MODEL` y estado saludable de Qdrant y MongoDB.
+
+## Escenarios de Validación End-to-End
+
+### 1. Saludo Natural por Ollama (SC-001, FR-005)
+- **Acción**: Enviar `POST /agent/query` con `{"session_key": "admin:smoke-1", "query": "¡Hola! ¿Cómo estás?"}`.
+- **Resultado esperado**: `intent="greeting"`, `decision="greeting_llm"`, `llm_invoked=true`, respuesta natural y cercana generada por Ollama sin requerir fragmentos de Qdrant.
+
+### 2. Rechazo Fuera de Dominio y Saludo Mixto (SC-003, FR-006)
+- **Acción A**: Enviar `POST /agent/query` con `{"session_key": "admin:smoke-1", "query": "Dame una receta de paella"}` o `"¿Cómo funciona un paladín en D&D 5e?"`.
+- **Resultado esperado A**: `intent="out_of_domain"`, `decision="out_of_domain_cutoff"`, `llm_invoked=false`, rechazo sin responder al tema externo.
+- **Acción B**: Enviar `"Hola, ¿me das una receta de paella?"`.
+- **Resultado esperado B**: Saludo cordial seguido del rechazo fuera de dominio, sin contenido de la receta.
+
+### 3. Corte por Ausencia de Datos sin Invocar a Ollama (FR-007)
+- **Acción**: Enviar `POST /agent/query` con una consulta inexistente en Qdrant ni en MongoDB (p. ej. `"¿Cuántos puntos de mana cuesta el hechizo Megalaser Cuántico?"`).
+- **Resultado esperado**: `decision="no_data_cutoff"`, `llm_invoked=false`, respuesta exacta `"No tengo datos sobre esa consulta en el manual"`.
+
+### 4. Respuesta Basada en Qdrant con Citas y Cero Relleno de Vacíos (SC-002, SC-004, FR-008, FR-009)
+- **Acción**: Enviar `POST /agent/query` sobre una regla indexada pidiendo además un detalle no presente en el manual.
+- **Resultado esperado**: `llm_invoked=true`, respuesta basada exclusivamente en los fragmentos recuperados con cita en `sources` (`payload.fuente`), e indicación explícita de que no dispone del detalle ausente sin inventarlo.
+
+### 5. Contexto Validado para Consumidores Directos de Ollama (FR-001)
+- **Acción**: Enviar `POST /agent/context` con la misma consulta de reglas y otra consulta fuera de dominio.
+- **Resultado esperado**: Devuelve `allow_llm=true` con `system_prompt`, `user_prompt` y `sources` para la consulta válida; devuelve `allow_llm=false` y `cutoff_message` para la consulta fuera de dominio o sin datos.
+
+### 6. Persistencia de Sesión y Ficha 1:1 tras Reinicio (SC-005, FR-010, FR-011)
+- **Acción**: Definir atributos/raza en `"discord:thread:smoke-2"`, reiniciar `api-agent` y consultar `GET /agent/sessions/discord:thread:smoke-2/character` o enviar un nuevo turno.
+- **Resultado esperado**: La ficha y el historial reciente siguen disponibles desde MongoDB bajo el mismo `session_key`.
+
+### 7. Suite Automatizada
+```powershell
+cd agent
+uv run pytest
+```
+- **Resultado esperado**: Todas las pruebas unitarias y de integración pasan sin errores ni valores hardcodeados de Ollama.

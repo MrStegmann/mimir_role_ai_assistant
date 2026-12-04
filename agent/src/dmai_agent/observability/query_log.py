@@ -78,6 +78,10 @@ def build_query_record(
     latency_ms: float,
     retrieval_scores: Sequence[float] | None,
     decision: str | None,
+    intent: str | None = None,
+    sources: Sequence[str] | None = None,
+    llm_invoked: bool | None = None,
+    persistence_available: bool | None = None,
     queue_wait_ms: float | None = None,
     generation_ms: float | None = None,
     generation_timeout_seconds: float | None = None,
@@ -98,6 +102,16 @@ def build_query_record(
         "decision": resolved_decision,
         "queue_wait_ms": round(float(queue_wait_ms), 2) if queue_wait_ms is not None else None,
     }
+
+    if intent is not None:
+        record["intent"] = str(intent)
+        record["evaluated_scores"] = scores_list
+    if sources is not None:
+        record["sources"] = [str(s) for s in sources]
+    if llm_invoked is not None:
+        record["llm_invoked"] = bool(llm_invoked)
+    if persistence_available is not None:
+        record["persistence_available"] = bool(persistence_available)
 
     if generation_ms is not None:
         record["generation_ms"] = round(float(generation_ms), 2)

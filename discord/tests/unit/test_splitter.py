@@ -93,3 +93,30 @@ def test_splitter_validates_minimum_max_len() -> None:
     """max_len < 20 raises ValueError."""
     with pytest.raises(ValueError):
         split_discord_message("Texto", max_len=10)
+
+
+def test_splitter_preserves_gfm_tables_with_repeated_headers() -> None:
+    """Oversized messages containing a GFM table split on row boundaries and repeat header + separator."""
+    header = "| Arma | Daño | Notas |"
+    sep = "| :--- | :---: | :--- |"
+    rows = [
+        f"| Espada Táctica {i:02d} | 1d8+{i} | Descripción detallada del arma de combate número {i:02d} |"
+        for i in range(1, 35)
+    ]
+    full_text = "Resumen de armas:\n\n" + "\n".join([header, sep, *rows]) + "\n\nFin de tabla."
+    assert len(full_text) > 2000
+
+    chunks = split_discord_message(full_text, max_len=1000)
+    assert len(chunks) >= 3
+    for idx, chunk in enumerate(chunks):
+        assert 1 <= len(chunk) <= 1000, f"Chunk {idx} exceeded max_len: {len(chunk)}"
+        lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+        table_lines = [ln for ln in lines if ln.startswith("|")]
+        if table_lines:
+            # Every chunk containing table rows must start its table with header + separator
+            assert table_lines[0] == header, f"Chunk {idx} missing repeated header:\n{chunk}"
+            assert len(table_lines) >= 3 and table_lines[1] == sep, (
+                f"Chunk {idx} missing separator or data rows:\n{chunk}"
+            )
+    assert any("Espada Táctica 01" in c for c in chunks)
+    assert any("Espada Táctica 34" in c for c in chunks)

@@ -1,22 +1,18 @@
-"""Integration tests for DMAIDiscordBot handlers: DM guard (US1), /asistente & threads (US2), typing & error recovery (US3), and multi-chunk delivery (US4)."""
+"""Integration tests for DMAIDiscordBot handlers: DM guard (US1), /asistente & threads + isolated history (US2), direct Ollama (US3), typing & error recovery (US4), and multi-chunk delivery (US5)."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+from loguru import logger
 import pytest
 
-from dmai_discord.agent_client import (
-    AgentClient,
-    AgentQueryResponse,
-    AgentRateLimitError,
-    AgentServiceError,
-    AgentTimeoutError,
-)
 from dmai_discord.bot import (
     DM_ACCESS_DENIED_MESSAGE,
+    EMPTY_CUTOFF_FALLBACK_MESSAGE,
     RATE_LIMIT_NOTICE_TEMPLATE,
     SLASH_UNAUTHORIZED_MESSAGE,
     SLASH_WRONG_CHANNEL_MESSAGE,
@@ -24,6 +20,20 @@ from dmai_discord.bot import (
     DMAIDiscordBot,
 )
 from dmai_discord.config import DiscordBotSettings
+from dmai_discord.history_store import SessionHistoryStore
+from dmai_discord.ollama_client import (
+    GuardedContextPayload,
+    OllamaChatMessage,
+    OllamaChatResponse,
+    OllamaClient,
+    OllamaConnectionError,
+    OllamaEmptyResponseError,
+    OllamaModelNotFoundError,
+    OllamaRateLimitError,
+    OllamaResponseMessage,
+    OllamaServiceError,
+    OllamaTimeoutError,
+)
 from dmai_discord.rate_limiter import UserRateLimiter
 from dmai_discord.thread_store import ThreadSessionStore
 from tests.conftest import (
@@ -40,24 +50,34 @@ def _make_bot(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
-    agent_client: Any | None = None,
+    fake_history_collection: FakeInMemoryCollection | None = None,
+    ollama_client: Any | None = None,
     rate_limiter: UserRateLimiter | None = None,
 ) -> DMAIDiscordBot:
     env_vars = {"USER_COOLDOWN_SECONDS": 0.0, **test_env_vars}
-    settings = DiscordBotSettings(**env_vars)
+    settings = DiscordBotSettings(_env_file=None, **env_vars)
     thread_store = ThreadSessionStore(collection=fake_mongo_collection)
-    if agent_client is None:
-        agent_client = MagicMock(spec=AgentClient)
-        agent_client.query = AsyncMock(
-            side_effect=lambda session_key, query_text: AgentQueryResponse(
-                session_key=session_key,
-                response=f"Respuesta para [{session_key}]: {query_text}",
+    history_store = SessionHistoryStore(
+        collection=fake_history_collection or FakeInMemoryCollection(),
+        window_size=settings.session_history_window,
+    )
+    if ollama_client is None:
+        ollama_client = MagicMock(spec=OllamaClient)
+        ollama_client.chat = AsyncMock(
+            side_effect=lambda session_key, user_message, history=(): OllamaChatResponse(
+                model=settings.ollama_model,
+                message=OllamaResponseMessage(
+                    role="assistant",
+                    content=f"Respuesta para [{session_key}]: {user_message}",
+                ),
+                done=True,
             )
         )
     bot = DMAIDiscordBot(
         settings=settings,
-        agent_client=agent_client,
+        ollama_client=ollama_client,
         thread_store=thread_store,
+        history_store=history_store,
         rate_limiter=rate_limiter,
     )
     bot.get_guild = MagicMock(return_value=fake_guild)  # type: ignore[method-assign]
@@ -88,13 +108,14 @@ def _make_interaction(
 # =====================================================================
 
 
-async def test_us1_dm_rejects_non_guild_user_without_calling_agent(
+async def test_us1_dm_rejects_non_guild_user_without_calling_ollama(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
 ) -> None:
-    """A DM from a user outside GUILD_ID is rejected locally with generic message and zero AgentClient calls."""
-    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection)
+    """A DM from a user outside GUILD_ID is rejected locally with generic message and zero Ollama calls."""
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
     dm_channel = FakeDMChannel()
     outsider = FakeMember(user_id=9001, role_ids=[])
 
@@ -106,16 +127,18 @@ async def test_us1_dm_rejects_non_guild_user_without_calling_agent(
     await bot.on_message(message)
 
     assert dm_channel.sent_messages == [DM_ACCESS_DENIED_MESSAGE]
-    bot.agent_client.query.assert_not_awaited()
+    bot.ollama_client.chat.assert_not_awaited()
+    assert fake_history_collection.docs == []
 
 
-async def test_us1_dm_rejects_guild_member_without_player_role_without_calling_agent(
+async def test_us1_dm_rejects_guild_member_without_player_role_without_calling_ollama(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
 ) -> None:
-    """A DM from a guild member lacking PLAYER_ROLE_ID is rejected locally without contacting api-agent."""
-    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection)
+    """A DM from a guild member lacking PLAYER_ROLE_ID is rejected locally without contacting Ollama."""
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
     unroled_member = FakeMember(user_id=9002, role_ids=[999999])
     fake_guild.cached_members[9002] = unroled_member
     fake_guild.api_members[9002] = unroled_member
@@ -129,16 +152,18 @@ async def test_us1_dm_rejects_guild_member_without_player_role_without_calling_a
     await bot.on_message(message)
 
     assert dm_channel.sent_messages == [DM_ACCESS_DENIED_MESSAGE]
-    bot.agent_client.query.assert_not_awaited()
+    bot.ollama_client.chat.assert_not_awaited()
+    assert fake_history_collection.docs == []
 
 
 async def test_us1_dm_routes_authorized_player_with_persistent_dm_session_key(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
 ) -> None:
-    """An authorized player's DM is routed to api-agent with session_key = discord:dm:<user_id>."""
-    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection)
+    """An authorized player's DM is routed to Ollama with session_key = discord:dm:<user_id> and persisted to history."""
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
     player_role_id = test_env_vars["PLAYER_ROLE_ID"]
     player = FakeMember(user_id=1001, role_ids=[player_role_id])
     fake_guild.cached_members[1001] = player
@@ -151,17 +176,21 @@ async def test_us1_dm_routes_authorized_player_with_persistent_dm_session_key(
 
     await bot.on_message(message)
 
-    bot.agent_client.query.assert_awaited_once_with(
+    bot.ollama_client.chat.assert_awaited_once_with(
         session_key="discord:dm:1001",
-        query_text="¿Cómo se calcula la iniciativa?",
+        user_message="¿Cómo se calcula la iniciativa?",
+        history=[],
     )
     assert dm_channel.sent_messages == [
         "Respuesta para [discord:dm:1001]: ¿Cómo se calcula la iniciativa?"
     ]
+    assert len(fake_history_collection.docs) == 2
+    assert fake_history_collection.docs[0]["role"] == "user"
+    assert fake_history_collection.docs[1]["role"] == "assistant"
 
 
 # =====================================================================
-# User Story 2: /asistente Private Threads & Ownership Isolation
+# User Story 2: /asistente Private Threads, Ownership & History Isolation
 # =====================================================================
 
 
@@ -196,12 +225,10 @@ async def test_us2_asistente_creates_private_thread_and_persists_session(
     assert len(created_thread.sent_messages) == 1
     assert "Bienvenido a tu sesión privada" in created_thread.sent_messages[0]
 
-    # Ephemeral confirmation sent to user
     interaction.response.send_message.assert_awaited_once()
     _, kwargs = interaction.response.send_message.await_args
     assert kwargs["ephemeral"] is True
 
-    # Persisted in MongoDB discord_threads
     stored = await bot.thread_store.get_by_thread_id(777001)
     assert stored is not None
     assert stored.owner_user_id == 2001
@@ -231,7 +258,6 @@ async def test_us2_asistente_rejects_wrong_channel_or_missing_role(
         ephemeral=True,
     )
 
-    # Now test in specialized channel but without PLAYER_ROLE_ID
     unroled = FakeMember(user_id=2002, role_ids=[])
     fake_guild.cached_members[2002] = unroled
     fake_guild.api_members[2002] = unroled
@@ -254,9 +280,10 @@ async def test_us2_thread_on_message_isolation_and_role_revocation(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
 ) -> None:
     """Registered private thread routes owner queries, ignores other users/unregistered threads, and blocks revoked roles."""
-    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection)
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
     role_id = test_env_vars["PLAYER_ROLE_ID"]
     specialized_id = test_env_vars["SPECIALIZED_CHANNEL_ID"]
 
@@ -282,7 +309,8 @@ async def test_us2_thread_on_message_isolation_and_role_revocation(
     await bot.on_message(msg_intruder)
 
     assert registered_thread.sent_messages == []
-    bot.agent_client.query.assert_not_awaited()
+    bot.ollama_client.chat.assert_not_awaited()
+    assert fake_history_collection.docs == []
 
     # 2. Unregistered thread inside SPECIALIZED_CHANNEL_ID -> silently ignored
     unregistered_thread = FakeThread(thread_id=699999, parent_id=specialized_id)
@@ -294,7 +322,7 @@ async def test_us2_thread_on_message_isolation_and_role_revocation(
     await bot.on_message(msg_unregistered)
 
     assert unregistered_thread.sent_messages == []
-    bot.agent_client.query.assert_not_awaited()
+    bot.ollama_client.chat.assert_not_awaited()
 
     # 3. Authorized owner message inside registered thread -> routed with discord:thread:600001
     msg_owner = MagicMock()
@@ -304,17 +332,18 @@ async def test_us2_thread_on_message_isolation_and_role_revocation(
     msg_owner.content = "Quiero elegir la raza Elfo de la Noche"
     await bot.on_message(msg_owner)
 
-    bot.agent_client.query.assert_awaited_once_with(
+    bot.ollama_client.chat.assert_awaited_once_with(
         session_key="discord:thread:600001",
-        query_text="Quiero elegir la raza Elfo de la Noche",
+        user_message="Quiero elegir la raza Elfo de la Noche",
+        history=[],
     )
     assert len(registered_thread.sent_messages) == 1
 
-    # 4. Owner loses PLAYER_ROLE_ID mid-session -> blocked without calling api-agent
+    # 4. Owner loses PLAYER_ROLE_ID mid-session -> blocked without calling Ollama
     revoked_owner = FakeMember(user_id=3001, role_ids=[])
     fake_guild.cached_members[3001] = revoked_owner
     fake_guild.api_members[3001] = revoked_owner
-    bot.agent_client.query.reset_mock()
+    bot.ollama_client.chat.reset_mock()
 
     msg_revoked = MagicMock()
     msg_revoked.author = revoked_owner
@@ -323,21 +352,137 @@ async def test_us2_thread_on_message_isolation_and_role_revocation(
     msg_revoked.content = "¿Puedo seguir creando mi personaje?"
     await bot.on_message(msg_revoked)
 
-    bot.agent_client.query.assert_not_awaited()
+    bot.ollama_client.chat.assert_not_awaited()
     assert registered_thread.sent_messages[-1] == THREAD_ACCESS_DENIED_MESSAGE
 
 
-# =====================================================================
-# User Story 3 & 4: typing() indicator, Error Recovery & Long Response Splitting
-# =====================================================================
-
-
-async def test_us3_typing_context_and_session_recovery_after_errors(
+async def test_us2_ac4_same_player_two_threads_maintain_isolated_conversation_history(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
 ) -> None:
-    """typing() is entered during inference, errors return friendly notices, and subsequent queries succeed in the same thread."""
+    """Two private threads owned by the same player (plus DM) send strictly isolated conversation histories to Ollama (US2/AC4, FR-008)."""
+    captured_calls: list[tuple[str, str, list[tuple[str, str]]]] = []
+
+    async def fake_chat(
+        *,
+        session_key: str,
+        user_message: str,
+        history: Sequence[OllamaChatMessage] = (),
+    ) -> OllamaChatResponse:
+        captured_calls.append(
+            (session_key, user_message, [(m.role, m.content) for m in history])
+        )
+        return OllamaChatResponse(
+            model=test_env_vars["OLLAMA_MODEL"],
+            message=OllamaResponseMessage(
+                role="assistant",
+                content=f"OK ({session_key}): {user_message}",
+            ),
+            done=True,
+        )
+
+    ollama_client = MagicMock(spec=OllamaClient)
+    ollama_client.chat = AsyncMock(side_effect=fake_chat)
+
+    bot = _make_bot(
+        test_env_vars,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+        ollama_client=ollama_client,
+    )
+    role_id = test_env_vars["PLAYER_ROLE_ID"]
+    specialized_id = test_env_vars["SPECIALIZED_CHANNEL_ID"]
+    player = FakeMember(user_id=3500, role_ids=[role_id])
+    fake_guild.cached_members[3500] = player
+
+    await bot.thread_store.register_thread(
+        thread_id=610001,
+        owner_user_id=3500,
+        guild_id=test_env_vars["GUILD_ID"],
+        channel_id=specialized_id,
+    )
+    await bot.thread_store.register_thread(
+        thread_id=610002,
+        owner_user_id=3500,
+        guild_id=test_env_vars["GUILD_ID"],
+        channel_id=specialized_id,
+    )
+
+    thread_a = FakeThread(thread_id=610001, parent_id=specialized_id)
+    thread_b = FakeThread(thread_id=610002, parent_id=specialized_id)
+    dm_channel = FakeDMChannel()
+
+    async def send(channel: Any, text: str) -> None:
+        msg = MagicMock()
+        msg.author = player
+        msg.channel = channel
+        msg.guild = fake_guild
+        msg.content = text
+        await bot.on_message(msg)
+
+    # Turn 1 & Turn 2 in Thread A
+    await send(thread_a, "Mi héroe en hilo A es un paladín.")
+    await send(thread_a, "¿Qué arma le conviene?")
+
+    # Turn 1 in Thread B (same player -> must NOT see Thread A history)
+    await send(thread_b, "Mi héroe en hilo B es una pícara.")
+
+    # Turn 1 in DM (same player -> must NOT see Thread A or Thread B history)
+    await send(dm_channel, "Pregunta rápida en DM.")
+
+    # Turn 3 in Thread A (must see only Thread A turns 1 & 2)
+    await send(thread_a, "Resumen de mi paladín.")
+
+    assert captured_calls[0] == (
+        "discord:thread:610001",
+        "Mi héroe en hilo A es un paladín.",
+        [],
+    )
+    assert captured_calls[1] == (
+        "discord:thread:610001",
+        "¿Qué arma le conviene?",
+        [
+            ("user", "Mi héroe en hilo A es un paladín."),
+            ("assistant", "OK (discord:thread:610001): Mi héroe en hilo A es un paladín."),
+        ],
+    )
+    assert captured_calls[2] == (
+        "discord:thread:610002",
+        "Mi héroe en hilo B es una pícara.",
+        [],
+    )
+    assert captured_calls[3] == (
+        "discord:dm:3500",
+        "Pregunta rápida en DM.",
+        [],
+    )
+    assert captured_calls[4] == (
+        "discord:thread:610001",
+        "Resumen de mi paladín.",
+        [
+            ("user", "Mi héroe en hilo A es un paladín."),
+            ("assistant", "OK (discord:thread:610001): Mi héroe en hilo A es un paladín."),
+            ("user", "¿Qué arma le conviene?"),
+            ("assistant", "OK (discord:thread:610001): ¿Qué arma le conviene?"),
+        ],
+    )
+
+
+# =====================================================================
+# User Story 4 & 5: typing(), Error Recovery without Corrupting History & Splitting
+# =====================================================================
+
+
+async def test_us4_typing_context_error_recovery_and_unchanged_history(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """typing() is entered during Ollama inference, errors leave history untouched, and subsequent queries recover cleanly."""
     role_id = test_env_vars["PLAYER_ROLE_ID"]
     specialized_id = test_env_vars["SPECIALIZED_CHANNEL_ID"]
     owner = FakeMember(user_id=4001, role_ids=[role_id])
@@ -346,27 +491,45 @@ async def test_us3_typing_context_and_session_recovery_after_errors(
     thread = FakeThread(thread_id=800001, parent_id=specialized_id)
     typing_was_active_during_call = False
 
-    call_sequence = [
-        AgentTimeoutError(),
-        AgentRateLimitError(),
-        AgentServiceError(status_code=503),
+    call_sequence: list[Exception] = [
+        OllamaTimeoutError(),
+        OllamaModelNotFoundError(),
+        OllamaConnectionError(),
+        OllamaRateLimitError(),
+        OllamaServiceError(status_code=503),
+        OllamaEmptyResponseError(),
     ]
 
-    async def fake_query(session_key: str, query_text: str) -> AgentQueryResponse:
+    async def fake_chat(
+        *,
+        session_key: str,
+        user_message: str,
+        history: Sequence[OllamaChatMessage] = (),
+    ) -> OllamaChatResponse:
         nonlocal typing_was_active_during_call
         typing_was_active_during_call = thread.typing_ctx.active
+        assert list(history) == []  # None of the failed attempts polluted history
         if call_sequence:
-            err = call_sequence.pop(0)
-            raise err
-        return AgentQueryResponse(
-            session_key=session_key,
-            response="Recuperación exitosa tras errores temporales.",
+            raise call_sequence.pop(0)
+        return OllamaChatResponse(
+            model=test_env_vars["OLLAMA_MODEL"],
+            message=OllamaResponseMessage(
+                role="assistant",
+                content="Recuperación exitosa tras errores temporales de Ollama.",
+            ),
+            done=True,
         )
 
-    agent_client = MagicMock(spec=AgentClient)
-    agent_client.query = AsyncMock(side_effect=fake_query)
+    ollama_client = MagicMock(spec=OllamaClient)
+    ollama_client.chat = AsyncMock(side_effect=fake_chat)
 
-    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, agent_client=agent_client)
+    bot = _make_bot(
+        test_env_vars,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+        ollama_client=ollama_client,
+    )
     await bot.thread_store.register_thread(
         thread_id=800001,
         owner_user_id=4001,
@@ -374,28 +537,42 @@ async def test_us3_typing_context_and_session_recovery_after_errors(
         channel_id=specialized_id,
     )
 
-    for attempt in range(4):
+    for attempt in range(7):
         msg = MagicMock()
         msg.author = owner
         msg.channel = thread
         msg.guild = fake_guild
         msg.content = f"Consulta intento {attempt + 1}"
         await bot.on_message(msg)
+        if attempt < 6:
+            assert fake_history_collection.docs == []
 
     assert typing_was_active_during_call is True
-    assert thread.typing_ctx.entered_count == 4
-    assert thread.typing_ctx.exited_count == 4
-    assert len(thread.sent_messages) == 4
+    assert thread.typing_ctx.entered_count == 7
+    assert thread.typing_ctx.exited_count == 7
+    assert len(thread.sent_messages) == 7
     assert "tiempo máximo de espera" in thread.sent_messages[0]
-    assert "demasiadas consultas" in thread.sent_messages[1]
+    assert "modelo configurado" in thread.sent_messages[1]
     assert "no está disponible temporalmente" in thread.sent_messages[2]
-    assert thread.sent_messages[3] == "Recuperación exitosa tras errores temporales."
+    assert "demasiadas consultas" in thread.sent_messages[3]
+    assert "error temporal" in thread.sent_messages[4]
+    assert "respuesta vacía" in thread.sent_messages[5]
+    assert thread.sent_messages[6] == "Recuperación exitosa tras errores temporales de Ollama."
+
+    # Only the 7th successful exchange was persisted to MongoDB history
+    assert len(fake_history_collection.docs) == 2
+    assert fake_history_collection.docs[0]["content"] == "Consulta intento 7"
+    assert (
+        fake_history_collection.docs[1]["content"]
+        == "Recuperación exitosa tras errores temporales de Ollama."
+    )
 
 
-async def test_us4_bot_splits_long_agent_response_into_sequential_messages(
+async def test_us5_bot_splits_long_ollama_response_into_sequential_messages(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
 ) -> None:
     """Responses > 2000 chars with code blocks are delivered across sequential Discord messages <= 2000 chars."""
     long_response = (
@@ -405,15 +582,22 @@ async def test_us4_bot_splits_long_agent_response_into_sequential_messages(
     )
     assert len(long_response) > 4000
 
-    agent_client = MagicMock(spec=AgentClient)
-    agent_client.query = AsyncMock(
-        return_value=AgentQueryResponse(
-            session_key="discord:dm:5001",
-            response=long_response,
+    ollama_client = MagicMock(spec=OllamaClient)
+    ollama_client.chat = AsyncMock(
+        return_value=OllamaChatResponse(
+            model=test_env_vars["OLLAMA_MODEL"],
+            message=OllamaResponseMessage(role="assistant", content=long_response),
+            done=True,
         )
     )
 
-    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, agent_client=agent_client)
+    bot = _make_bot(
+        test_env_vars,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+        ollama_client=ollama_client,
+    )
     player = FakeMember(user_id=5001, role_ids=[test_env_vars["PLAYER_ROLE_ID"]])
     fake_guild.cached_members[5001] = player
     dm_channel = FakeDMChannel()
@@ -426,25 +610,48 @@ async def test_us4_bot_splits_long_agent_response_into_sequential_messages(
 
     assert len(dm_channel.sent_messages) >= 3
     assert all(1 <= len(chunk) <= 2000 for chunk in dm_channel.sent_messages)
+    assert len(fake_history_collection.docs) == 2
 
 
-# =====================================================================
-# Sprint 5 US2: Per-User Rate Limiting across DM and Private Threads
-# =====================================================================
-
-
-async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_backend_including_admins(
+async def test_setup_hook_ensures_thread_and_history_indexes(
     test_env_vars: dict[str, Any],
     fake_guild: FakeGuild,
     fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
 ) -> None:
-    """Same user rate limit applies across DM and private thread, makes zero backend calls on rejection, and applies equally to admins (T017)."""
+    """setup_hook ensures indexes on both discord_threads and discord_session_history before syncing slash commands."""
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
+    bot.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+    bot.tree.sync = AsyncMock(return_value=[])  # type: ignore[method-assign]
+
+    await bot.setup_hook()
+
+    thread_index_names = {idx["name"] for idx in fake_mongo_collection.indexes}
+    history_index_names = {idx["name"] for idx in fake_history_collection.indexes}
+    assert {"uq_thread_id", "idx_owner_user_id"} <= thread_index_names
+    assert "idx_discord_history_session_created" in history_index_names
+    bot.tree.sync.assert_awaited_once()
+
+
+# =====================================================================
+# Per-User Rate Limiting across DM and Private Threads
+# =====================================================================
+
+
+async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_ollama_including_admins(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """Same user rate limit applies across DM and private thread, makes zero Ollama calls on rejection, and applies equally to admins."""
     now = 1000.0
     limiter = UserRateLimiter(cooldown_seconds=5.0, clock=lambda: now)
     bot = _make_bot(
         test_env_vars,
         fake_guild,
         fake_mongo_collection,
+        fake_history_collection,
         rate_limiter=limiter,
     )
 
@@ -452,7 +659,6 @@ async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_b
     admin_role_id = 999999999
     specialized_id = test_env_vars["SPECIALIZED_CHANNEL_ID"]
 
-    # Member with both player role and administrator role
     admin_player = FakeMember(user_id=7001, role_ids=[player_role_id, admin_role_id])
     other_player = FakeMember(user_id=7002, role_ids=[player_role_id])
     fake_guild.cached_members[7001] = admin_player
@@ -469,15 +675,15 @@ async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_b
     private_thread = FakeThread(thread_id=910001, parent_id=specialized_id)
     other_dm = FakeDMChannel()
 
-    # 1. First query in DM is accepted and forwarded to backend
+    # 1. First query in DM is accepted and forwarded to Ollama
     msg_dm_1 = MagicMock()
     msg_dm_1.author = admin_player
     msg_dm_1.channel = dm_channel
     msg_dm_1.content = "Primera consulta en DM"
     await bot.on_message(msg_dm_1)
-    assert bot.agent_client.query.await_count == 1
+    assert bot.ollama_client.chat.await_count == 1
 
-    # 2. 1.5s later, same user writes in their private thread -> rejected with 4s remaining, no backend call
+    # 2. 1.5s later, same user writes in their private thread -> rejected with 4s remaining, zero Ollama call
     now += 1.5
     msg_thread_2 = MagicMock()
     msg_thread_2.author = admin_player
@@ -486,7 +692,7 @@ async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_b
     msg_thread_2.content = "Segunda consulta seguida en hilo privado"
     await bot.on_message(msg_thread_2)
 
-    assert bot.agent_client.query.await_count == 1
+    assert bot.ollama_client.chat.await_count == 1
     assert private_thread.sent_messages == [RATE_LIMIT_NOTICE_TEMPLATE.format(n=4)]
 
     # 3. Another user querying at the exact same instant is not affected
@@ -495,7 +701,7 @@ async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_b
     msg_other.channel = other_dm
     msg_other.content = "Consulta de otro jugador"
     await bot.on_message(msg_other)
-    assert bot.agent_client.query.await_count == 2
+    assert bot.ollama_client.chat.await_count == 2
 
     # 4. After cooldown expires (total 5.5s since first accepted), admin_player can query again in thread
     now += 4.0
@@ -505,4 +711,121 @@ async def test_rate_limit_applies_across_dm_and_private_thread_without_calling_b
     msg_thread_3.guild = fake_guild
     msg_thread_3.content = "Tercera consulta tras esperar"
     await bot.on_message(msg_thread_3)
-    assert bot.agent_client.query.await_count == 3
+    assert bot.ollama_client.chat.await_count == 3
+
+
+async def test_guarded_rag_context_passes_clean_recent_history_and_invokes_stateless_ollama(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """When RAG_CONTEXT_API_URL is set, bot forwards last 4 clean turns to /agent/context and sends history=() to Ollama."""
+    from dmai_discord.ollama_client import GuardedContextPayload
+
+    env_with_rag = dict(test_env_vars)
+    env_with_rag["RAG_CONTEXT_API_URL"] = "http://api-agent:8000"
+    bot = _make_bot(env_with_rag, fake_guild, fake_mongo_collection, fake_history_collection)
+
+    player_role_id = test_env_vars["PLAYER_ROLE_ID"]
+    player = FakeMember(user_id=8801, role_ids=[player_role_id])
+    fake_guild.cached_members[8801] = player
+    dm_channel = FakeDMChannel()
+
+    # Seed prior Karma turn in history_store
+    await bot.history_store.append_exchange(
+        session_key="discord:dm:8801",
+        user_content="¿Qué es el Karma?",
+        assistant_content="El Karma mide el equilibrio espiritual.\n\nFuentes del manual:\n- karma.md :: 1. Karma",
+    )
+
+    bot.ollama_client.fetch_guarded_context = AsyncMock(
+        return_value=GuardedContextPayload(
+            session_key="discord:dm:8801",
+            intent="rules_query",
+            decision="ready_for_ollama",
+            allow_llm=True,
+            system_prompt="STRICT_SYSTEM_PROMPT",
+            user_prompt="[CONTEXTO DEL MANUAL]\nLa Cordura mide la estabilidad mental.\n\n[CONSULTA DEL JUGADOR]\n¿Cómo funciona la Cordura?",
+            rewritten_query="¿Cómo funciona la Cordura?",
+            sources=["sistema_de_cordura.md :: 1. Cordura"],
+        )
+    )
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "¿Cómo funciona la Cordura?"
+    await bot.on_message(msg)
+
+    # fetch_guarded_context received only the recent history from this session
+    bot.ollama_client.fetch_guarded_context.assert_awaited_once()
+    fgc_kwargs = bot.ollama_client.fetch_guarded_context.call_args.kwargs
+    assert fgc_kwargs["session_key"] == "discord:dm:8801"
+    assert len(fgc_kwargs["recent_history"]) == 2
+
+    # Final Ollama call is strictly stateless (history=()) with only guarded prompt
+    bot.ollama_client.chat.assert_awaited_once()
+    chat_kwargs = bot.ollama_client.chat.call_args.kwargs
+    assert chat_kwargs["history"] == ()
+    assert chat_kwargs["system_prompt_override"] == "STRICT_SYSTEM_PROMPT"
+    assert "karma" not in chat_kwargs["user_message"].lower()
+    assert "cordura" in chat_kwargs["user_message"].lower()
+
+
+async def test_bot_replaces_llm_hallucinated_sources_block_with_guarded_sources(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """Bot MUST strip any LLM-authored 'Fuentes del manual:' block and enforce verified guarded_sources."""
+    from dmai_discord.ollama_client import GuardedContextPayload
+
+    env_with_rag = {**test_env_vars, "RAG_CONTEXT_API_URL": "http://api-agent:8000"}
+    bot = _make_bot(
+        env_with_rag,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+    )
+
+    player_role_id = test_env_vars["PLAYER_ROLE_ID"]
+    player = FakeMember(user_id=8802, role_ids=[player_role_id])
+    fake_guild.cached_members[8802] = player
+    dm_channel = FakeDMChannel()
+
+    bot.ollama_client.fetch_guarded_context = AsyncMock(
+        return_value=GuardedContextPayload(
+            session_key="discord:dm:8802",
+            intent="rules_query",
+            decision="ready_for_ollama",
+            allow_llm=True,
+            system_prompt="STRICT_SYSTEM_PROMPT",
+            user_prompt="[CONTEXTO DEL MANUAL]\nRegla verificada.\n\n[CONSULTA DEL JUGADOR]\n¿Qué es la Cordura?",
+            rewritten_query="¿Qué es la Cordura?",
+            sources=["gu_a_oficial_de_recursos_del_sistema_v1_0.md :: Cordura"],
+        )
+    )
+    bot.ollama_client.chat = AsyncMock(
+        return_value=OllamaChatResponse(
+            model=test_env_vars["OLLAMA_MODEL"],
+            message=OllamaResponseMessage(
+                role="assistant",
+                content="La Cordura es el recurso de Sombras.\n\nFuentes del manual:\n- Invented_Guide.md :: Fake",
+            ),
+            done=True,
+        )
+    )
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "¿Qué es la Cordura?"
+    await bot.on_message(msg)
+
+    assert len(dm_channel.sent_messages) == 1
+    sent = dm_channel.sent_messages[0]
+    assert "La Cordura es el recurso de Sombras." in sent
+    assert "Invented_Guide.md" not in sent
+    assert "Fuentes del manual:\n- gu_a_oficial_de_recursos_del_sistema_v1_0.md :: Cordura" in sent

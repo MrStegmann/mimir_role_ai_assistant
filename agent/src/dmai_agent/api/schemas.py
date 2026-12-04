@@ -62,6 +62,51 @@ class AgentQueryResponse(BaseModel):
     next_suggested_step: str | None = None
 
 
+class CleanHistoryMessage(BaseModel):
+    """Single clean (user or assistant) message passed to /agent/context for standalone query rewriting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def _validate_content(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("content debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("content no puede estar vacío.")
+        return cleaned
+
+
+class GuardedContextRequest(AgentQueryRequest):
+    """Request payload for POST /agent/context with optional last 2-4 clean history messages."""
+
+    recent_history: list[CleanHistoryMessage] | None = Field(default=None, max_length=4)
+
+
+class GuardedContextResponse(BaseModel):
+    """Response payload for POST /agent/context (dual-mode RAG + guardrails for direct Ollama consumers)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str
+    intent: IntentType
+    decision: DecisionType
+    allow_llm: bool
+    cutoff_message: str | None = None
+    system_prompt: str | None = None
+    user_prompt: str | None = None
+    rewritten_query: str | None = None
+    sources: list[str] = Field(default_factory=list)
+    max_score: float | None = None
+    persistence_available: bool = True
+    character_sheet: CharacterSheet | None = None
+    next_suggested_step: str | None = None
+
+
 class CharacterSheetResponse(BaseModel):
     """Response payload for GET /agent/sessions/{session_key}/character."""
 

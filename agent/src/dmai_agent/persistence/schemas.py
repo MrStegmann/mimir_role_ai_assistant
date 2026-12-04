@@ -10,7 +10,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SESSION_KEY_PATTERN = re.compile(
-    r"^(discord:thread:[A-Za-z0-9_-]+|discord:dm:[A-Za-z0-9_-]+|admin:[A-Za-z0-9_-]+)$"
+    r"^(discord:thread:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?|discord:dm:[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?|admin:[A-Za-z0-9_-]+)$"
 )
 
 ChannelType = Literal["discord_thread", "discord_dm", "admin"]
@@ -85,6 +85,9 @@ class CharacterSession(BaseModel):
                 f"channel_type '{self.channel_type}' no coincide con el prefijo de session_key '{self.session_key}' ({expected})."
             )
         return self
+
+
+ConversationSession = CharacterSession
 
 
 class CharacterSheet(BaseModel):

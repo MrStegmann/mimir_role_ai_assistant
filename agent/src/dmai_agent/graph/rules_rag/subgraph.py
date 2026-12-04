@@ -31,6 +31,7 @@ from dmai_agent.graph.rules_rag.schemas import (
     RulesRAGResult,
 )
 from dmai_agent.graph.rules_rag.state import RulesRAGState
+from dmai_agent.llm.ollama_client import DeterministicLLMClient
 from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN
 
 
@@ -79,7 +80,11 @@ class RulesRAGSubgraph:
         generation_timeout_seconds: float = 90.0,
         domain_filter: RulesDomainFilter | None = None,
     ) -> None:
-        self.llm_client = llm_client
+        self.llm_client = (
+            llm_client
+            if isinstance(llm_client, DeterministicLLMClient)
+            else DeterministicLLMClient(llm_client)
+        )
         self.retriever = retriever
         self.inference_gate = inference_gate
         self.history_turns = max(2, min(int(history_turns), 4))

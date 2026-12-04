@@ -132,13 +132,16 @@ class Settings(BaseSettings):
         description="Turnos limpios máximos usados solo para reescribir la consulta (2–4).",
     )
     rules_rag_score_threshold: float | None = Field(
-        default=0.48,
+        default=None,
         ge=0.0,
         le=1.0,
         validation_alias=AliasChoices(
             "RULES_RAG_SCORE_THRESHOLD", "rules_rag_score_threshold"
         ),
-        description="Umbral estricto del subgrafo rules_rag; si es nulo usa RAG_SCORE_THRESHOLD.",
+        description=(
+            "Umbral estricto del subgrafo rules_rag; si no está definido o está vacío "
+            "usa RAG_SCORE_THRESHOLD y, en último término, 0.48."
+        ),
     )
     rules_rag_per_query_k: int = Field(
         default=5,

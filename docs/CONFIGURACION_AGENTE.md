@@ -81,7 +81,7 @@ La configuración del agente está centralizada en [`Settings`](file:///d:/Githu
 ### 2.2.1. Subgrafo de Reglas y Lore (`rules_rag`, feature 006)
 | Variable | Propiedad en `Settings` | Valor por Defecto | Descripción |
 | :--- | :--- | :--- | :--- |
-| `RULES_RAG_SCORE_THRESHOLD` | `rules_rag_score_threshold` | `0.48` | Umbral estricto (`score >= umbral`) del subgrafo; si se deja vacío usa `RAG_SCORE_THRESHOLD`. Rango recomendado `0.45`–`0.55`. |
+| `RULES_RAG_SCORE_THRESHOLD` | `rules_rag_score_threshold` | `0.48` efectivo | Umbral estricto (`score >= umbral`) del subgrafo; si no se define o se deja vacío usa `RAG_SCORE_THRESHOLD` y, si este tampoco se define, `0.48`. Rango recomendado `0.45`–`0.55`. |
 | `RULES_RAG_PER_QUERY_K` | `rules_rag_per_query_k` | `5` | Fragmentos Qdrant por consulta autónoma ($\ge 1$). |
 | `RULES_RAG_TOTAL_K` | `rules_rag_total_k` | `6` | Evidencia total tras merge/dedup ($\ge 1$). |
 | `RULES_RAG_HISTORY_TURNS` | `rules_rag_history_turns` | `4` | Turnos limpios máximos usados **solo** para reescribir la consulta (`2`–`4`). |
@@ -91,7 +91,7 @@ La configuración del agente está centralizada en [`Settings`](file:///d:/Githu
 | `RULES_RAG_VERIFY_TIMEOUT_SECONDS` | `rules_rag_verify_timeout_seconds` | `20.0` | Timeout de verificación de fidelidad ($> 0$). |
 | `RULES_RAG_RETRIEVAL_TIMEOUT_SECONDS` | `rules_rag_retrieval_timeout_seconds` | `15.0` | Timeout de recuperación Qdrant por consulta ($> 0$). |
 
-> El subgrafo es determinista en los pasos de control (`domain_filter` sin LLM; reescritura y fidelidad con salida estructurada y temperatura `0.0`). El corpus oficial vive en `docs/manual` (`MANUAL_DIR`) y debe indexarse en Qdrant antes de la validación E2E. No se almacenan secretos en `.env.example` ni en `specs/`.
+> El subgrafo es determinista en los pasos de control (`domain_filter` sin LLM; reescritura, generación, reintento y fidelidad con salida estructurada y temperatura `0.0` forzada por el adaptador `DeterministicLLMClient`, independiente de `OLLAMA_TEMPERATURE`). El corpus oficial vive en `docs/manual` (`MANUAL_DIR`) y debe indexarse en Qdrant antes de la validación E2E. No se almacenan secretos en `.env.example` ni en `specs/`.
 
 ### 2.3. Inferencia Local del LLM (Ollama)
 | Variable | Propiedad en `Settings` | Valor por Defecto | Descripción |

@@ -6,7 +6,12 @@ import asyncio
 import re
 from typing import Any, Sequence
 
-from dmai_agent.concurrency.inference_gate import InferenceBusyError, InferenceGate
+from dmai_agent.concurrency.inference_gate import (
+    InferenceBusyError,
+    InferenceGate,
+    timed_inference_slot,
+)
+from dmai_agent.graph.rules_rag.domain_filter import DOMAIN_TOPIC_HINTS
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.prompts import (
     QUERY_CONSTRUCTION_SYSTEM_PROMPT,
@@ -18,19 +23,28 @@ from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, 
 _IMPLICIT_REFERENCE_RE = re.compile(
     r"\b(eso|esa|este|esta|esto|ellos|ellas|aquel|aquella|mismo|misma|"
     r"alli|ahi|anterior|dicho|dicha)\b|"
-    r"^[¿¡\s]*(y|pero|entonces|ademas|tambien|cuanto|cuanta|cuantos|cuantas|"
-    r"como|que|quien|quienes|donde|cuando)\b"
+    r"^[¿¡\s]*(y|pero|entonces|ademas|tambien)\b"
 )
+
+_SHORT_ELLIPTICAL_MAX_WORDS = 6
 
 
 def history_reference_required(query: str) -> bool:
-    """Return True when the current turn likely depends on prior clean context."""
+    """Return True only when the current turn depends on prior clean context.
+
+    FR-006 limits history usage to implicit references/pronouns/dependent turns.
+    A short query is treated as dependent only when it contains no manual topic
+    of its own (e.g. "¿Cuánto cuesta?"), never merely because of its length.
+    """
     cleaned = re.sub(r"\s+", " ", (query or "").strip().lower())
     if not cleaned:
         return False
-    if len(cleaned.split()) <= 6:
+    if _IMPLICIT_REFERENCE_RE.search(cleaned):
         return True
-    return bool(_IMPLICIT_REFERENCE_RE.search(cleaned))
+    words = cleaned.split()
+    if len(words) <= _SHORT_ELLIPTICAL_MAX_WORDS and not DOMAIN_TOPIC_HINTS[0].search(cleaned):
+        return True
+    return False
 
 
 def _fallback_queries(query: str) -> list[str]:
@@ -63,12 +77,7 @@ async def construct_autonomous_queries(
     )
 
     async def _invoke() -> str:
-        if inference_gate is None:
-            return await llm_client.generate(
-                system_prompt=QUERY_CONSTRUCTION_SYSTEM_PROMPT,
-                user_prompt=prompt,
-            )
-        async with inference_gate.slot():
+        async with timed_inference_slot(inference_gate):
             return await llm_client.generate(
                 system_prompt=QUERY_CONSTRUCTION_SYSTEM_PROMPT,
                 user_prompt=prompt,

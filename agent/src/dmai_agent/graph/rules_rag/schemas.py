@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Literal
 
@@ -30,6 +31,7 @@ RulesRAGDecision = Literal[
 
 MAX_QUERY_CHARS = 600
 MAX_CLEAN_TURN_CHARS = 4000
+MAX_STATE_QUERY_CHARS = 4000
 
 
 class CleanTurn(BaseModel):
@@ -126,9 +128,20 @@ class EvidenceBundle(BaseModel):
     def _validate_caps_and_scores(self) -> "EvidenceBundle":
         if len(self.items) > self.total_k:
             raise ValueError("items no puede superar total_k.")
+        previous_score: float | None = None
+        seen_chunk_ids: set[str] = set()
         for item in self.items:
-            if float(item.score) < float(self.threshold):
+            score = float(item.score)
+            if not math.isfinite(score) or score <= 0.0 or score > 1.0:
+                raise ValueError("Cada fragmento debe tener score finito en (0, 1].")
+            if score < float(self.threshold):
                 raise ValueError("Todos los fragmentos deben cumplir score >= threshold.")
+            if item.chunk_id in seen_chunk_ids:
+                raise ValueError("Los fragmentos deben estar deduplicados por chunk_id.")
+            seen_chunk_ids.add(item.chunk_id)
+            if previous_score is not None and score > previous_score:
+                raise ValueError("Los fragmentos deben ordenarse por score descendente.")
+            previous_score = score
         return self
 
 
@@ -215,7 +228,9 @@ __all__ = [
     "DomainDecision",
     "EvidenceBundle",
     "FidelityVerdict",
+    "MAX_CLEAN_TURN_CHARS",
     "MAX_QUERY_CHARS",
+    "MAX_STATE_QUERY_CHARS",
     "RulesDomainReason",
     "RulesRAGDecision",
     "RulesRAGResult",

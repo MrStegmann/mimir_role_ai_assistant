@@ -204,11 +204,11 @@ async def test_end_to_end_full_manual_ingestion_and_bola_de_fuego_query(
         embedding_provider=fake_embedding_provider,
         registry=registry,
     )
-    assert len(records) == 34
+    assert len(records) == 39
     assert all(r.status == "indexed" and r.chunk_count > 0 for r in records)
 
     persisted_records = await registry.list_records()
-    assert len(persisted_records) == 34
+    assert len(persisted_records) == 39
 
     t0 = time.perf_counter()
     results = run_query(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlparse
@@ -102,10 +103,25 @@ class OllamaLLMClient:
     def quantization_active(self) -> str:
         return "ollama"
 
-    async def generate(self, system_prompt: str, user_prompt: str) -> str:
-        """Send system and user prompts to Ollama POST /api/chat with stream=False."""
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float | None = None,
+    ) -> str:
+        """Send system and user prompts to Ollama POST /api/chat with stream=False.
+
+        ``temperature`` allows deterministic callers (e.g. the rules_rag subgraph)
+        to override the instance-wide sampling temperature without mutating the
+        shared client. ``None`` keeps the configured value.
+        """
         if self._closed:
             raise RuntimeError("OllamaLLMClient ya fue cerrado.")
+
+        resolved_temperature = self.temperature if temperature is None else float(temperature)
+        if not (0.0 <= resolved_temperature <= 1.0):
+            raise ValueError("La temperatura de generación debe estar entre 0.0 y 1.0.")
 
         payload = {
             "model": self.model,
@@ -115,7 +131,7 @@ class OllamaLLMClient:
             ],
             "stream": False,
             "options": {
-                "temperature": self.temperature,
+                "temperature": resolved_temperature,
             },
         }
 
@@ -204,3 +220,44 @@ class OllamaLLMClient:
     def close(self) -> None:
         """Synchronous close hook for LLMClient protocol compatibility."""
         self._closed = True
+
+
+class DeterministicLLMClient:
+    """LLMClient adapter that forces ``temperature=0.0`` for deterministic callers.
+
+    The adapter preserves the provider abstraction: when the wrapped client's
+    ``generate`` accepts a ``temperature`` override (as ``OllamaLLMClient`` does),
+    it is passed explicitly; otherwise the client is called unchanged.
+    """
+
+    def __init__(self, client: LLMClient) -> None:
+        self._client = client
+        self._supports_temperature = _accepts_temperature_override(client)
+
+    async def generate(self, system_prompt: str, user_prompt: str) -> str:
+        if self._supports_temperature:
+            return await self._client.generate(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.0,  # type: ignore[call-arg]
+            )
+        return await self._client.generate(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+
+    def close(self) -> None:
+        """Delegate resource release to the wrapped client."""
+        self._client.close()
+
+
+def _accepts_temperature_override(client: object) -> bool:
+    """Return True when ``client.generate`` accepts a ``temperature`` keyword."""
+    generate = getattr(client, "generate", None)
+    if generate is None:
+        return False
+    try:
+        parameters = inspect.signature(generate).parameters
+    except (TypeError, ValueError):
+        return False
+    return "temperature" in parameters

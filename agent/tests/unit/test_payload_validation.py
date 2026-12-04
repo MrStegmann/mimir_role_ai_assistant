@@ -88,7 +88,7 @@ def test_payload_validation_rejects_empty_fields_and_invalid_tipo() -> None:
 
 def test_100_percent_manual_corpus_metadata_compliance(manual_dir: Path) -> None:
     corpus = chunk_manual_directory(manual_dir)
-    assert len(corpus) == 34
+    assert len(corpus) == 39
 
     total_chunks = 0
     seen_tipos: set[str] = set()

@@ -63,6 +63,7 @@ class OllamaLLMClient:
         model: str,
         timeout_seconds: float = 120.0,
         temperature: float = 0.0,
+        think: bool | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         cleaned_url = base_url.strip() if isinstance(base_url, str) else ""
@@ -80,11 +81,14 @@ class OllamaLLMClient:
             raise ValueError("OLLAMA_TIMEOUT_SECONDS debe ser mayor que 0.")
         if not (0.0 <= temperature <= 1.0):
             raise ValueError("OLLAMA_TEMPERATURE debe estar entre 0.0 y 1.0.")
+        if think is not None and not isinstance(think, bool):
+            raise ValueError("OLLAMA_THINK debe ser un booleano (true/false) o None.")
 
         self.base_url = cleaned_url.rstrip("/")
         self.model = cleaned_model
         self.timeout_seconds = float(timeout_seconds)
         self.temperature = float(temperature)
+        self.think = think
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             base_url=self.base_url,
@@ -110,6 +114,7 @@ class OllamaLLMClient:
         user_prompt: str,
         *,
         temperature: float | None = None,
+        think: bool | None = None,
     ) -> str:
         """Send system and user prompts to Ollama POST /api/chat with stream=False.
 
@@ -123,8 +128,11 @@ class OllamaLLMClient:
         resolved_temperature = self.temperature if temperature is None else float(temperature)
         if not (0.0 <= resolved_temperature <= 1.0):
             raise ValueError("La temperatura de generación debe estar entre 0.0 y 1.0.")
+        resolved_think = self.think if think is None else think
+        if resolved_think is not None and not isinstance(resolved_think, bool):
+            raise ValueError("think debe ser un booleano (true/false) o None.")
 
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -135,6 +143,8 @@ class OllamaLLMClient:
                 "temperature": resolved_temperature,
             },
         }
+        if resolved_think is not None:
+            payload["think"] = resolved_think
 
         try:
             response = await self._client.post(
@@ -209,6 +219,7 @@ class OllamaLLMClient:
         tool_executor: Callable[[str, dict[str, Any]], Awaitable[str]],
         max_tool_rounds: int = 3,
         temperature: float | None = None,
+        think: bool | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> str:
         """Send prompts + OpenAI/Ollama tool definitions to POST /api/chat and execute tool calls."""
@@ -218,6 +229,9 @@ class OllamaLLMClient:
         resolved_temperature = self.temperature if temperature is None else float(temperature)
         if not (0.0 <= resolved_temperature <= 1.0):
             raise ValueError("La temperatura de generación debe estar entre 0.0 y 1.0.")
+        resolved_think = self.think if think is None else think
+        if resolved_think is not None and not isinstance(resolved_think, bool):
+            raise ValueError("think debe ser un booleano (true/false) o None.")
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -235,6 +249,8 @@ class OllamaLLMClient:
                     "temperature": resolved_temperature,
                 },
             }
+            if resolved_think is not None:
+                payload["think"] = resolved_think
 
             try:
                 response = await self._client.post(

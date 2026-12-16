@@ -181,6 +181,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         model=settings.ollama_model,
         timeout_seconds=settings.ollama_timeout_seconds,
         temperature=settings.ollama_temperature,
+        think=settings.ollama_think,
     )
     write_serializer = WriteSerializer()
     inference_gate = InferenceGate(

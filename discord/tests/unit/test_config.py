@@ -211,3 +211,25 @@ def test_static_anti_hardcoding_audit_across_discord_src_and_compose() -> None:
     assert 1 <= int(env_map["SESSION_HISTORY_WINDOW"]) <= 100
     assert "AGENT_API_URL" not in env_map
     assert "AGENT_API_TIMEOUT_SECONDS" not in env_map
+    assert "OLLAMA_THINK" in env_map
+
+
+def test_discord_settings_parses_ollama_think_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DiscordBotSettings parses OLLAMA_THINK=false and treats blank values as None."""
+    monkeypatch.setenv("DISCORD_TOKEN", "test-token")
+    monkeypatch.setenv("GUILD_ID", "123")
+    monkeypatch.setenv("PLAYER_ROLE_ID", "456")
+    monkeypatch.setenv("SPECIALIZED_CHANNEL_ID", "789")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test:11434")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3:8b")
+    monkeypatch.setenv("MONGO_URI", "mongodb://localhost:27017")
+    monkeypatch.setenv("MONGODB_DB", "dmai_test")
+    monkeypatch.setenv("DISCORD_MAX_MESSAGE_LEN", "2000")
+
+    monkeypatch.setenv("OLLAMA_THINK", "false")
+    cfg = DiscordBotSettings(_env_file=None)
+    assert cfg.ollama_think is False
+
+    monkeypatch.setenv("OLLAMA_THINK", "   ")
+    cfg_blank = DiscordBotSettings(_env_file=None)
+    assert cfg_blank.ollama_think is None

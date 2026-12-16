@@ -67,3 +67,19 @@ def test_settings_loads_valid_ollama_env_and_normalizes_trailing_slash(monkeypat
     assert cfg.llm_model_id == "llama3.1:8b"
     assert cfg.ollama_timeout_seconds == 45.0
     assert cfg.ollama_temperature == 0.1
+    assert cfg.ollama_think is None
+
+
+def test_settings_parses_ollama_think_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    _base_env(monkeypatch)
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3:8b")
+    monkeypatch.setenv("OLLAMA_THINK", "false")
+
+    cfg = Settings(_env_file=None)
+    assert cfg.ollama_think is False
+    assert cfg.OLLAMA_THINK is False
+
+    monkeypatch.setenv("OLLAMA_THINK", "   ")
+    cfg_empty = Settings(_env_file=None)
+    assert cfg_empty.ollama_think is None

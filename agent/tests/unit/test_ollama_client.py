@@ -206,3 +206,35 @@ async def test_ollama_client_detects_done_reason_length_truncation() -> None:
         assert "Regla parcial de combate." in result
         assert "límite de longitud" in result
         assert not result.startswith("- ")
+
+
+@pytest.mark.asyncio
+async def test_ollama_client_sends_think_false_when_disabled() -> None:
+    captured_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "Respuesta directa sin thinking."}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = OllamaLLMClient(
+            base_url="http://localhost:11434",
+            model="qwen3:8b",
+            think=False,
+            http_client=http_client,
+        )
+        await client.generate("SYS", "USER")
+        await client.generate_with_tools(
+            "SYS",
+            "USER",
+            tools=[{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            tool_executor=lambda _n, _a: "ok",  # type: ignore[arg-type,return-value]
+        )
+        await client.generate("SYS", "USER", think=True)
+
+    assert captured_bodies[0]["think"] is False
+    assert captured_bodies[1]["think"] is False
+    assert captured_bodies[2]["think"] is True

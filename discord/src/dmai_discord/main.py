@@ -86,6 +86,7 @@ def build_bot(settings: DiscordBotSettings | None = None) -> DMAIDiscordBot:
         base_url=cfg.ollama_base_url,
         model=cfg.ollama_model,
         timeout_seconds=cfg.ollama_timeout_seconds,
+        think=cfg.ollama_think,
     )
     session_queue = SessionQueueManager()
     return DMAIDiscordBot(
@@ -108,6 +109,7 @@ async def run_bot(settings: DiscordBotSettings | None = None) -> None:
         f"SPECIALIZED_CHANNEL_ID={cfg.specialized_channel_id}, "
         f"OLLAMA_BASE_URL={_sanitize_url_for_log(cfg.ollama_base_url)}, "
         f"OLLAMA_MODEL={cfg.ollama_model}, "
+        f"OLLAMA_THINK={cfg.ollama_think}, "
         f"RAG_CONTEXT_API_URL={_sanitize_url_for_log(cfg.rag_context_api_url)}, "
         f"SESSION_HISTORY_WINDOW={cfg.session_history_window})..."
     )

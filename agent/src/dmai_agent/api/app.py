@@ -34,6 +34,7 @@ from dmai_agent.llm.ollama_client import LLMClient, OllamaLLMClient
 from dmai_agent.observability.health import HealthChecker
 from dmai_agent.observability.logging_setup import configure_logging
 from dmai_agent.persistence.admin_store import AdminStore
+from dmai_agent.persistence.csv_catalog_store import CsvCatalogStore
 from dmai_agent.persistence.mongo_store import MongoPersistenceService
 from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, ConversationTurn, compute_next_suggested_step
 from dmai_agent.rag.document_registry import DocumentRegistry
@@ -41,6 +42,7 @@ from dmai_agent.rag.embeddings import BgeM3EmbeddingProvider
 from dmai_agent.rag.qdrant_store import QdrantCorpusStore, build_qdrant_client
 from dmai_agent.rag.retriever import HybridRetriever
 from dmai_agent.rag.sync_service import CorpusSyncService
+from dmai_agent.tools.csv_mongo_tool import MongoCsvTool
 
 
 @dataclass
@@ -59,6 +61,8 @@ class AgentRuntime:
     admin_store: AdminStore | None = None
     admin_auth: AdminAuthService | None = None
     corpus_sync: CorpusSyncService | None = None
+    csv_store: CsvCatalogStore | None = None
+    csv_tool: MongoCsvTool | None = None
     inference_gate: InferenceGate | None = None
     write_serializer: WriteSerializer | None = None
 
@@ -109,6 +113,23 @@ class AgentRuntime:
             self.corpus_sync.registry, "write_serializer"
         ):
             self.corpus_sync.registry.write_serializer = self.write_serializer
+
+        if self.csv_store is None:
+            self.csv_store = CsvCatalogStore(
+                uri=self.settings.mongo_uri,
+                db_name=self.settings.mongodb_db,
+                client=shared_mongo_client,
+                write_serializer=self.write_serializer,
+            )
+        elif hasattr(self.csv_store, "write_serializer"):
+            self.csv_store.write_serializer = self.write_serializer
+        if self.csv_tool is None:
+            self.csv_tool = MongoCsvTool(store=self.csv_store)
+        if getattr(self.workflow, "csv_tool", None) is None:
+            self.workflow.csv_tool = self.csv_tool
+        subgraph = getattr(self.workflow, "rules_rag_subgraph", None)
+        if subgraph is not None and getattr(subgraph, "csv_tool", None) is None:
+            subgraph.csv_tool = self.csv_tool
 
     async def aclose(self) -> None:
         """Cleanly release async/sync resources."""
@@ -172,6 +193,13 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         db_name=settings.mongodb_db,
         write_serializer=write_serializer,
     )
+    csv_store = CsvCatalogStore(
+        uri=settings.mongo_uri,
+        db_name=settings.mongodb_db,
+        client=persistence._client,
+        write_serializer=write_serializer,
+    )
+    csv_tool = MongoCsvTool(store=csv_store)
 
     workflow = AgentWorkflow(
         retriever=retriever,
@@ -184,6 +212,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         llm_generation_timeout_seconds=settings.ollama_timeout_seconds,
         context_max_chars=settings.rag_context_max_chars,
         inference_gate=inference_gate,
+        csv_tool=csv_tool,
     )
     rules_rag_subgraph = build_rules_rag_subgraph(
         llm_client=llm_client,
@@ -199,6 +228,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         verify_timeout_seconds=settings.rules_rag_verify_timeout_seconds,
         retrieval_timeout_seconds=settings.rules_rag_retrieval_timeout_seconds,
         generation_timeout_seconds=settings.llm_generation_timeout_seconds,
+        csv_tool=csv_tool,
     )
     workflow.rules_rag_subgraph = rules_rag_subgraph
 
@@ -235,6 +265,8 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         admin_store=admin_store,
         admin_auth=admin_auth,
         corpus_sync=corpus_sync,
+        csv_store=csv_store,
+        csv_tool=csv_tool,
         inference_gate=inference_gate,
         write_serializer=write_serializer,
     )
@@ -260,6 +292,8 @@ def create_app(
             await runtime.admin_store.ensure_indexes()
         if runtime.corpus_sync is not None:
             await runtime.corpus_sync.registry.ensure_indexes()
+        if runtime.csv_store is not None:
+            await runtime.csv_store.ensure_indexes()
         if runtime.admin_auth is not None and runtime.admin_store is not None:
             await runtime.admin_auth.sync_admin_user(runtime.admin_store)
         embedding_provider = getattr(runtime.retriever, "embedding_provider", None)

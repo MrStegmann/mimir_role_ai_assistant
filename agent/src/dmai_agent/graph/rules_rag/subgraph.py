@@ -79,6 +79,7 @@ class RulesRAGSubgraph:
         retrieval_timeout_seconds: float = 15.0,
         generation_timeout_seconds: float = 90.0,
         domain_filter: RulesDomainFilter | None = None,
+        csv_tool: Any | None = None,
     ) -> None:
         self.llm_client = (
             llm_client
@@ -98,6 +99,7 @@ class RulesRAGSubgraph:
         self.retrieval_timeout_seconds = float(retrieval_timeout_seconds)
         self.generation_timeout_seconds = float(generation_timeout_seconds)
         self.domain_filter = domain_filter or RulesDomainFilter()
+        self.csv_tool = csv_tool
         self.graph = self._build_graph()
 
     # ------------------------------------------------------------------ graph
@@ -190,6 +192,28 @@ class RulesRAGSubgraph:
             total_k=self.total_k,
             timeout_seconds=self.retrieval_timeout_seconds,
         )
+        if self.csv_tool is not None:
+            raw_user_query = str(state.get("query", "")).strip()
+            csv_query = raw_user_query or (queries[0] if queries else "").strip()
+            csv_items = await self.csv_tool.resolve_query_with_llm(
+                self.llm_client,
+                csv_query,
+                inference_gate=self.inference_gate,
+                timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
+            )
+            if csv_items:
+                existing_ids = {item.chunk_id for item in csv_items}
+                qdrant_tail = [item for item in bundle.items if item.chunk_id not in existing_ids]
+                merged_cap = max(self.total_k, len(csv_items))
+                merged_items = (list(csv_items) + qdrant_tail)[:merged_cap]
+                max_score = max((float(item.score) for item in merged_items), default=bundle.max_score)
+                bundle = bundle.model_copy(
+                    update={
+                        "items": merged_items,
+                        "total_k": merged_cap,
+                        "max_score": max_score,
+                    }
+                )
         return {
             "retrieved_per_query": per_query,
             "evidence": bundle,

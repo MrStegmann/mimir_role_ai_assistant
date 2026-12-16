@@ -1,0 +1,515 @@
+"""LLM tool for querying structured CSV collections stored in MongoDB without Qdrant."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from typing import Any
+
+from loguru import logger
+
+from dmai_agent.concurrency.inference_gate import InferenceGate, timed_inference_slot
+from dmai_agent.persistence.csv_catalog_store import (
+    CsvCatalogStore,
+    _strip_accents,
+    pick_power_sort_columns,
+)
+from dmai_agent.rag.metadata import (
+    build_validated_payload,
+    format_fuente,
+    infer_categoria,
+    infer_nivel_rango,
+    infer_tipo,
+    infer_version,
+)
+from dmai_agent.rag.schemas import SearchResult, build_chunk_id
+
+CSV_TOOL_PLANNER_SYSTEM_PROMPT = """Eres un asistente encargado de consultar datos exactos de las tablas CSV almacenadas en MongoDB (hechizos, runas, habilidades, rasgos positivos/negativos, aptitudes heroicas, etc.).
+
+REGLAS IMPORTANTES:
+1. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos"), DEBES llamar a `query_csv_collection`.
+2. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de una colección específica (por ejemplo `arcane_spells`):
+   - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` en `search_text`).
+   - Deja `search_text` vacío/omitido y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit: 10`.
+3. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`).
+4. Si la pregunta es puramente sobre reglas generales narrativas del manual que NO están en las tablas CSV (por ejemplo, iniciativa, combate general, creación de ficha general), NO llames a ninguna herramienta y responde "NO_CSV_NEEDED"."""
+
+CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT = """Eres un selector de herramienta MongoDB para tablas CSV de un manual de rol.
+Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:
+{"tool_calls": [{"name": "query_csv_collection", "arguments": {"collection": "...", "search_text": "...", "filters": {}, "sort_by": "...", "sort_order": "desc", "limit": 10}}]}
+Si la consulta NO requiere consultar ninguna tabla CSV de MongoDB, devuelve exactamente:
+{"tool_calls": []}
+Reglas:
+1. Usa `collection` con el nombre exacto de la lista disponible o `"*"` para buscar en todas las colecciones CSV.
+2. Si el jugador pide LISTAR o los MÁS PODEROSOS de una colección (ej. `arcane_spells`), omite `search_text` y usa `sort_by` (ej. `"Tipo de hechizo,Maná"`) y `sort_order: "desc"`.
+3. Usa `search_text` solo con el nombre concreto a buscar (sin prefijos como `"Tipo:"`).
+4. No devuelvas texto fuera del JSON."""
+
+_JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
+_RANKING_HINT_RE = re.compile(
+    r"\b(poderos\w*|fuert\w*|mejor\w*|mayor\w*|alto\w*|altas|top|caro\w*|costos\w*|cataclismo|potente\w*|dano|daño|maximo|maxima)\b",
+    re.IGNORECASE,
+)
+_COL_PREFIX_RE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_\s]{1,30}:\s*")
+_SEARCH_STOPWORDS = frozenset(
+    {
+        "de", "del", "la", "las", "el", "los", "un", "una", "unos", "unas",
+        "y", "o", "en", "con", "por", "para", "mas", "menos", "tipo", "tipos",
+        "hechizo", "hechizos", "spell", "spells", "runa", "runas", "habilidad",
+        "habilidades", "rasgo", "rasgos", "poderoso", "poderosos", "poderosa",
+        "poderosas", "fuerte", "fuertes", "mejor", "mejores", "listar", "lista",
+        "dame", "muestra", "muestrame", "cuales", "son", "top", "arcano", "arcanos",
+        "arcana", "arcanas", "sombra", "sombras", "naturaleza", "elemental",
+        "elementales", "nigromancia", "elune", "chi", "luz", "sagrada",
+    }
+)
+
+
+def _extract_primary_entry_name(row: dict[str, Any]) -> str:
+    for key in ("Nombre", "nombre", "Rasgo", "rasgo", "Name", "name", "Hechizo", "Habilidad", "Titulo"):
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    for key, val in row.items():
+        if key.startswith("_"):
+            continue
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return f"Fila {row.get('_row_number', 0)}"
+
+
+def build_csv_row_search_result(
+    *,
+    meta: dict[str, Any],
+    row: dict[str, Any],
+) -> SearchResult:
+    """Convert an exact MongoDB CSV row into a verified SearchResult (score=1.0) for the RAG evidence pipeline."""
+    doc_id = str(meta.get("doc_id") or meta.get("collection_name") or "csv_data")
+    filename = str(meta.get("filename") or f"{doc_id}.csv")
+    row_number = int(row.get("_row_number") or 0)
+    entry_name = _extract_primary_entry_name(row)
+
+    clean_fields = {
+        k: str(v).strip()
+        for k, v in row.items()
+        if not k.startswith("_") and v is not None and str(v).strip()
+    }
+    row_ref = f"Fila {row_number} ({entry_name})" if row_number > 0 else entry_name
+    fuente = format_fuente(filename, row_ref)
+    tipo = infer_tipo(doc_id, row=clean_fields)
+    categoria = infer_categoria(doc_id)
+    nivel_rango = infer_nivel_rango(row=clean_fields)
+    version = infer_version(filename)
+
+    payload = build_validated_payload(
+        doc_id=doc_id,
+        tipo=tipo,
+        categoria=categoria,
+        nivel_rango=nivel_rango,
+        fuente=fuente,
+        version=version,
+    )
+
+    field_parts = [f"{col}: {val}" for col, val in clean_fields.items()]
+    text = f"{entry_name} | " + " | ".join(field_parts)
+
+    chunk_index = max(0, row_number)
+    return SearchResult(
+        chunk_id=build_chunk_id(f"mongodb_csv_{doc_id}", chunk_index),
+        text=text,
+        score=1.0,
+        payload=payload,
+    )
+
+
+class MongoCsvTool:
+    """Tool allowing the LLM to inspect and query CSV collections stored in MongoDB."""
+
+    def __init__(self, store: CsvCatalogStore, *, max_rows_per_query: int = 15) -> None:
+        self.store = store
+        self.max_rows_per_query = max(1, min(int(max_rows_per_query), 50))
+
+    @staticmethod
+    def get_tool_definitions() -> list[dict[str, Any]]:
+        """Return OpenAI/Ollama-compatible tool definitions for querying MongoDB CSV collections."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "list_csv_collections",
+                    "description": (
+                        "Lista todas las tablas CSV almacenadas en MongoDB con su nombre de colección, "
+                        "archivo original, columnas disponibles y cantidad de filas."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "query_csv_collection",
+                    "description": (
+                        "Consulta filas exactas de una colección CSV en MongoDB (hechizos, runas, rasgos, "
+                        "habilidades, aptitudes heroicas, etc.) evitando alucinaciones. "
+                        "Usa collection='*' si no estás seguro de qué colección contiene el dato."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "collection": {
+                                "type": "string",
+                                "description": (
+                                    "Nombre de la colección MongoDB (ej. 'arcane_spells', 'rasgos_positivos') "
+                                    "o '*' para buscar en todas las colecciones CSV."
+                                ),
+                            },
+                            "search_text": {
+                                "type": "string",
+                                "description": (
+                                    "Texto o nombre a buscar en cualquier columna (insensible a mayúsculas y tildes), "
+                                    "por ejemplo 'Bola de fuego' o 'Cojera'."
+                                ),
+                            },
+                            "filters": {
+                                "type": "object",
+                                "description": (
+                                    "Filtros opcionales exactos/parciales por columna: "
+                                    "diccionario {nombre_columna: valor_a_buscar}."
+                                ),
+                                "additionalProperties": {"type": "string"},
+                            },
+                            "sort_by": {
+                                "type": "string",
+                                "description": (
+                                    "Columna(s) opcionales para ordenar resultados (separadas por coma), "
+                                    "ej. 'Tipo de hechizo,Maná' o 'Maná'. Soporta orden numérico y por rango."
+                                ),
+                            },
+                            "sort_order": {
+                                "type": "string",
+                                "enum": ["desc", "asc"],
+                                "description": "Dirección de ordenación: 'desc' (mayor a menor, por defecto) o 'asc'.",
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Número máximo de filas a devolver (por defecto 15, máximo 50).",
+                            },
+                        },
+                        "required": [],
+                    },
+                },
+            },
+        ]
+
+    async def execute(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        user_query_hint: str = "",
+    ) -> tuple[str, list[SearchResult]]:
+        """Execute a tool call and return (json_result_for_llm, verified_search_results)."""
+        args = arguments if isinstance(arguments, dict) else {}
+
+        if tool_name == "list_csv_collections":
+            collections = await self.store.list_collections()
+            summary = [
+                {
+                    "collection_name": c.get("collection_name"),
+                    "filename": c.get("filename"),
+                    "row_count": c.get("row_count", 0),
+                    "columns": c.get("columns", []),
+                    "sample_entries": c.get("sample_entries", [])[:5],
+                }
+                for c in collections
+            ]
+            return json.dumps({"collections": summary}, ensure_ascii=False), []
+
+        if tool_name == "query_csv_collection":
+            collection = str(args.get("collection") or "*").strip() or "*"
+            search_text_raw = args.get("search_text")
+            search_text = str(search_text_raw).strip() if search_text_raw is not None else None
+            if search_text == "":
+                search_text = None
+
+            raw_filters = args.get("filters")
+            filters: dict[str, str] | None = None
+            if isinstance(raw_filters, dict):
+                cleaned_f = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw_filters.items()
+                    if str(k).strip() and v is not None and str(v).strip()
+                }
+                if cleaned_f:
+                    filters = cleaned_f
+
+            sort_by_raw = args.get("sort_by")
+            sort_by = str(sort_by_raw).strip() if sort_by_raw is not None and str(sort_by_raw).strip() else None
+            sort_order = str(args.get("sort_order") or "desc").strip().lower()
+            if sort_order not in ("asc", "desc"):
+                sort_order = "desc"
+
+            raw_limit = args.get("limit", self.max_rows_per_query)
+            try:
+                limit = max(1, min(int(raw_limit), 50))
+            except (TypeError, ValueError):
+                limit = self.max_rows_per_query
+
+            if collection == "*":
+                if not search_text:
+                    return (
+                        json.dumps(
+                            {
+                                "error": "Especifica 'collection' o 'search_text' para buscar en los CSV.",
+                                "rows": [],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        [],
+                    )
+                grouped = await self.store.search_all_collections(
+                    search_text=search_text,
+                    limit_per_collection=min(5, limit),
+                    max_total=limit,
+                )
+                results_payload: list[dict[str, Any]] = []
+                evidence: list[SearchResult] = []
+                for meta, rows in grouped:
+                    clean_rows = [
+                        {k: v for k, v in row.items() if not k.startswith("_")} for row in rows
+                    ]
+                    results_payload.append(
+                        {
+                            "collection": meta.get("collection_name"),
+                            "filename": meta.get("filename"),
+                            "rows": clean_rows,
+                        }
+                    )
+                    for row in rows:
+                        evidence.append(build_csv_row_search_result(meta=meta, row=row))
+                return (
+                    json.dumps(
+                        {
+                            "collection": "*",
+                            "total_returned": len(evidence),
+                            "matches": results_payload,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    evidence,
+                )
+
+            meta, rows = await self.store.query_collection(
+                collection,
+                search_text=search_text,
+                filters=filters,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                limit=limit,
+            )
+            if meta is None:
+                available = [c.get("collection_name") for c in await self.store.list_collections()]
+                return (
+                    json.dumps(
+                        {
+                            "error": f"Colección '{collection}' no encontrada.",
+                            "available_collections": available,
+                            "rows": [],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    [],
+                )
+
+            fallback_note: str | None = None
+            if not rows and (search_text or filters):
+                columns = list(meta.get("columns") or [])
+                # 1. Strip accidental "Columna: valor" prefix and try meaningful non-stopword tokens
+                cleaned_search = _COL_PREFIX_RE.sub("", search_text or "").strip()
+                tokens = [
+                    tok
+                    for tok in re.findall(r"[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9]+", cleaned_search)
+                    if len(tok) >= 3 and _strip_accents(tok.lower()) not in _SEARCH_STOPWORDS
+                ]
+                for tok in tokens:
+                    _, candidate_rows = await self.store.query_collection(
+                        str(meta["collection_name"]),
+                        search_text=tok,
+                        sort_by=sort_by,
+                        sort_order=sort_order,
+                        limit=limit,
+                    )
+                    if candidate_rows:
+                        rows = candidate_rows
+                        fallback_note = f"Sin coincidencia literal para '{search_text}'; resultados recuperados por término '{tok}'."
+                        break
+
+                # 2. If still empty (e.g. generic listing/ranking like "Tipo: arcano"), return top rows from the collection
+                if not rows:
+                    combined_hint = f"{user_query_hint} {search_text or ''}"
+                    auto_sort = sort_by
+                    if not auto_sort and _RANKING_HINT_RE.search(_strip_accents(combined_hint)):
+                        power_cols = pick_power_sort_columns(columns)
+                        if power_cols:
+                            auto_sort = ",".join(power_cols[:2])
+                    _, rows = await self.store.query_collection(
+                        str(meta["collection_name"]),
+                        sort_by=auto_sort,
+                        sort_order="desc" if auto_sort else sort_order,
+                        limit=limit,
+                    )
+                    if rows:
+                        fallback_note = (
+                            f"Filtro '{search_text or filters}' no coincidió literalmente; "
+                            f"se devolvieron las {len(rows)} filas principales de '{meta.get('collection_name')}'"
+                            + (f" ordenadas por {auto_sort} (desc)." if auto_sort else ".")
+                        )
+
+            evidence = [build_csv_row_search_result(meta=meta, row=row) for row in rows]
+            clean_rows = [{k: v for k, v in row.items() if not k.startswith("_")} for row in rows]
+            payload_out: dict[str, Any] = {
+                "collection": meta.get("collection_name"),
+                "filename": meta.get("filename"),
+                "total_returned": len(clean_rows),
+                "rows": clean_rows,
+            }
+            if fallback_note:
+                payload_out["note"] = fallback_note
+            return json.dumps(payload_out, ensure_ascii=False), evidence
+
+        return (
+            json.dumps({"error": f"Herramienta desconocida: '{tool_name}'."}, ensure_ascii=False),
+            [],
+        )
+
+    async def build_catalog_summary_text(self) -> str:
+        """Build a concise summary of available MongoDB CSV collections for the LLM tool prompt."""
+        collections = await self.store.list_collections()
+        if not collections:
+            return ""
+        lines = ["[COLECCIONES CSV DISPONIBLES EN MONGODB]"]
+        for c in collections:
+            cname = c.get("collection_name", "")
+            cols = ", ".join(c.get("columns") or [])
+            count = c.get("row_count", 0)
+            lines.append(f"- {cname} ({count} filas) | Columnas: {cols}")
+        return "\n".join(lines)
+
+    async def resolve_query_with_llm(
+        self,
+        llm_client: Any,
+        query: str,
+        *,
+        inference_gate: InferenceGate | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> list[SearchResult]:
+        """Let the LLM decide whether to invoke the MongoDB CSV tool and return verified SearchResults."""
+        cleaned_query = (query or "").strip()
+        if not cleaned_query:
+            return []
+
+        catalog_text = await self.build_catalog_summary_text()
+        if not catalog_text:
+            return []
+
+        collected_evidence: list[SearchResult] = []
+        seen_ids: set[str] = set()
+
+        async def _tool_executor(name: str, arguments: dict[str, Any]) -> str:
+            result_json, items = await self.execute(
+                name,
+                arguments,
+                user_query_hint=cleaned_query,
+            )
+            logger.bind(
+                tool_name=name,
+                tool_args=arguments,
+                rows_returned=len(items),
+            ).info("MongoCsvTool ejecutó {} -> {} filas recuperadas", name, len(items))
+            for item in items:
+                if item.chunk_id not in seen_ids:
+                    seen_ids.add(item.chunk_id)
+                    collected_evidence.append(item)
+            return result_json
+
+        user_prompt = f"{catalog_text}\n\n[CONSULTA DEL JUGADOR]\n{cleaned_query}"
+
+        supports_tools_attr = getattr(llm_client, "supports_tools", None)
+        has_native_tools = (
+            bool(supports_tools_attr)
+            if supports_tools_attr is not None
+            else callable(getattr(llm_client, "generate_with_tools", None))
+        )
+        if has_native_tools:
+            try:
+                async def _run_native() -> str:
+                    async with timed_inference_slot(inference_gate):
+                        return await llm_client.generate_with_tools(
+                            system_prompt=CSV_TOOL_PLANNER_SYSTEM_PROMPT,
+                            user_prompt=user_prompt,
+                            tools=self.get_tool_definitions(),
+                            tool_executor=_tool_executor,
+                            max_tool_rounds=3,
+                            should_stop=lambda: bool(collected_evidence),
+                        )
+
+                await asyncio.wait_for(_run_native(), timeout=timeout_seconds)
+                return collected_evidence
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"Tool calling nativo falló en MongoCsvTool (usando fallback JSON): {exc}"
+                )
+
+        # Fallback: structured JSON tool-call selection via standard generate()
+        try:
+            async def _run_json() -> str:
+                async with timed_inference_slot(inference_gate):
+                    return await llm_client.generate(
+                        system_prompt=CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT,
+                        user_prompt=user_prompt,
+                    )
+
+            raw = await asyncio.wait_for(_run_json(), timeout=timeout_seconds)
+            tool_calls = self._parse_json_tool_calls(raw)
+            for call in tool_calls[:3]:
+                await _tool_executor(call["name"], call["arguments"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"No se pudo planificar consulta CSV en MongoDB: {exc}")
+
+        return collected_evidence
+
+    @staticmethod
+    def _parse_json_tool_calls(raw_output: str) -> list[dict[str, Any]]:
+        if not isinstance(raw_output, str) or not raw_output.strip():
+            return []
+        match = _JSON_BLOCK_RE.search(raw_output.strip())
+        if not match:
+            return []
+        try:
+            data = json.loads(match.group(0))
+        except ValueError:
+            return []
+        if not isinstance(data, dict):
+            return []
+        raw_calls = data.get("tool_calls")
+        if not isinstance(raw_calls, list):
+            return []
+        parsed: list[dict[str, Any]] = []
+        for item in raw_calls:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            args = item.get("arguments")
+            if isinstance(name, str) and name.strip():
+                parsed.append(
+                    {
+                        "name": name.strip(),
+                        "arguments": args if isinstance(args, dict) else {},
+                    }
+                )
+        return parsed

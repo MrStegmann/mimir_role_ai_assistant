@@ -67,6 +67,7 @@ class AgentWorkflow:
         context_max_chars: int | None = None,
         inference_gate: InferenceGate | None = None,
         rules_rag_subgraph: Any | None = None,
+        csv_tool: Any | None = None,
     ) -> None:
         self.retriever = retriever
         self.llm_client = llm_client
@@ -82,6 +83,7 @@ class AgentWorkflow:
         self.context_max_chars = context_max_chars
         self.inference_gate = inference_gate or InferenceGate()
         self.rules_rag_subgraph = rules_rag_subgraph
+        self.csv_tool = csv_tool
         self._graph = self._build_graph()
 
     def _resolve_generation_budget_seconds(self) -> float:
@@ -349,14 +351,28 @@ class AgentWorkflow:
             return {"rewritten_query": raw_query}
 
     async def _node_retrieve_from_qdrant(self, state: AgentGraphState) -> dict[str, Any]:
-        search_query = (state.get("rewritten_query") or state.get("query") or "").strip()
-        results = await asyncio.to_thread(
-            self.retriever.search,
-            query=search_query,
-            filters=None,
-            limit=self.top_k,
-            score_threshold=None,
+        raw_query = (state.get("query") or "").strip()
+        search_query = (state.get("rewritten_query") or raw_query).strip()
+        results = list(
+            await asyncio.to_thread(
+                self.retriever.search,
+                query=search_query,
+                filters=None,
+                limit=self.top_k,
+                score_threshold=None,
+            )
         )
+        if self.csv_tool is not None and (raw_query or search_query):
+            csv_timeout = max(float(self.generation_timeout_seconds or 45.0), 45.0)
+            csv_items = await self.csv_tool.resolve_query_with_llm(
+                self.llm_client,
+                raw_query or search_query,
+                inference_gate=self.inference_gate,
+                timeout_seconds=csv_timeout,
+            )
+            if csv_items:
+                csv_ids = {item.chunk_id for item in csv_items}
+                results = list(csv_items) + [r for r in results if r.chunk_id not in csv_ids]
         evaluated_scores = [round(float(r.score), 6) for r in results]
         return {
             "retrieved_docs": results,

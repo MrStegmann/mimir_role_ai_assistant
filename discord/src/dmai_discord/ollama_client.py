@@ -154,6 +154,7 @@ class OllamaChatRequest(BaseModel):
     model: str = Field(..., min_length=1)
     messages: list[OllamaChatMessage] = Field(..., min_length=1)
     stream: Literal[False] = False
+    think: bool | None = None
     options: dict[str, float] | None = None
 
     @field_validator("model", mode="before")
@@ -214,6 +215,7 @@ class OllamaClient:
         model: str,
         timeout_seconds: float = 120.0,
         temperature: float | None = None,
+        think: bool | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -232,6 +234,8 @@ class OllamaClient:
             raise ValueError("timeout_seconds debe ser mayor que 0.")
         if temperature is not None and not (0.0 <= temperature <= 1.0):
             raise ValueError("temperature debe estar entre 0.0 y 1.0.")
+        if think is not None and not isinstance(think, bool):
+            raise ValueError("think debe ser un booleano (true/false) o None.")
 
         cleaned_prompt = system_prompt.strip()
         if not cleaned_prompt:
@@ -241,6 +245,7 @@ class OllamaClient:
         self.model = cleaned_model
         self.timeout_seconds = timeout_seconds
         self.temperature = temperature
+        self.think = think
         self.system_prompt = cleaned_prompt
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
@@ -319,6 +324,7 @@ class OllamaClient:
         user_message: str,
         history: Sequence[OllamaChatMessage] = (),
         system_prompt_override: str | None = None,
+        think: bool | None = None,
     ) -> OllamaChatResponse:
         """Send a validated chat request to POST /api/chat with isolated session history."""
         cleaned_session_key = session_key.strip()
@@ -352,10 +358,15 @@ class OllamaClient:
                 )
         messages.append(OllamaChatMessage(role="user", content=cleaned_message))
 
+        resolved_think = self.think if think is None else think
+        if resolved_think is not None and not isinstance(resolved_think, bool):
+            raise ValueError("think debe ser un booleano (true/false) o None.")
+
         request_payload = OllamaChatRequest(
             model=self.model,
             messages=messages,
             stream=False,
+            think=resolved_think,
             options={"temperature": self.temperature} if self.temperature is not None else None,
         )
 

@@ -307,3 +307,41 @@ async def test_ollama_client_detects_done_reason_length_truncation() -> None:
     assert response.done_reason == "length"
     assert "Explicación parcial del conjuro." in response.message.content
     assert "límite de longitud" in response.message.content
+
+
+async def test_ollama_client_sends_think_flag_when_configured() -> None:
+    """OllamaClient omits 'think' when None and sends 'think': false/true when configured or overridden."""
+    captured_requests: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen3:8b",
+                "message": {"role": "assistant", "content": "Respuesta rápida."},
+                "done": True,
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(base_url="http://ollama.test:11434", transport=transport) as http_client:
+        default_client = OllamaClient(
+            base_url="http://ollama.test:11434",
+            model="qwen3:8b",
+            http_client=http_client,
+        )
+        await default_client.chat(session_key="discord:dm:1", user_message="Hola")
+
+        no_think_client = OllamaClient(
+            base_url="http://ollama.test:11434",
+            model="qwen3:8b",
+            think=False,
+            http_client=http_client,
+        )
+        await no_think_client.chat(session_key="discord:dm:1", user_message="Hola")
+        await no_think_client.chat(session_key="discord:dm:1", user_message="Hola", think=True)
+
+    assert "think" not in captured_requests[0]
+    assert captured_requests[1]["think"] is False
+    assert captured_requests[2]["think"] is True

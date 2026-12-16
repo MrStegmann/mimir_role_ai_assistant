@@ -110,6 +110,11 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("OLLAMA_TEMPERATURE", "ollama_temperature"),
         description="Temperatura de generacion para Ollama (0.0 a 1.0).",
     )
+    ollama_think: bool | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OLLAMA_THINK", "ollama_think"),
+        description="Controla el modo thinking en Ollama (true/false; None omite el parametro).",
+    )
     llm_generation_timeout_seconds: float = Field(
         default=90.0,
         gt=0.0,
@@ -329,6 +334,10 @@ class Settings(BaseSettings):
         return self.ollama_temperature
 
     @property
+    def OLLAMA_THINK(self) -> bool | None:
+        return self.ollama_think
+
+    @property
     def llm_model_id(self) -> str:
         return self.ollama_model
 
@@ -410,7 +419,7 @@ class Settings(BaseSettings):
     def mongodb_uri(self) -> str:
         return self.mongo_uri
 
-    @field_validator("rag_score_threshold", "rules_rag_score_threshold", "qdrant_api", mode="before")
+    @field_validator("rag_score_threshold", "rules_rag_score_threshold", "qdrant_api", "ollama_think", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():

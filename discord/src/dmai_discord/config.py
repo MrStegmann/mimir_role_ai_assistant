@@ -69,6 +69,11 @@ class DiscordBotSettings(BaseSettings):
         validation_alias=AliasChoices("OLLAMA_TEMPERATURE", "ollama_temperature"),
         description="Temperatura de generación para Ollama (0.0 a 1.0).",
     )
+    OLLAMA_THINK: bool | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OLLAMA_THINK", "ollama_think"),
+        description="Controla el modo thinking en Ollama (true/false; None omite el parámetro).",
+    )
     RAG_CONTEXT_API_URL: str | None = Field(
         default=None,
         validation_alias=AliasChoices("RAG_CONTEXT_API_URL", "rag_context_api_url"),
@@ -159,6 +164,13 @@ class DiscordBotSettings(BaseSettings):
             raise ValueError("OLLAMA_MODEL es obligatorio y no puede estar vacío.")
         return cleaned
 
+    @field_validator("OLLAMA_THINK", mode="before")
+    @classmethod
+    def _parse_ollama_think(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("RAG_CONTEXT_API_URL", mode="before")
     @classmethod
     def _validate_rag_context_api_url(cls, value: object) -> str | None:
@@ -217,6 +229,10 @@ class DiscordBotSettings(BaseSettings):
     @property
     def ollama_temperature(self) -> float:
         return self.OLLAMA_TEMPERATURE
+
+    @property
+    def ollama_think(self) -> bool | None:
+        return self.OLLAMA_THINK
 
     @property
     def rag_context_api_url(self) -> str | None:

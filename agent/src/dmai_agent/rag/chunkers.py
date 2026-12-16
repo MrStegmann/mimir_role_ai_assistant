@@ -481,22 +481,20 @@ def chunk_text_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUnit]:
 
 
 def chunk_manual_directory(manual_dir: Path, max_chars: int = 1800) -> dict[str, list[ChunkUnit]]:
-    """Process all .md, .txt, and .csv files in manual_dir, returning validated chunks grouped by doc_id."""
+    """Process all .md and .txt files in manual_dir for Qdrant (ignoring .csv files stored in MongoDB)."""
     if not manual_dir.exists() or not manual_dir.is_dir():
         raise FileNotFoundError(f"El directorio del manual no existe: {manual_dir}")
 
     grouped: dict[str, list[ChunkUnit]] = {}
     files = sorted(
-        [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() in (".md", ".txt", ".csv")],
+        [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() in (".md", ".txt")],
         key=lambda p: p.name.lower(),
     )
 
     for file_path in files:
         doc_id = normalize_doc_id(file_path.name)
         ext = file_path.suffix.lower()
-        if ext == ".csv":
-            grouped[doc_id] = chunk_csv_file(file_path)
-        elif ext == ".txt":
+        if ext == ".txt":
             grouped[doc_id] = chunk_text_file(file_path, max_chars=max_chars)
         else:
             grouped[doc_id] = chunk_markdown_file(file_path, max_chars=max_chars)

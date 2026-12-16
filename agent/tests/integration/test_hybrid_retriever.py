@@ -204,16 +204,22 @@ async def test_end_to_end_full_manual_ingestion_and_bola_de_fuego_query(
         embedding_provider=fake_embedding_provider,
         registry=registry,
     )
-    assert len(records) == 39
+    expected_total = (
+        len(list(manual_dir.glob("*.md")))
+        + len(list(manual_dir.glob("*.txt")))
+        + len(list(manual_dir.glob("*.csv")))
+    )
+    assert len(records) == expected_total
     assert all(r.status == "indexed" and r.chunk_count > 0 for r in records)
 
     persisted_records = await registry.list_records()
-    assert len(persisted_records) == 39
+    assert len(persisted_records) == expected_total
 
+    # Markdown rules are searchable in Qdrant
     t0 = time.perf_counter()
     results = run_query(
-        "Bola de fuego",
-        tipo="hechizo",
+        "iniciativa combate orden de turnos",
+        tipo="regla",
         settings=settings,
         client=qdrant_memory_client,
         embedding_provider=fake_embedding_provider,
@@ -221,5 +227,27 @@ async def test_end_to_end_full_manual_ingestion_and_bola_de_fuego_query(
     elapsed_seconds = time.perf_counter() - t0
     assert elapsed_seconds < 1.0
     assert len(results) >= 1
-    assert any("Bola de fuego" in r.text and r.payload.doc_id == "arcane_spells" for r in results)
+    assert all(not r.payload.fuente.lower().startswith(f"{r.payload.doc_id}.csv") for r in results)
+
+    # CSV spells are NOT in Qdrant; they are stored in MongoDB and retrieved via MongoCsvTool
+    qdrant_csv_results = run_query(
+        "Bola de fuego",
+        doc_id="arcane_spells",
+        settings=settings,
+        client=qdrant_memory_client,
+        embedding_provider=fake_embedding_provider,
+    )
+    assert qdrant_csv_results == []
+
+    from dmai_agent.persistence.csv_catalog_store import CsvCatalogStore
+    from dmai_agent.tools.csv_mongo_tool import MongoCsvTool
+
+    csv_store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_e2e_test")
+    csv_tool = MongoCsvTool(store=csv_store)
+    _, csv_evidence = await csv_tool.execute(
+        "query_csv_collection",
+        {"collection": "arcane_spells", "search_text": "Bola de fuego"},
+    )
+    assert len(csv_evidence) >= 1
+    assert any("Bola de fuego" in r.text and r.payload.doc_id == "arcane_spells" for r in csv_evidence)
 

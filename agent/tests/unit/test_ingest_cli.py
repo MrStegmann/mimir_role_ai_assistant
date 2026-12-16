@@ -136,6 +136,19 @@ async def test_ingest_manual_directory_uses_mongodb_registry_and_indexes_md_txt_
     assert [r.doc_id for r in persisted] == ["arcane_spells", "combate", "viaje"]
     assert all(r.status == "indexed" and r.chunk_count >= 1 for r in persisted)
 
+    # Verify CSV was NOT indexed into Qdrant
+    qdrant_points, _ = qdrant_memory_client.scroll(collection_name="dmai_cli_test", limit=100)
+    qdrant_doc_ids = {p.payload["doc_id"] for p in qdrant_points if p.payload}
+    assert "combate" in qdrant_doc_ids
+    assert "viaje" in qdrant_doc_ids
+    assert "arcane_spells" not in qdrant_doc_ids
+
+    # Verify CSV WAS uploaded to its own MongoDB collection matching the filename
+    csv_docs = fake_mongo_client["dmai_cli_db"]["arcane_spells"].docs
+    assert len(csv_docs) == 1
+    assert csv_docs[0]["Nombre"] == "Chispa arcana"
+    assert csv_docs[0]["Efecto"] == "1d4 Arcano"
+
 
 def test_build_qdrant_client_passes_url_and_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, object] = {}

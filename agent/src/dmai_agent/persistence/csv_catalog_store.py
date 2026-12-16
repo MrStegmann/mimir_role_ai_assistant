@@ -1,0 +1,524 @@
+"""Async MongoDB store for structured CSV manual files (one collection per CSV file)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import unicodedata
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ASCENDING
+from pymongo.errors import PyMongoError
+
+from dmai_agent.concurrency.write_serializer import WriteSerializer
+from dmai_agent.rag.chunkers import normalize_doc_id
+
+CSV_METADATA_COLLECTION = "csv_catalog_metadata"
+
+# Reserved system collections that a CSV filename must never overwrite.
+RESERVED_COLLECTIONS = frozenset(
+    {
+        "character_sessions",
+        "characters",
+        "documents",
+        "users",
+        "admin_sessions",
+        "admin_chat_sessions",
+        CSV_METADATA_COLLECTION,
+    }
+)
+
+_DIACRITIC_GROUPS: dict[str, str] = {
+    "a": "[aáàäâã]",
+    "e": "[eéèëê]",
+    "i": "[iíìïî]",
+    "o": "[oóòöôõ]",
+    "u": "[uúùüû]",
+    "n": "[nñ]",
+}
+
+
+_POWER_TIER_RANKS: dict[str, int] = {
+    "cataclismo": 5,
+    "legendario": 5,
+    "epico": 4,
+    "potente": 4,
+    "avanzado": 4,
+    "basico": 3,
+    "intermedio": 3,
+    "rapido": 2,
+    "menor": 2,
+    "truco": 1,
+}
+
+_NUMBER_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
+_DICE_RE = re.compile(r"(\d+)\s*[dD]\s*(\d+)")
+
+
+def _compute_cell_sort_key(value: Any) -> tuple[int, float, str]:
+    """Compute a tier- and numeric-aware sort key for string CSV values."""
+    text = str(value or "").strip()
+    norm = _strip_accents(text.lower())
+    if norm in _POWER_TIER_RANKS:
+        return (3, float(_POWER_TIER_RANKS[norm]), norm)
+    dice_match = _DICE_RE.search(norm)
+    if dice_match:
+        count = int(dice_match.group(1))
+        sides = int(dice_match.group(2))
+        return (2, float(count * sides), norm)
+    num_match = _NUMBER_RE.search(norm)
+    if num_match:
+        try:
+            return (1, float(num_match.group(1).replace(",", ".")), norm)
+        except ValueError:
+            pass
+    return (0, 0.0, norm)
+
+
+def pick_power_sort_columns(columns: list[str]) -> list[str]:
+    """Return ordered priority columns for ranking rows by power/cost/tier."""
+    col_lookup = {_strip_accents(c.lower()): c for c in columns}
+    preferred_keys = (
+        "tipo de hechizo",
+        "mana",
+        "espiritu",
+        "cordura",
+        "chi",
+        "ranuras de hechizo",
+        "coste de ranuras",
+        "efecto",
+        "niveles",
+    )
+    chosen: list[str] = []
+    for key in preferred_keys:
+        if key in col_lookup:
+            chosen.append(col_lookup[key])
+    return chosen
+
+
+def _strip_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+
+def build_accent_insensitive_regex(term: str) -> str:
+    """Build a safe regex matching term regardless of Spanish accents/case."""
+    normalized = _strip_accents(term.strip().lower())
+    parts: list[str] = []
+    for ch in normalized:
+        if ch in _DIACRITIC_GROUPS:
+            parts.append(_DIACRITIC_GROUPS[ch])
+        else:
+            parts.append(re.escape(ch))
+    return "".join(parts)
+
+
+def derive_csv_collection_name(filename: str) -> str:
+    """Derive a safe MongoDB collection name matching the CSV filename (e.g. 'arcane_spells.csv' -> 'arcane_spells')."""
+    base = normalize_doc_id(filename)
+    if base in RESERVED_COLLECTIONS:
+        return f"csv_{base}"
+    return base
+
+
+def _sanitize_field_name(raw_key: str) -> str:
+    cleaned = raw_key.strip()
+    if not cleaned:
+        return ""
+    cleaned = cleaned.replace(".", "_")
+    if cleaned.startswith("$"):
+        cleaned = f"field_{cleaned.lstrip('$')}"
+    if cleaned == "_id":
+        cleaned = "row_id"
+    return cleaned
+
+
+def parse_csv_rows(raw_text: str, filename: str) -> tuple[list[str], list[dict[str, Any]]]:
+    """Parse UTF-8 CSV text into (columns, row_documents) preserving exact cell text."""
+    reader = csv.DictReader(io.StringIO(raw_text))
+    raw_headers = reader.fieldnames or []
+    header_map: list[tuple[str, str]] = []
+    columns: list[str] = []
+    seen_cols: set[str] = set()
+
+    for raw_col in raw_headers:
+        if raw_col is None:
+            continue
+        sanitized = _sanitize_field_name(raw_col)
+        if not sanitized or sanitized in seen_cols:
+            continue
+        seen_cols.add(sanitized)
+        header_map.append((raw_col, sanitized))
+        columns.append(sanitized)
+
+    rows: list[dict[str, Any]] = []
+    for row_number, raw_row in enumerate(reader, start=2):
+        if not raw_row:
+            continue
+        doc: dict[str, Any] = {}
+        has_value = False
+        for raw_col, col_name in header_map:
+            raw_val = raw_row.get(raw_col)
+            val = raw_val.strip() if isinstance(raw_val, str) else (str(raw_val).strip() if raw_val is not None else "")
+            if val:
+                has_value = True
+            doc[col_name] = val
+        if not has_value:
+            continue
+        doc["_row_number"] = row_number
+        doc["_source_file"] = filename
+        rows.append(doc)
+
+    return columns, rows
+
+
+class CsvCatalogStore:
+    """Manages one MongoDB collection per CSV file plus a metadata catalog in 'csv_catalog_metadata'."""
+
+    def __init__(
+        self,
+        uri: str | None = None,
+        db_name: str | None = None,
+        client: Any | None = None,
+        server_selection_timeout_ms: int = 5000,
+        write_serializer: WriteSerializer | None = None,
+    ) -> None:
+        resolved_db = (db_name or "dmai_characters").strip() or "dmai_characters"
+        self.uri = (uri or "").strip()
+        self.db_name = resolved_db
+        self.write_serializer = write_serializer or WriteSerializer()
+        self._owns_client = False
+        self._client: Any | None = None
+        self._indexes_ensured = False
+
+        if client is not None:
+            self._client = client
+        else:
+            if not self.uri:
+                raise ValueError(
+                    "MONGO_URI es obligatorio cuando no se inyecta un cliente MongoDB."
+                )
+            self._client = AsyncIOMotorClient(
+                self.uri,
+                serverSelectionTimeoutMS=server_selection_timeout_ms,
+                connectTimeoutMS=server_selection_timeout_ms,
+            )
+            self._owns_client = True
+
+        self._db = self._client[resolved_db]
+        self.metadata_col = self._db[CSV_METADATA_COLLECTION]
+
+    async def ensure_indexes(self) -> bool:
+        """Idempotently ensure unique index on csv_catalog_metadata.doc_id."""
+        try:
+            await self.metadata_col.create_index(
+                [("doc_id", ASCENDING)],
+                unique=True,
+                name="uq_csv_doc_id",
+            )
+            self._indexes_ensured = True
+            return True
+        except PyMongoError as exc:
+            logger.warning(f"No se pudo asegurar índice en '{CSV_METADATA_COLLECTION}': {exc}")
+            return False
+
+    async def import_csv_file(self, file_path: Path) -> dict[str, Any]:
+        """Read a CSV file from disk and replace its corresponding MongoDB collection atomically."""
+        raw_text = file_path.read_text(encoding="utf-8-sig")
+        return await self.import_csv_text(filename=file_path.name, raw_text=raw_text)
+
+    async def import_csv_text(self, *, filename: str, raw_text: str) -> dict[str, Any]:
+        """Parse CSV text and replace its MongoDB collection + metadata entry."""
+        doc_id = normalize_doc_id(filename)
+        collection_name = derive_csv_collection_name(filename)
+        columns, rows = parse_csv_rows(raw_text, filename)
+
+        sample_names: list[str] = []
+        if columns:
+            primary_col = next(
+                (c for c in columns if c.lower() in ("nombre", "rasgo", "name", "hechizo", "habilidad", "titulo")),
+                columns[0],
+            )
+            for row in rows[:8]:
+                val = str(row.get(primary_col, "")).strip()
+                if val:
+                    sample_names.append(val)
+
+        now = datetime.now(timezone.utc)
+        meta_doc: dict[str, Any] = {
+            "doc_id": doc_id,
+            "collection_name": collection_name,
+            "filename": filename,
+            "columns": columns,
+            "row_count": len(rows),
+            "sample_entries": sample_names,
+            "updated_at": now,
+        }
+
+        async with self.write_serializer.write():
+            if not self._indexes_ensured:
+                await self.ensure_indexes()
+
+            col = self._db[collection_name]
+            await col.delete_many({})
+            if rows:
+                if hasattr(col, "insert_many"):
+                    await col.insert_many(rows)
+                else:
+                    for row in rows:
+                        await col.insert_one(row)
+
+            await self.metadata_col.update_one(
+                {"doc_id": doc_id},
+                {"$set": meta_doc},
+                upsert=True,
+            )
+
+        logger.info(
+            f"CSV '{filename}' cargado en MongoDB colección '{collection_name}' ({len(rows)} filas)",
+            doc_id=doc_id,
+            collection_name=collection_name,
+            row_count=len(rows),
+        )
+        return meta_doc
+
+    async def delete_csv_collection(self, doc_id: str) -> bool:
+        """Remove a CSV's MongoDB collection data and its metadata record."""
+        async with self.write_serializer.write():
+            meta = await self.metadata_col.find_one({"doc_id": doc_id})
+            collection_name = (
+                str(meta["collection_name"])
+                if meta and meta.get("collection_name")
+                else (f"csv_{doc_id}" if doc_id in RESERVED_COLLECTIONS else doc_id)
+            )
+            col = self._db[collection_name]
+            if hasattr(col, "drop"):
+                try:
+                    await col.drop()
+                except Exception:
+                    await col.delete_many({})
+            else:
+                await col.delete_many({})
+
+            res = await self.metadata_col.delete_one({"doc_id": doc_id})
+            return bool(getattr(res, "deleted_count", 0) > 0)
+
+    async def list_collections(self) -> list[dict[str, Any]]:
+        """List all registered CSV collections with their columns, row counts, and sample entries."""
+        try:
+            cursor = self.metadata_col.find({}).sort("collection_name", ASCENDING)
+            items: list[dict[str, Any]] = []
+            async for doc in cursor:
+                clean = {k: v for k, v in dict(doc).items() if k != "_id"}
+                items.append(clean)
+            return sorted(items, key=lambda d: str(d.get("collection_name", "")))
+        except PyMongoError as exc:
+            logger.warning(f"No se pudo listar colecciones CSV en MongoDB: {exc}")
+            return []
+
+    async def resolve_collection_metadata(self, collection_hint: str) -> dict[str, Any] | None:
+        """Resolve a collection name, doc_id, or filename (exact or normalized) to its metadata."""
+        if not collection_hint or not collection_hint.strip():
+            return None
+        collections = await self.list_collections()
+        raw = collection_hint.strip().lower()
+        normalized_hint = _strip_accents(raw).replace(".csv", "").replace("-", "_").replace(" ", "_")
+
+        # 1. Exact match on collection_name, doc_id, or filename
+        for meta in collections:
+            cname = str(meta.get("collection_name", "")).lower()
+            did = str(meta.get("doc_id", "")).lower()
+            fname = str(meta.get("filename", "")).lower()
+            if raw in (cname, did, fname) or normalized_hint in (cname, did):
+                return meta
+
+        # 2. Substring match on collection_name / doc_id
+        for meta in collections:
+            cname = str(meta.get("collection_name", "")).lower()
+            if normalized_hint and (normalized_hint in cname or cname in normalized_hint):
+                return meta
+
+        return None
+
+    async def query_collection(
+        self,
+        collection_name: str,
+        *,
+        search_text: str | None = None,
+        filters: dict[str, str] | None = None,
+        sort_by: str | None = None,
+        sort_order: str = "desc",
+        limit: int = 15,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Query rows from a CSV collection using accent/case-insensitive matching and optional tier/numeric sorting."""
+        meta = await self.resolve_collection_metadata(collection_name)
+        if meta is None:
+            return None, []
+
+        resolved_name = str(meta["collection_name"])
+        columns: list[str] = list(meta.get("columns") or [])
+        bounded_limit = max(1, min(int(limit), 50))
+        reverse = str(sort_order or "desc").strip().lower() != "asc"
+
+        try:
+            col = self._db[resolved_name]
+            mongo_filter = self._build_mongo_filter(
+                columns=columns,
+                search_text=search_text,
+                filters=filters,
+            )
+
+            # Fetch full matching set when sorting (CSV collections are small, typically <200 rows)
+            fetch_limit = 5000 if sort_by else bounded_limit
+            if self._collection_supports_regex(col):
+                cursor = col.find(mongo_filter)
+                raw_docs = await cursor.to_list(length=fetch_limit)
+            else:
+                cursor = col.find({})
+                all_docs = await cursor.to_list(length=5000)
+                raw_docs = self._filter_rows_in_python(
+                    all_docs,
+                    columns=columns,
+                    search_text=search_text,
+                    filters=filters,
+                )[:fetch_limit]
+
+            clean_rows = [{k: v for k, v in dict(doc).items() if k != "_id"} for doc in raw_docs]
+
+            if sort_by and clean_rows:
+                col_lookup = {_strip_accents(c.lower()): c for c in columns}
+                sort_cols = [
+                    col_lookup.get(_strip_accents(part.strip().lower()), part.strip())
+                    for part in str(sort_by).split(",")
+                    if part.strip()
+                ]
+                if sort_cols:
+                    clean_rows.sort(
+                        key=lambda r: tuple(_compute_cell_sort_key(r.get(c, "")) for c in sort_cols),
+                        reverse=reverse,
+                    )
+
+            return meta, clean_rows[:bounded_limit]
+        except PyMongoError as exc:
+            logger.warning(f"Error de MongoDB al consultar colección CSV '{resolved_name}': {exc}")
+            return meta, []
+
+    async def search_all_collections(
+        self,
+        *,
+        search_text: str,
+        limit_per_collection: int = 5,
+        max_total: int = 15,
+    ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+        """Search across all registered CSV collections for rows matching search_text."""
+        if not search_text or not search_text.strip():
+            return []
+        collections = await self.list_collections()
+        matches: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        total = 0
+        for meta in collections:
+            if total >= max_total:
+                break
+            remaining = min(limit_per_collection, max_total - total)
+            _, rows = await self.query_collection(
+                str(meta["collection_name"]),
+                search_text=search_text,
+                limit=remaining,
+            )
+            if rows:
+                matches.append((meta, rows))
+                total += len(rows)
+        return matches
+
+    @staticmethod
+    def _collection_supports_regex(col: Any) -> bool:
+        """Return False for lightweight in-memory test doubles that only support equality filters."""
+        return not type(col).__name__.startswith("Fake")
+
+    @staticmethod
+    def _build_mongo_filter(
+        *,
+        columns: list[str],
+        search_text: str | None,
+        filters: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        clauses: list[dict[str, Any]] = []
+
+        if filters:
+            col_lookup = {_strip_accents(c.lower()): c for c in columns}
+            for raw_col, raw_val in filters.items():
+                if not raw_col or raw_val is None or not str(raw_val).strip():
+                    continue
+                target_col = col_lookup.get(_strip_accents(raw_col.strip().lower()), raw_col.strip())
+                pattern = build_accent_insensitive_regex(str(raw_val))
+                clauses.append({target_col: {"$regex": pattern, "$options": "i"}})
+
+        if search_text and search_text.strip():
+            pattern = build_accent_insensitive_regex(search_text)
+            if columns:
+                clauses.append(
+                    {"$or": [{col: {"$regex": pattern, "$options": "i"}} for col in columns]}
+                )
+
+        if not clauses:
+            return {}
+        if len(clauses) == 1:
+            return clauses[0]
+        return {"$and": clauses}
+
+    @staticmethod
+    def _filter_rows_in_python(
+        rows: list[dict[str, Any]],
+        *,
+        columns: list[str],
+        search_text: str | None,
+        filters: dict[str, str] | None,
+    ) -> list[dict[str, Any]]:
+        col_lookup = {_strip_accents(c.lower()): c for c in columns}
+        compiled_filters: list[tuple[str, re.Pattern[str]]] = []
+        if filters:
+            for raw_col, raw_val in filters.items():
+                if not raw_col or raw_val is None or not str(raw_val).strip():
+                    continue
+                target_col = col_lookup.get(_strip_accents(raw_col.strip().lower()), raw_col.strip())
+                compiled_filters.append(
+                    (target_col, re.compile(build_accent_insensitive_regex(str(raw_val)), re.IGNORECASE))
+                )
+
+        search_re = (
+            re.compile(build_accent_insensitive_regex(search_text), re.IGNORECASE)
+            if search_text and search_text.strip()
+            else None
+        )
+
+        matched: list[dict[str, Any]] = []
+        for row in rows:
+            ok = True
+            for target_col, pat in compiled_filters:
+                val = str(row.get(target_col, ""))
+                if not pat.search(val):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            if search_re is not None:
+                fields_to_check = columns or [k for k in row.keys() if not k.startswith("_")]
+                if not any(search_re.search(str(row.get(c, ""))) for c in fields_to_check):
+                    continue
+            matched.append(row)
+        return matched
+
+    def close(self) -> None:
+        """Close owned AsyncIOMotorClient if created internally."""
+        if self._owns_client and self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            finally:
+                self._client = None

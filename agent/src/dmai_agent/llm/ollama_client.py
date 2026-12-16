@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
-from typing import Protocol, runtime_checkable
+from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
@@ -195,6 +196,122 @@ class OllamaLLMClient:
 
         return cleaned_content
 
+    @property
+    def supports_tools(self) -> bool:
+        return True
+
+    async def generate_with_tools(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        tool_executor: Callable[[str, dict[str, Any]], Awaitable[str]],
+        max_tool_rounds: int = 3,
+        temperature: float | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> str:
+        """Send prompts + OpenAI/Ollama tool definitions to POST /api/chat and execute tool calls."""
+        if self._closed:
+            raise RuntimeError("OllamaLLMClient ya fue cerrado.")
+
+        resolved_temperature = self.temperature if temperature is None else float(temperature)
+        if not (0.0 <= resolved_temperature <= 1.0):
+            raise ValueError("La temperatura de generación debe estar entre 0.0 y 1.0.")
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        rounds = max(1, min(int(max_tool_rounds), 6))
+
+        for _ in range(rounds + 1):
+            payload: dict[str, Any] = {
+                "model": self.model,
+                "messages": messages,
+                "tools": tools,
+                "stream": False,
+                "options": {
+                    "temperature": resolved_temperature,
+                },
+            }
+
+            try:
+                response = await self._client.post(
+                    f"{self.base_url}/api/chat",
+                    json=payload,
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+            except httpx.TimeoutException as exc:
+                raise OllamaTimeoutError(
+                    f"Ollama superó el timeout configurado de {self.timeout_seconds:.1f}s."
+                ) from exc
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else "unknown"
+                raise OllamaResponseError(
+                    f"Ollama devolvió un estado HTTP inesperado ({status_code}) en tool calling."
+                ) from exc
+            except httpx.RequestError as exc:
+                raise OllamaConnectionError(
+                    "No se pudo conectar con la instancia local de Ollama."
+                ) from exc
+
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise OllamaResponseError("Respuesta JSON inválida desde Ollama.") from exc
+
+            message = data.get("message") if isinstance(data, dict) else None
+            if not isinstance(message, dict):
+                raise OllamaResponseError("Ollama devolvió un payload sin campo message.")
+
+            tool_calls = message.get("tool_calls") or []
+            if tool_calls and isinstance(tool_calls, list):
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": str(message.get("content") or ""),
+                        "tool_calls": tool_calls,
+                    }
+                )
+                for call in tool_calls:
+                    fn = call.get("function") if isinstance(call, dict) else None
+                    if not isinstance(fn, dict):
+                        continue
+                    tool_name = str(fn.get("name") or "").strip()
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            parsed_args = json.loads(raw_args)
+                        except ValueError:
+                            parsed_args = {}
+                    elif isinstance(raw_args, dict):
+                        parsed_args = raw_args
+                    else:
+                        parsed_args = {}
+                    tool_result = await tool_executor(tool_name, parsed_args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_name": tool_name,
+                            "content": str(tool_result),
+                        }
+                    )
+                if should_stop is not None and should_stop():
+                    return ""
+                continue
+
+            content = message.get("content")
+            if isinstance(content, str) and content.strip():
+                cleaned_content = content.strip()
+                if data.get("done_reason") == "length":
+                    return _clean_truncated_response(cleaned_content)
+                return cleaned_content
+            return ""
+
+        return ""
+
     async def check_health(self, timeout_seconds: float = 2.0) -> bool:
         """Non-blocking lightweight connectivity check against Ollama GET /api/tags."""
         if self._closed:
@@ -233,6 +350,7 @@ class DeterministicLLMClient:
     def __init__(self, client: LLMClient) -> None:
         self._client = client
         self._supports_temperature = _accepts_temperature_override(client)
+        self._supports_tools = callable(getattr(client, "generate_with_tools", None))
 
     async def generate(self, system_prompt: str, user_prompt: str) -> str:
         if self._supports_temperature:
@@ -244,6 +362,33 @@ class DeterministicLLMClient:
         return await self._client.generate(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
+        )
+
+    @property
+    def supports_tools(self) -> bool:
+        return self._supports_tools
+
+    async def generate_with_tools(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        tool_executor: Callable[[str, dict[str, Any]], Awaitable[str]],
+        max_tool_rounds: int = 3,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> str:
+        if not self._supports_tools:
+            raise NotImplementedError("El cliente LLM subyacente no soporta generate_with_tools.")
+        fn = getattr(self._client, "generate_with_tools")
+        return await fn(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            tools=tools,
+            tool_executor=tool_executor,
+            max_tool_rounds=max_tool_rounds,
+            temperature=0.0,
+            should_stop=should_stop,
         )
 
     def close(self) -> None:

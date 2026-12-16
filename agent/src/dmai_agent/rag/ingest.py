@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -11,9 +12,9 @@ from loguru import logger
 from qdrant_client import QdrantClient
 
 from dmai_agent.config import Settings, get_settings
+from dmai_agent.persistence.csv_catalog_store import CsvCatalogStore
 from dmai_agent.rag import configure_rag_logging
 from dmai_agent.rag.chunkers import (
-    chunk_csv_file,
     chunk_markdown_file,
     chunk_text_file,
     normalize_doc_id,
@@ -30,6 +31,73 @@ def _build_qdrant_client(qdrant_uri: str, qdrant_api: str | None = None) -> Qdra
     return build_qdrant_client(qdrant_uri=qdrant_uri, qdrant_api=qdrant_api)
 
 
+async def ingest_csv_directory(
+    manual_dir: Path,
+    *,
+    settings: Settings | None = None,
+    csv_store: CsvCatalogStore | None = None,
+    registry: DocumentRegistry | None = None,
+) -> list[DocumentRecord]:
+    """Upload all .csv files in manual_dir directly to MongoDB collections (never Qdrant)."""
+    cfg = settings or get_settings()
+    if not manual_dir.exists() or not manual_dir.is_dir():
+        raise FileNotFoundError(f"El directorio del manual no existe: {manual_dir}")
+
+    owns_registry = registry is None
+    doc_registry = registry or DocumentRegistry(uri=cfg.mongo_uri, db_name=cfg.mongodb_db)
+    owns_csv_store = csv_store is None
+    catalog_store = csv_store or CsvCatalogStore(
+        uri=cfg.mongo_uri,
+        db_name=cfg.mongodb_db,
+        client=getattr(doc_registry, "_client", None),
+        write_serializer=doc_registry.write_serializer,
+    )
+
+    try:
+        await doc_registry.ensure_indexes()
+        await catalog_store.ensure_indexes()
+
+        csv_files = sorted(
+            [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() == ".csv"],
+            key=lambda p: p.name.lower(),
+        )
+        records: list[DocumentRecord] = []
+        for file_path in csv_files:
+            doc_id = normalize_doc_id(file_path.name)
+            try:
+                meta = await catalog_store.import_csv_file(file_path)
+                record = DocumentRecord(
+                    doc_id=doc_id,
+                    filename=file_path.name,
+                    file_type="csv",
+                    status="indexed",
+                    chunk_count=int(meta.get("row_count", 0)),
+                    updated_at=datetime.now(timezone.utc),
+                    error_message=None,
+                )
+                await doc_registry.upsert_record(record)
+                records.append(record)
+            except Exception as exc:
+                logger.error(f"Error al cargar CSV '{file_path.name}' en MongoDB: {exc}")
+                error_record = DocumentRecord(
+                    doc_id=doc_id,
+                    filename=file_path.name,
+                    file_type="csv",
+                    status="error",
+                    chunk_count=0,
+                    updated_at=datetime.now(timezone.utc),
+                    error_message=str(exc),
+                )
+                await doc_registry.upsert_record(error_record)
+                raise
+        return records
+    finally:
+        if owns_csv_store:
+            catalog_store.close()
+        if owns_registry:
+            doc_registry.close()
+
+
 async def ingest_manual_directory(
     manual_dir: Path,
     *,
@@ -37,8 +105,9 @@ async def ingest_manual_directory(
     client: QdrantClient | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     registry: DocumentRegistry | None = None,
+    csv_store: CsvCatalogStore | None = None,
 ) -> list[DocumentRecord]:
-    """Chunk, validate, embed, and synchronize all .md, .txt, and .csv files in manual_dir."""
+    """Index .md and .txt files into Qdrant and upload .csv files to MongoDB collections."""
     cfg = settings or get_settings()
     if not manual_dir.exists() or not manual_dir.is_dir():
         raise FileNotFoundError(f"El directorio del manual no existe: {manual_dir}")
@@ -53,6 +122,13 @@ async def ingest_manual_directory(
     store = QdrantCorpusStore(client=qdrant, collection_name=cfg.qdrant_collection)
     owns_registry = registry is None
     doc_registry = registry or DocumentRegistry(uri=cfg.mongo_uri, db_name=cfg.mongodb_db)
+    owns_csv_store = csv_store is None
+    catalog_store = csv_store or CsvCatalogStore(
+        uri=cfg.mongo_uri,
+        db_name=cfg.mongodb_db,
+        client=getattr(doc_registry, "_client", None),
+        write_serializer=doc_registry.write_serializer,
+    )
 
     try:
         sync_service = CorpusSyncService(
@@ -64,22 +140,23 @@ async def ingest_manual_directory(
 
         store.ensure_collection()
         await doc_registry.ensure_indexes()
+        await catalog_store.ensure_indexes()
 
-        files = sorted(
-            [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() in (".md", ".txt", ".csv")],
+        rag_files = sorted(
+            [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() in (".md", ".txt")],
+            key=lambda p: p.name.lower(),
+        )
+        csv_files = sorted(
+            [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() == ".csv"],
             key=lambda p: p.name.lower(),
         )
 
         records: list[DocumentRecord] = []
-        for file_path in files:
+        for file_path in rag_files:
             doc_id = normalize_doc_id(file_path.name)
             ext = file_path.suffix.lower().lstrip(".")
-            file_type: Literal["md", "txt", "csv"] = (
-                "csv" if ext == "csv" else ("txt" if ext == "txt" else "md")
-            )
-            if file_type == "csv":
-                chunks = chunk_csv_file(file_path)
-            elif file_type == "txt":
+            file_type: Literal["md", "txt"] = "txt" if ext == "txt" else "md"
+            if file_type == "txt":
                 chunks = chunk_text_file(file_path, max_chars=cfg.chunk_max_chars)
             else:
                 chunks = chunk_markdown_file(file_path, max_chars=cfg.chunk_max_chars)
@@ -92,8 +169,27 @@ async def ingest_manual_directory(
             )
             records.append(record)
 
+        # CSV files are intentionally excluded from Qdrant and uploaded to MongoDB collections.
+        for file_path in csv_files:
+            doc_id = normalize_doc_id(file_path.name)
+            store.delete_by_doc_id(doc_id)
+            meta = await catalog_store.import_csv_file(file_path)
+            csv_record = DocumentRecord(
+                doc_id=doc_id,
+                filename=file_path.name,
+                file_type="csv",
+                status="indexed",
+                chunk_count=int(meta.get("row_count", 0)),
+                updated_at=datetime.now(timezone.utc),
+                error_message=None,
+            )
+            await doc_registry.upsert_record(csv_record)
+            records.append(csv_record)
+
         return records
     finally:
+        if owns_csv_store:
+            catalog_store.close()
         if owns_registry:
             doc_registry.close()
         if owns_qdrant and hasattr(qdrant, "close"):
@@ -159,7 +255,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--manual-dir",
         type=Path,
         default=None,
-        help="Ruta al directorio docs/manual/ para indexar todos los archivos .md, .txt y .csv.",
+        help="Ruta al directorio docs/manual/ para indexar .md/.txt en Qdrant y subir .csv a MongoDB.",
+    )
+    parser.add_argument(
+        "--csv-only",
+        action="store_true",
+        default=False,
+        help="Subir únicamente los archivos .csv a MongoDB sin cargar el modelo de embeddings ni Qdrant.",
     )
     parser.add_argument(
         "--query",
@@ -232,6 +334,14 @@ async def _async_main(args: argparse.Namespace) -> int:
             )
             return 1
 
+    if getattr(args, "csv_only", False) and manual_dir is not None:
+        csv_records = await ingest_csv_directory(manual_dir, settings=settings)
+        total_rows = sum(r.chunk_count for r in csv_records)
+        print(
+            f"Ingesta CSV en MongoDB completada: {len(csv_records)} colecciones actualizadas ({total_rows} filas totales)."
+        )
+        return 0
+
     client = _build_qdrant_client(settings.qdrant_uri, settings.qdrant_api)
     try:
         provider = BgeM3EmbeddingProvider(
@@ -247,8 +357,14 @@ async def _async_main(args: argparse.Namespace) -> int:
                 client=client,
                 embedding_provider=provider,
             )
-            total_chunks = sum(r.chunk_count for r in records)
-            print(f"Ingesta completada: {len(records)} documentos indexados ({total_chunks} chunks totales).")
+            rag_records = [r for r in records if r.file_type != "csv"]
+            csv_records = [r for r in records if r.file_type == "csv"]
+            total_chunks = sum(r.chunk_count for r in rag_records)
+            total_rows = sum(r.chunk_count for r in csv_records)
+            print(
+                f"Ingesta completada: {len(rag_records)} documentos en Qdrant ({total_chunks} chunks) "
+                f"y {len(csv_records)} archivos CSV en MongoDB ({total_rows} filas)."
+            )
 
         if args.query is not None:
             results = run_query(

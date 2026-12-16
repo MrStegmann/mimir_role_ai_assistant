@@ -166,4 +166,4 @@ def test_real_manual_markdown_files_zero_split_tables(manual_dir: Path) -> None:
                     )
 
     all_grouped = chunk_manual_directory(manual_dir)
-    assert len(all_grouped) == len(list(manual_dir.glob("*.md"))) + len(list(manual_dir.glob("*.csv")))
+    assert len(all_grouped) == len(list(manual_dir.glob("*.md"))) + len(list(manual_dir.glob("*.txt")))

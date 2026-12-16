@@ -15,7 +15,6 @@ from dmai_agent.api.schemas import (
     DocumentUpdateRequest,
 )
 from dmai_agent.rag.chunkers import (
-    chunk_csv_file,
     chunk_markdown_file,
     chunk_text_file,
     normalize_doc_id,
@@ -79,14 +78,43 @@ def _decode_utf8(raw_bytes: bytes) -> str:
 
 def _chunk_file(
     file_path: Path,
-    file_type: Literal["md", "txt", "csv"],
+    file_type: Literal["md", "txt"],
     max_chars: int,
 ) -> list[ChunkUnit]:
-    if file_type == "csv":
-        return chunk_csv_file(file_path)
     if file_type == "txt":
         return chunk_text_file(file_path, max_chars=max_chars)
     return chunk_markdown_file(file_path, max_chars=max_chars)
+
+
+async def _sync_csv_document(
+    runtime: object,
+    *,
+    doc_id: str,
+    filename: str,
+    file_path: Path,
+) -> DocumentRecord:
+    """Upload CSV rows directly into MongoDB (never Qdrant) and update DocumentRegistry."""
+    csv_store = getattr(runtime, "csv_store", None)
+    if csv_store is None:
+        raise RuntimeError("CsvCatalogStore no está inicializado en el runtime.")
+    corpus_sync = getattr(runtime, "corpus_sync")
+    # Ensure no stale vectors for this CSV remain in Qdrant
+    try:
+        corpus_sync.store.delete_by_doc_id(doc_id)
+    except Exception:
+        pass
+    meta = await csv_store.import_csv_file(file_path)
+    record = DocumentRecord(
+        doc_id=doc_id,
+        filename=filename,
+        file_type="csv",
+        status="indexed",
+        chunk_count=int(meta.get("row_count", 0)),
+        updated_at=datetime.now(timezone.utc),
+        error_message=None,
+    )
+    await corpus_sync.registry.upsert_record(record)
+    return record
 
 
 def _to_summary(record: DocumentRecord, manual_dir: Path) -> DocumentSummary:
@@ -187,6 +215,22 @@ async def upload_document(
         )
 
     target_path.write_text(decoded_text, encoding="utf-8")
+    if file_type == "csv":
+        try:
+            record = await _sync_csv_document(
+                runtime,
+                doc_id=doc_id,
+                filename=filename,
+                file_path=target_path,
+            )
+        except Exception as exc:
+            target_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Archivo CSV guardado, pero falló la carga en MongoDB: {exc}",
+            ) from exc
+        return _to_summary(record, manual_dir)
+
     try:
         chunks = _chunk_file(target_path, file_type, runtime.settings.chunk_max_chars)
     except Exception as exc:
@@ -262,6 +306,21 @@ async def update_document(
     file_path = manual_dir / record.filename
     file_path.write_text(payload.content, encoding="utf-8")
 
+    if record.file_type == "csv":
+        try:
+            updated = await _sync_csv_document(
+                runtime,
+                doc_id=record.doc_id,
+                filename=record.filename,
+                file_path=file_path,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Error al actualizar '{record.filename}' en MongoDB: {exc}",
+            ) from exc
+        return _to_summary(updated, manual_dir)
+
     try:
         chunks = _chunk_file(file_path, record.file_type, runtime.settings.chunk_max_chars)
         updated = await runtime.corpus_sync.reindex_document(
@@ -292,6 +351,8 @@ async def delete_document(doc_id: str, request: Request) -> Response:
         )
 
     await runtime.corpus_sync.delete_document(doc_id)
+    if record.file_type == "csv" and getattr(runtime, "csv_store", None) is not None:
+        await runtime.csv_store.delete_csv_collection(doc_id)
     file_path = manual_dir / record.filename
     if file_path.exists() and file_path.is_file():
         file_path.unlink()

@@ -1,6 +1,6 @@
 # Implementation Plan: Agente Conversacional con Guardrails Anti-Alucinación, RAG para Ollama y Creación Guiada de Personajes
 
-**Branch**: `002-rag-agent-guardrails` | **Date**: 2026-12-02 | **Spec**: [spec.md](file:///C:/Users/pjste/Documents/GitHub/dm_ai_assistant/specs/002-rag-agent-guardrails/spec.md)
+**Branch**: `002-rag-agent-guardrails` | **Date**: 2026-12-17 | **Spec**: [spec.md](file:///d:/Github/DMAI/specs/002-rag-agent-guardrails/spec.md)
 **Input**: Feature specification from `/specs/002-rag-agent-guardrails/spec.md`
 
 ## Summary
@@ -33,7 +33,8 @@ El sistema implementa un **doble modo de exposición** (FR-001):
 - `OLLAMA_BASE_URL` y `OLLAMA_MODEL` deben leerse exclusivamente desde `.env` vía `pydantic-settings`; está prohibido hardcodear URLs, nombres de modelo o valores por defecto en el código (FR-002, Constitución v3.0.0 Principio IV). Si falta cualquiera, el servicio debe fallar explícitamente al arrancar.
 - Generación con baja aleatoriedad configurable (`OLLAMA_TEMPERATURE`, ej. `0.0`–`0.1`) y `InferenceGate` asíncrono no bloqueante para `/health` y cortes previos.
 - Prohibido invocar Ollama en consultas informativas sin fragmentos válidos (`score >= RAG_SCORE_THRESHOLD`) ni datos en MongoDB (FR-007).
-- Prohibido rellenar vacíos con conocimiento previo del LLM; ante datos ausentes debe indicar explícitamente que no tiene esa información (FR-008).
+- Prohibido rellenar vacíos con conocimiento previo del LLM; ante datos ausentes debe indicar explícitamente que no tiene esa información (FR-008) y abstenerse de inferir reglas generales a partir de columnas o filas de tablas CSV no relacionadas (FR-018).
+- Prevención de contaminación CSV y balance de presupuesto (`RAG_CONTEXT_MAX_CHARS`): `MongoCsvTool` no devuelve filas arbitrarias de respaldo cuando `search_text` no coincide (FR-015), el planificador omite tablas `*_spells` en preguntas de mecánicas generales (FR-016), el truncado de contexto reserva al menos el 50% del presupuesto para Qdrant cuando coexisten ambas fuentes (FR-017) y las trazas registran `dropped_docs_count` (FR-014).
 - Citas obligatorias de `fuente` en respuestas basadas en Qdrant (FR-009).
 - Perfil único de jugador (sin rutas, comandos ni privilegios de Máster) y degradación *stateless* si MongoDB no está disponible temporalmente.
 **Scale/Scope**: Soporte multi-turno para sesiones de Discord (`discord:thread:<id>`, `discord:dm:<id>`) y Backoffice (`admin:<session_id>`), con ventana acotada de historial reciente (`SESSION_HISTORY_WINDOW`) y 1 ficha activa por sesión.
@@ -83,13 +84,16 @@ agent/
 │       │   ├── __init__.py
 │       │   ├── schemas.py             # CharacterSheet, CharacterSession, ConversationTurn, compute_next_suggested_step
 │       │   └── mongo_store.py         # MongoPersistenceService (motor async vía MONGO_URI, ámbito estricto por session_key)
+│       ├── tools/
+│       │   ├── __init__.py
+│       │   └── csv_mongo_tool.py      # MongoCsvTool (sin fallback top-N en search_text sin coincidencia; score diferenciado)
 │       ├── graph/
 │       │   ├── __init__.py
 │       │   ├── state.py               # IntentType (greeting, out_of_domain, character_creation, rules_query) y AgentGraphState
 │       │   ├── prefilter.py           # DomainPreFilter determinista (saludos naturales vs mixtos, fuera de dominio, inyección, personaje)
-│       │   ├── prompts.py             # Prompts estrictos para Ollama (saludo natural, cero relleno de vacíos, citas obligatorias)
+│       │   ├── prompts.py             # Prompts estrictos para Ollama (saludo natural, cero relleno de vacíos, abstención ante tablas CSV)
 │       │   ├── character_flow.py      # Lógica no lineal de actualización de ficha y confirmación de reinicio
-│       │   └── workflow.py            # StateGraph LangGraph + método prepare_context() para exposición dual-mode
+│       │   └── workflow.py            # StateGraph LangGraph + balance de presupuesto CSV/Qdrant y logging dropped_docs_count
 │       └── api/
 │           ├── __init__.py
 │           ├── schemas.py             # AgentQueryRequest/Response, GuardedContextRequest/Response, HealthResponse

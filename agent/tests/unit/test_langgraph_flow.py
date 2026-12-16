@@ -619,3 +619,64 @@ async def test_sources_aligned_after_context_truncation_in_ainvoke_and_prepare_c
     assert "CONTRADICCIONES" in ANTI_CONTAMINATION_SYSTEM_PROMPT
     assert "v2.0" in ANTI_CONTAMINATION_SYSTEM_PROMPT
     assert "OMITE SECCIONES QUE NO APLIQUEN" in ANTI_CONTAMINATION_SYSTEM_PROMPT
+    assert "ABSTENCIÓN ANTE TABLAS NO RELACIONADAS" in ANTI_CONTAMINATION_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_context_budget_reserves_half_for_qdrant_and_logs_dropped_docs_count() -> None:
+    """CSV rows must not starve Qdrant narrative chunks under RAG_CONTEXT_MAX_CHARS, and dropped_docs_count is logged."""
+    from loguru import logger
+
+    csv_docs = [
+        SearchResult(
+            chunk_id=f"csv-{i}",
+            text=f"Hechizo {i} | Nombre: Hechizo {i} | Descripción: " + ("Texto largo de hechizo. " * 10),
+            score=1.0,
+            payload=ChunkPayload(
+                doc_id="shadow_spells",
+                tipo="hechizo",
+                categoria="sombras",
+                nivel_rango="general",
+                fuente=f"shadow_spells.csv :: Fila {i + 1} (Hechizo {i})",
+            ),
+        )
+        for i in range(1, 10)
+    ]
+    qdrant_doc = SearchResult(
+        chunk_id="qdrant-abrazo",
+        text="Mecánica de Clase: Abrazar las Sombras. Acción Adicional, tirada 1d10 y salvación de Voluntad.",
+        score=0.55,
+        payload=ChunkPayload(
+            doc_id="gu_a_oficial_para_usuarios_de_sombras_v1_0",
+            tipo="clase",
+            categoria="sombras",
+            nivel_rango="general",
+            fuente="gu_a_oficial_para_usuarios_de_sombras_v1_0.md :: 3. Mecánica de Clase: Abrazar las Sombras",
+        ),
+    )
+
+    workflow = AgentWorkflow(
+        retriever=FakeHybridRetriever(results=csv_docs + [qdrant_doc]),
+        llm_client=DeterministicFakeLLMClient(),
+        score_threshold=0.015,
+        context_max_chars=1000,
+    )
+
+    captured_records: list[dict[str, Any]] = []
+    sink_id = logger.add(
+        lambda msg: captured_records.append(dict(msg.record["extra"]))
+        if msg.record["message"] == "agent_query"
+        else None,
+        level="INFO",
+    )
+    try:
+        ctx = await workflow.prepare_context(
+            session_key="discord:dm:budget-test",
+            query="¿Cómo funciona el abrazo de las sombras?",
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert "gu_a_oficial_para_usuarios_de_sombras_v1_0.md :: 3. Mecánica de Clase: Abrazar las Sombras" in ctx["sources"]
+    assert len(captured_records) == 1
+    assert captured_records[0]["dropped_docs_count"] > 0

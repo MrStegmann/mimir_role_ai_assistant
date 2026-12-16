@@ -61,8 +61,8 @@ ataque: 1d20 + Nigromántico (1d6 + 1)
         f"Categoría: {table_chunk.payload.categoria}"
     )
     assert f"Nivel/Rango: {table_chunk.payload.nivel_rango}]" in table_chunk.text
-    assert "Guía de Combate > 1. Distancias > Tabla de Alcances" in table_chunk.payload.fuente
-    assert "Guía de Combate > 1. Distancias > Tabla de Alcances" in table_chunk.text
+    assert "Guía de Combate > 1. Distancias" in table_chunk.payload.fuente
+    assert "### Tabla de Alcances" in table_chunk.text
     assert "| Rifle | 50m | Francotirador |" in table_chunk.text
 
     # Verify fenced stat block is intact in a single ChunkUnit
@@ -167,3 +167,18 @@ def test_real_manual_markdown_files_zero_split_tables(manual_dir: Path) -> None:
 
     all_grouped = chunk_manual_directory(manual_dir)
     assert len(all_grouped) == len(list(manual_dir.glob("*.md"))) + len(list(manual_dir.glob("*.txt")))
+
+
+def test_markdown_coalesces_small_h3_subsections_under_h2_parent(manual_dir: Path) -> None:
+    """Cohesive mechanics split across ### subsections under one ## parent stay in one ChunkUnit."""
+    shadow_manual = manual_dir / "gu_a_oficial_para_usuarios_de_sombras_v1_0.md"
+    if not shadow_manual.exists():
+        return
+    chunks = chunk_markdown_file(shadow_manual, max_chars=1800)
+    abrazo_chunks = [c for c in chunks if "3. Mecánica de Clase: Abrazar las Sombras" in c.payload.fuente]
+    assert len(abrazo_chunks) <= 2, f"Expected <= 2 coalesced chunks for Section 3, got {len(abrazo_chunks)}"
+    primary = abrazo_chunks[0]
+    assert "Procedimiento de Resolución" in primary.text
+    assert "Tabla de Abrazar las Sombras" in primary.text
+    assert "1\\text{d}10" in primary.text
+    assert any("Clarificaciones y Límites de Abrazar las Sombras" in c.text for c in abrazo_chunks)

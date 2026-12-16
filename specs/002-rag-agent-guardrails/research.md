@@ -55,3 +55,14 @@
 
 - **Decision**: Mantener `InferenceGate` (`asyncio.Semaphore` con `INFERENCE_MAX_CONCURRENCY` e `INFERENCE_QUEUE_TIMEOUT_SECONDS`) únicamente alrededor de la llamada asíncrona hacia Ollama (`httpx.AsyncClient`). Las rutas `/health`, `/health/live` y los cortes deterministas (`out_of_domain_cutoff`, `no_data_cutoff`, `sheet_action`) no adquieren el `InferenceGate`, respondiendo en `< 500 ms` aunque haya inferencias Ollama en curso.
 - **Rationale**: Cumple FR-003 y SC-006 sin bloquear el event loop de FastAPI.
+
+### 5. Prevención de Contaminación CSV y Balance de Presupuesto de Contexto (2026-12-17)
+
+- **Decision**:
+  1. Restringir el fallback #2 de `MongoCsvTool.execute` (`csv_mongo_tool.py`) para que **solo** devuelva filas principales cuando `search_text` esté vacío o la consulta exprese explícitamente intención de listado/ranking (`_RANKING_HINT_RE`); si `search_text` contiene un nombre específico sin coincidencia literal ni por tokens, devolver `rows: []` (0 evidencias).
+  2. Reforzar `CSV_TOOL_PLANNER_SYSTEM_PROMPT` para que no consulte colecciones `*_spells` u otras tablas ante preguntas sobre mecánicas generales de clase o recursos (p. ej. Cordura, Abrazar las Sombras, Descanso).
+  3. Asignar puntuación diferenciada a coincidencias parciales por token en CSV (`< 1.0`, p. ej. `0.45`) en lugar de `1.0` plano, y en `workflow.py` (`_truncate_docs` / ensamblaje de resultados) reservar al menos el 50% de `RAG_CONTEXT_MAX_CHARS` para fragmentos de Qdrant cuando existan resultados de ambas fuentes.
+  4. Añadir regla explícita en `ANTI_CONTAMINATION_SYSTEM_PROMPT` prohibiendo inferir mecánicas generales desde columnas/filas de tablas CSV, y registrar `dropped_docs_count` en `_log_turn`.
+- **Rationale**: Evita que 15 filas no coincidentes de `shadow_spells.csv` con `score=1.0` consuman todo `RAG_CONTEXT_MAX_CHARS` y expulsen los fragmentos narrativos de Qdrant, eliminando la causa raíz de alucinaciones observada en producción.
+- **Alternatives considered**:
+  - *Aumentar únicamente `RAG_CONTEXT_MAX_CHARS`*: Incrementaría la latencia de Ollama en CPU y mantendría el ruido de 15 hechizos irrelevantes en el prompt.

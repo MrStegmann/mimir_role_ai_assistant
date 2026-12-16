@@ -17,6 +17,10 @@
 - Q: How should the hybrid search retriever handle minimum relevance thresholds and result limits when querying the corpus? → A: Configurable result limit and optional relevance threshold; return an empty list and log scores when no fragments qualify.
 - Q: How should the Markdown chunker handle an unusually long prose section that contains no tables or stat blocks? → A: Split only oversized prose-only sections at paragraph boundaries, repeating parent heading context.
 
+### Session 2026-12-17 (Cohesión de Subsecciones en Markdown)
+
+- Q: How should the Markdown chunker handle consecutive small subsections (`###`, `####`) under the same parent section (`##`) so a single game mechanic (intro + procedure + table + clarifications) is not fragmented across 4 tiny chunks? → A: Coalesce consecutive child subsections under their parent `##` section into a single chunk whenever their combined length fits within the configurable chunk size limit (`CHUNK_MAX_CHARS`), preserving full context for retrieval.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Segmentación Estructural del Manual en Unidades Lógicas Completas (Priority: P1)
@@ -85,6 +89,7 @@ Como administrador del sistema, quiero que las operaciones de reindexación y el
 ### Edge Cases
 
 - ¿Qué ocurre si un archivo Markdown o de texto plano (`.txt`) no contiene encabezados jerárquicos o tiene secciones vacías? El sistema debe generar al menos una unidad coherente por límites de párrafo cuando exista contenido útil, omitiendo secciones vacías sin fallar.
+- ¿Qué ocurre si una mecánica de clase o regla está redactada con varios subencabezados cortos (`###`) para procedimiento, tabla y clarificaciones dentro de un mismo apartado `##`? Si el conjunto cabe dentro del límite `CHUNK_MAX_CHARS`, el segmentador debe agruparlo en un único fragmento completo para que el buscador híbrido recupere la regla íntegra en un solo resultado.
 - ¿Qué ocurre si una tabla Markdown o un bloque de estadísticas es extenso? Debe mantenerse íntegro dentro de una sola unidad lógica en lugar de dividirse a la mitad.
 - ¿Qué ocurre con archivos CSV que contienen comas dentro de campos entrecomillados, saltos de línea internos o caracteres acentuados en español? El lector CSV debe procesarlos en UTF-8 respetando los delimitadores y saltos internos sin partir ni mezclar filas.
 - ¿Qué ocurre si se ejecuta la inicialización de la colección cuando ya existe y contiene datos? La operación debe ser idempotente, preservando los datos existentes sin lanzar errores.
@@ -96,7 +101,7 @@ Como administrador del sistema, quiero que las operaciones de reindexación y el
 
 ### Functional Requirements
 
-- **FR-001**: El sistema DEBE leer y segmentar los archivos Markdown (`.md`) y de texto plano (`.txt`) de `docs/manual/` siguiendo su jerarquía de encabezados (o límites de párrafo cuando no existan encabezados) y conservando el título padre como contexto de cada unidad; solo si una sección puramente narrativa (sin tablas ni bloques de estadísticas) supera un límite de tamaño configurable, DEBE dividirse por límites de párrafo repitiendo el contexto de encabezados padre.
+- **FR-001**: El sistema DEBE leer y segmentar los archivos Markdown (`.md`) y de texto plano (`.txt`) de `docs/manual/` siguiendo su jerarquía de encabezados (o límites de párrafo cuando no existan encabezados) y conservando el título padre como contexto de cada unidad; cuando existan subsecciones consecutivas pequeñas (`###`, `####`) pertenecientes a una misma sección padre (`##`), DEBE agruparlas en una única unidad cohesionada siempre que su tamaño combinado no supere el límite configurable (`CHUNK_MAX_CHARS`), y solo si una sección puramente narrativa (sin tablas ni bloques de estadísticas) supera dicho límite, DEBE dividirse por límites de párrafo repitiendo el contexto de encabezados padre.
 - **FR-002**: El sistema DEBE detectar tablas Markdown y bloques de estadísticas para mantenerlos íntegros dentro de una misma unidad lógica, sin fragmentarlos entre dos unidades distintas.
 - **FR-003**: El sistema DEBE normalizar espacios redundantes y conservar la referencia del archivo y sección de origen en el campo `fuente` de cada unidad.
 - **FR-004**: El sistema DEBE procesar archivos CSV (`.csv`) de `docs/manual/` con soporte UTF-8, comillas y campos multilínea, transformando cada fila válida en exactamente una unidad autoexplicativa en formato clave-valor que incluya las cabeceras de columna y conserve los términos exactos del manual.

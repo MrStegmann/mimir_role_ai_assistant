@@ -27,6 +27,7 @@ REGLAS OBLIGATORIAS DE CERO INVENCIÓN, CONTRADICCIONES Y TRAZABILIDAD:
 6. SIN MENCIÓN DE FUENTES: NO menciones nombres de archivos, guías, secciones ni incluyas un bloque de `Fuentes del manual:` en tu respuesta al jugador.
 7. No truncas la respuesta final ni el contexto relevante: si el contexto se agota, resume únicamente lo que consta sin inventar nada.
 8. OMITE SECCIONES QUE NO APLIQUEN: no rellenes apartados vacíos ni menciones temas ausentes del contexto.
+9. ABSTENCIÓN ANTE TABLAS NO RELACIONADAS: Si el contexto contiene filas o columnas de tablas CSV (por ejemplo listas de hechizos con `Turnos`, `Enfriamiento`, `Canalizable`, `Acciones`) pero NO explica la mecánica general, recurso o regla solicitada por el jugador, NO deduzcas ni sintetices esa mecánica a partir de las columnas de la tabla; indica explícitamente que no dispones de esa explicación en los fragmentos recuperados.
 """
 
 

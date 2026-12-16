@@ -4,7 +4,7 @@
 
 **Created**: 2026-11-27
 
-**Updated**: 2026-12-02
+**Updated**: 2026-12-17
 
 **Status**: Draft
 
@@ -27,6 +27,13 @@
 - Q: How should the RAG pipeline and anti-hallucination guardrails be exposed for the Ollama LLM? → A: Both: the agent service uses Ollama for full guarded RAG chat and also exposes guarded Qdrant/MongoDB context retrieval and validation for direct Ollama callers (such as the Discord bot).
 - Q: When an informative query has no Qdrant results above the relevance threshold and no matching MongoDB data, should the system skip calling Ollama or ask Ollama to state that it lacks the information? → A: Skip Ollama and return the fixed cutoff message (`"No tengo datos sobre esa consulta en el manual"`); only invoke Ollama when at least some relevant Qdrant or MongoDB context is found (and Ollama states it lacks the missing info for partial gaps).
 - Q: Which MongoDB data should be considered in-domain for the Ollama LLM to read and answer questions about? → A: Only the caller's own `session_key` history and character sheet, plus non-sensitive manual document metadata (`documents`), strictly excluding `users` and other sessions.
+
+### Session 2026-12-17 (Prevención de Contaminación CSV, Balance de Contexto y Abstención)
+
+- Q: How should the MongoDB CSV lookup tool (`MongoCsvTool`) behave when a specific entity name (`search_text`) is queried in a CSV collection (e.g., `"Abrazar las sombras"` in `shadow_spells`) and yields zero matches? → A: It MUST return an empty evidence list instead of falling back to returning the top N arbitrary rows of the collection with `score=1.0`. Generic top-N listing fallback is permitted ONLY when `search_text` is empty or the user explicitly requests a listing/ranking.
+- Q: How should CSV rows and Qdrant narrative chunks share the context character budget (`RAG_CONTEXT_MAX_CHARS`)? → A: CSV results MUST NOT starve or displace Qdrant narrative chunks; the pipeline MUST reserve a guaranteed share of the context budget (e.g., at least 50%) for Qdrant results whenever both sources return evidence, and assign realistic relevance scores to partial/token CSV matches instead of a flat `1.0`.
+- Q: When should the CSV tool planner invoke spell/table collections (`*_spells`, etc.)? → A: Only for named spells/traits/abilities or explicit listing/filtering/comparison queries; questions about general class mechanics, resources, or rules (e.g., Cordura, Abrazar las Sombras, Descanso) MUST rely on Qdrant manual chunks without querying unrelated CSV tables.
+- Q: What observability and prompt safeguards are needed when context truncation occurs or only unrelated tables are present? → A: Log the count of dropped Qdrant/CSV documents during context truncation (`dropped_docs_count`), and instruct the LLM to explicitly state when retrieved tables do not explain the requested mechanic rather than synthesizing rules from CSV column names.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -106,6 +113,7 @@ Como operador del servicio, quiero que la capa de RAG y guardrails se integre de
 - ¿Qué ocurre si una consulta mezcla un saludo con una pregunta válida del manual o con una petición fuera de dominio? El LLM responde con naturalidad al saludo y aplica estrictamente el flujo RAG/guardrails al resto de la consulta: responde solo si está respaldado por Qdrant o MongoDB, e indica que no tiene información o rechaza la parte ajena al dominio.
 - ¿Qué ocurre si la recuperación en Qdrant devuelve múltiples fragmentos con distintos niveles de relevancia, algunos por encima y otros por debajo del umbral? Solo los fragmentos que igualan o superan el umbral configurado deben entregarse a Ollama y considerarse válidos para la generación y la citación de fuentes.
 - ¿Qué ocurre si la información recuperada de Qdrant o MongoDB cubre solo una parte de la pregunta del usuario? El LLM de Ollama debe responder únicamente con la parte cubierta por los datos obtenidos y declarar explícitamente para la parte faltante que no tiene esa información, sin rellenar vacíos ni inferir reglas no escritas.
+- ¿Qué ocurre si una consulta sobre una mecánica general de clase o regla (p. ej. "Abrazar las Sombras") no existe como fila en una tabla CSV? La herramienta CSV no debe inyectar filas arbitrarias de relleno en el contexto ni desplazar los fragmentos narrativos recuperados desde Qdrant.
 
 ## Requirements *(mandatory)*
 
@@ -124,7 +132,11 @@ Como operador del servicio, quiero que la capa de RAG y guardrails se integre de
 - **FR-011**: Al recibir un nuevo turno para una sesión existente, el sistema DEBE recuperar el historial reciente y el estado actual del personaje desde MongoDB, incluso tras un reinicio completo del servicio, entregando dicho contexto autorizado al LLM de Ollama.
 - **FR-012**: El sistema DEBE guiar al jugador en la creación de personajes, selección de hechizos y consulta de requisitos de aptitudes heroicas mediante un flujo flexible y no lineal (permitiendo definir o modificar cualquier campo de la ficha en cualquier orden mientras sugiere el siguiente paso incompleto) utilizando exclusivamente las opciones presentes en los fragmentos recuperados de Qdrant y el estado en MongoDB.
 - **FR-013**: El sistema DEBE tratar a todos los usuarios bajo un único perfil uniforme de jugador, sin exponer comandos, rutas, parámetros ni bifurcaciones privilegiadas de Máster.
-- **FR-014**: El sistema DEBE registrar trazabilidad estructurada de cada consulta incluyendo si se clasificó como saludo, consulta de dominio o fuera de dominio, los puntajes de relevancia obtenidos en Qdrant, las fuentes consultadas (Qdrant/MongoDB), la decisión de corte o generación con Ollama y las fuentes citadas.
+- **FR-014**: El sistema DEBE registrar trazabilidad estructurada de cada consulta incluyendo si se clasificó como saludo, consulta de dominio o fuera de dominio, los puntajes de relevancia obtenidos en Qdrant, las fuentes consultadas (Qdrant/MongoDB), la decisión de corte o generación con Ollama, las fuentes citadas y el conteo de documentos descartados por truncado de contexto (`dropped_docs_count`).
+- **FR-015**: La herramienta de consulta CSV en MongoDB (`MongoCsvTool`) NO DEBE devolver filas arbitrarias de respaldo ("top N") cuando el usuario o el planificador buscó una entidad específica (`search_text` no vacío) sin coincidencia literal ni por tokens; en ese caso DEBE devolver una lista vacía de evidencias. El respaldo de listado genérico solo DEBE ejecutarse ante consultas explícitas de listado o ranking sin término de búsqueda específico.
+- **FR-016**: El planificador de herramientas CSV DEBE abstenerse de consultar tablas de hechizos o catálogos cuando la pregunta trate sobre el funcionamiento de mecánicas generales de clase, recursos o reglas narrativas, delegando dichas consultas exclusivamente en Qdrant.
+- **FR-017**: Al ensamblar el contexto final dentro del presupuesto `RAG_CONTEXT_MAX_CHARS`, el sistema DEBE equilibrar el espacio entre evidencias CSV y fragmentos de Qdrant (reservando al menos el 50% del presupuesto para Qdrant cuando existan resultados de ambas fuentes) y evitar asignar puntuación máxima (`1.0`) a coincidencias parciales o de respaldo en CSV.
+- **FR-018**: El prompt anti-contaminación del LLM DEBE prohibir explícitamente inferir o sintetizar el funcionamiento de una mecánica general a partir de columnas o filas de tablas CSV cuando la regla narrativa no figure en los fragmentos recuperados, exigiendo declarar la falta de información.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -142,6 +154,7 @@ Como operador del servicio, quiero que la capa de RAG y guardrails se integre de
 - **SC-004**: El 100% de las respuestas generadas sobre reglas, hechizos, rasgos o aptitudes heroicas incluyen al menos una cita a la fuente presente en los metadatos recuperados de Qdrant y presentan cero contaminación de sistemas externos en las pruebas de evaluación.
 - **SC-005**: El 100% de los datos de ficha de personaje y el historial reciente de conversación en MongoDB permanecen íntegros y disponibles para continuar la sesión inmediatamente después de reiniciar el servicio.
 - **SC-006**: Las comprobaciones de estado del servicio y los rechazos deterministas previos a la generación responden en menos de 500 ms incluso mientras una petición de inferencia hacia Ollama está en curso.
+- **SC-007**: El 100% de las consultas sobre mecánicas de clase o reglas generales documentadas en Markdown conservan sus fragmentos narrativos de Qdrant dentro del presupuesto `RAG_CONTEXT_MAX_CHARS` sin ser desplazados por filas no coincidentes de catálogos CSV.
 
 ## Assumptions
 

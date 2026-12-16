@@ -418,19 +418,48 @@ class AgentWorkflow:
             "sources": [],
         }
 
-    def _truncate_docs(self, docs: list[Any]) -> list[Any]:
-        """Trim retrieved chunks so their combined text fits context_max_chars (keeps rank order)."""
-        if self.context_max_chars is None:
-            return docs
-        remaining = self.context_max_chars
+    @staticmethod
+    def _is_csv_doc(doc: Any) -> bool:
+        payload = getattr(doc, "payload", None)
+        fuente = str(getattr(payload, "fuente", "") or "")
+        return ".csv ::" in fuente
+
+    @staticmethod
+    def _take_within_budget(docs: list[Any], budget: int) -> tuple[list[Any], int, list[Any]]:
+        remaining = budget
         kept: list[Any] = []
-        for doc in docs:
+        skipped: list[Any] = []
+        for idx, doc in enumerate(docs):
             if remaining <= 0:
+                skipped.extend(docs[idx:])
                 break
-            if len(doc.text) > remaining:
-                doc = doc.model_copy(update={"text": doc.text[:remaining].rstrip() + "..."})
+            text = doc.text
+            if len(text) > remaining:
+                doc = doc.model_copy(update={"text": text[:remaining].rstrip() + "..."})
             remaining -= len(doc.text)
             kept.append(doc)
+        return kept, budget - remaining, skipped
+
+    def _truncate_docs(self, docs: list[Any]) -> list[Any]:
+        """Trim retrieved chunks to context_max_chars, reserving >=50% for Qdrant when CSV and Qdrant coexist."""
+        if self.context_max_chars is None or not docs:
+            return docs
+
+        qdrant_docs = [d for d in docs if not self._is_csv_doc(d)]
+        csv_docs = [d for d in docs if self._is_csv_doc(d)]
+
+        if qdrant_docs and csv_docs:
+            qdrant_reserved = max(1, self.context_max_chars // 2)
+            qdrant_kept, qdrant_used, qdrant_skipped = self._take_within_budget(qdrant_docs, qdrant_reserved)
+            csv_budget = max(0, self.context_max_chars - qdrant_used)
+            csv_kept, csv_used, _ = self._take_within_budget(csv_docs, csv_budget)
+            extra_budget = max(0, self.context_max_chars - qdrant_used - csv_used)
+            if extra_budget > 0 and qdrant_skipped:
+                extra_qdrant, _, _ = self._take_within_budget(qdrant_skipped, extra_budget)
+                qdrant_kept.extend(extra_qdrant)
+            return qdrant_kept + csv_kept
+
+        kept, _, _ = self._take_within_budget(docs, self.context_max_chars)
         return kept
 
     @staticmethod
@@ -584,6 +613,7 @@ class AgentWorkflow:
                 }
 
         prompt_docs = self._truncate_docs(valid_docs)
+        dropped_docs_count = max(0, len(valid_docs) - len(prompt_docs))
         prompt_sources = extract_unique_sources(prompt_docs)
         effective_query = (state.get("rewritten_query") or query).strip()
         user_prompt = build_user_context_prompt(
@@ -855,6 +885,7 @@ class AgentWorkflow:
                 }
             else:
                 prompt_docs = self._truncate_docs(valid_docs)
+                dropped_docs_count = max(0, len(valid_docs) - len(prompt_docs))
                 prompt_sources = extract_unique_sources(prompt_docs)
                 user_prompt = build_user_context_prompt(
                     query=effective_query,
@@ -879,6 +910,7 @@ class AgentWorkflow:
                     "user_prompt": user_prompt,
                     "rewritten_query": effective_query,
                     "sources": prompt_sources,
+                    "dropped_docs_count": dropped_docs_count,
                     "max_score": max_score,
                     "persistence_available": persistence_available,
                     "character_sheet": current_sheet,
@@ -896,6 +928,7 @@ class AgentWorkflow:
             sources=result["sources"],
             llm_invoked=False,
             persistence_available=persistence_available,
+            dropped_docs_count=int(result.get("dropped_docs_count") or 0),
         )
         return result
 
@@ -912,6 +945,7 @@ class AgentWorkflow:
         persistence_available: bool,
         queue_wait_ms: float | None = None,
         generation_ms: float | None = None,
+        dropped_docs_count: int = 0,
     ) -> dict[str, Any]:
         latency_ms = round((time.perf_counter() - start_perf) * 1000.0, 2)
         gen_budget_s = self._resolve_generation_budget_seconds()
@@ -930,6 +964,7 @@ class AgentWorkflow:
             generation_timeout_seconds=gen_budget_s,
             queue_timeout_seconds=queue_budget_s,
         )
+        record["dropped_docs_count"] = dropped_docs_count
         logger.bind(**record).info("agent_query")
         return record
 

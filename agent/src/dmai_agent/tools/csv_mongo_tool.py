@@ -33,7 +33,7 @@ REGLAS IMPORTANTES:
    - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` en `search_text`).
    - Deja `search_text` vacío/omitido y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit: 10`.
 3. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`).
-4. Si la pregunta es puramente sobre reglas generales narrativas del manual que NO están en las tablas CSV (por ejemplo, iniciativa, combate general, creación de ficha general), NO llames a ninguna herramienta y responde "NO_CSV_NEEDED"."""
+4. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre tablas `*_spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
 
 CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT = """Eres un selector de herramienta MongoDB para tablas CSV de un manual de rol.
 Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:
@@ -49,6 +49,10 @@ Reglas:
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _RANKING_HINT_RE = re.compile(
     r"\b(poderos\w*|fuert\w*|mejor\w*|mayor\w*|alto\w*|altas|top|caro\w*|costos\w*|cataclismo|potente\w*|dano|daño|maximo|maxima)\b",
+    re.IGNORECASE,
+)
+_LISTING_HINT_RE = re.compile(
+    r"\b(lista|listar|listado|muestra|muestrame|dame\s+los|cuales\s+son|todos\s+los)\b",
     re.IGNORECASE,
 )
 _COL_PREFIX_RE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_\s]{1,30}:\s*")
@@ -83,8 +87,9 @@ def build_csv_row_search_result(
     *,
     meta: dict[str, Any],
     row: dict[str, Any],
+    score: float = 1.0,
 ) -> SearchResult:
-    """Convert an exact MongoDB CSV row into a verified SearchResult (score=1.0) for the RAG evidence pipeline."""
+    """Convert an exact or token-matched MongoDB CSV row into a verified SearchResult for the RAG evidence pipeline."""
     doc_id = str(meta.get("doc_id") or meta.get("collection_name") or "csv_data")
     filename = str(meta.get("filename") or f"{doc_id}.csv")
     row_number = int(row.get("_row_number") or 0)
@@ -118,7 +123,7 @@ def build_csv_row_search_result(
     return SearchResult(
         chunk_id=build_chunk_id(f"mongodb_csv_{doc_id}", chunk_index),
         text=text,
-        score=1.0,
+        score=score,
         payload=payload,
     )
 
@@ -327,6 +332,7 @@ class MongoCsvTool:
                 )
 
             fallback_note: str | None = None
+            row_score: float = 1.0
             if not rows and (search_text or filters):
                 columns = list(meta.get("columns") or [])
                 # 1. Strip accidental "Columna: valor" prefix and try meaningful non-stopword tokens
@@ -346,12 +352,18 @@ class MongoCsvTool:
                     )
                     if candidate_rows:
                         rows = candidate_rows
+                        row_score = 0.45
                         fallback_note = f"Sin coincidencia literal para '{search_text}'; resultados recuperados por término '{tok}'."
                         break
 
-                # 2. If still empty (e.g. generic listing/ranking like "Tipo: arcano"), return top rows from the collection
-                if not rows:
-                    combined_hint = f"{user_query_hint} {search_text or ''}"
+                # 2. Only fall back to top rows for explicit listing/ranking queries (never for unmatched entity lookups)
+                combined_hint = f"{user_query_hint} {search_text or ''}"
+                is_listing_or_ranking = bool(
+                    sort_by
+                    or _RANKING_HINT_RE.search(_strip_accents(combined_hint))
+                    or _LISTING_HINT_RE.search(_strip_accents(user_query_hint))
+                )
+                if not rows and is_listing_or_ranking:
                     auto_sort = sort_by
                     if not auto_sort and _RANKING_HINT_RE.search(_strip_accents(combined_hint)):
                         power_cols = pick_power_sort_columns(columns)
@@ -364,13 +376,14 @@ class MongoCsvTool:
                         limit=limit,
                     )
                     if rows:
+                        row_score = 0.35
                         fallback_note = (
                             f"Filtro '{search_text or filters}' no coincidió literalmente; "
                             f"se devolvieron las {len(rows)} filas principales de '{meta.get('collection_name')}'"
                             + (f" ordenadas por {auto_sort} (desc)." if auto_sort else ".")
                         )
 
-            evidence = [build_csv_row_search_result(meta=meta, row=row) for row in rows]
+            evidence = [build_csv_row_search_result(meta=meta, row=row, score=row_score) for row in rows]
             clean_rows = [{k: v for k, v in row.items() if not k.startswith("_")} for row in rows]
             payload_out: dict[str, Any] = {
                 "collection": meta.get("collection_name"),

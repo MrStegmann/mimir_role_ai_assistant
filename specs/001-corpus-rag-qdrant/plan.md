@@ -1,6 +1,6 @@
 # Implementation Plan: Preparación del Corpus e Infraestructura de Búsqueda Híbrida
 
-**Branch**: `001-corpus-rag-qdrant` | **Date**: 2026-11-27 | **Spec**: [spec.md](file:///d:/Github/DMAI/specs/001-corpus-rag-qdrant/spec.md)
+**Branch**: `001-corpus-rag-qdrant` | **Date**: 2026-12-17 | **Spec**: [spec.md](file:///d:/Github/DMAI/specs/001-corpus-rag-qdrant/spec.md)
 **Input**: Feature specification from `/specs/001-corpus-rag-qdrant/spec.md`
 
 ## Summary
@@ -23,7 +23,7 @@ Implementar el pipeline de preparación estructural del corpus (`docs/manual/*.m
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-- **I. Cero Invención y RAG Obligatorio (Tool-First)**: PASS — Este sprint sienta las bases obligatorias: chunking estructural con `markdown-it-py` preservando unidades completas, cinco metadatos obligatorios en payload y `RAG_SCORE_THRESHOLD` estricto en el retriever contra Qdrant vía URI (devolviendo `[]` si ningún fragmento califica).
+- **I. Cero Invención y RAG Obligatorio (Tool-First)**: PASS — Este sprint sienta las bases obligatorias: chunking estructural con `markdown-it-py` preservando unidades completas (incluyendo cohesión de subsecciones `###` bajo su sección padre `##` hasta `CHUNK_MAX_CHARS`), cinco metadatos obligatorios en payload y `RAG_SCORE_THRESHOLD` estricto en el retriever contra Qdrant vía URI (devolviendo `[]` si ningún fragmento califica).
 - **II. Rol Único de Jugador y Aislamiento de Accesos**: PASS — Todo el contenido de `docs/manual/` se indexa de forma uniforme sin exclusiones ni distinciones entre jugador y Máster (FR-005).
 - **III. Backoffice Ligero y Autenticación Persistida en MongoDB**: N/A (fuera de alcance del Sprint 1; `CorpusSyncService` y `DocumentRegistry` sobre MongoDB proveen las operaciones que consume `/admin/documents/*`).
 - **IV. Inferencia Ultraligera Fija y Persistencia Unificada por URI**: PASS — Embeddings locales con `BAAI/bge-m3` sobre PyTorch + `transformers`; Qdrant consumido siempre vía `QDRANT_URI`; registro de documentos persistido en la colección `documents` de MongoDB vía `MONGO_URI` (`motor`), sin TinyDB.

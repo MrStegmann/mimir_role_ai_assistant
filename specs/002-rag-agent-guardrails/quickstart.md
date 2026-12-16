@@ -56,3 +56,12 @@ cd agent
 uv run pytest
 ```
 - **Resultado esperado**: Todas las pruebas unitarias y de integración pasan sin errores ni valores hardcodeados de Ollama.
+
+## Validación de Prevención de Contaminación CSV y Cohesión RAG (2026-12-17)
+
+1. Enviar consulta de mecánica de clase mediante `POST /agent/context` o `POST /agent/query`:
+   - `query`: `"¿Cómo funciona el abrazo de las sombras?"`
+2. **Resultado esperado**:
+   - `MongoCsvTool` no inyecta filas arbitrarias de `shadow_spells.csv` (`0` filas CSV si no hay coincidencia real).
+   - Los fragmentos narrativos de `gu_a_oficial_para_usuarios_de_sombras_v1_0.md` (Sección 3: Procedimiento, Tabla `1d10` y Clarificaciones) permanecen completos en `valid_docs` y `sources` sin ser desplazados por truncado (`dropped_docs_count=0`).
+   - La respuesta describe la Acción Adicional, tirada `1d10`, salvación de Voluntad, costes de Cordura y límites v1.0 sin mezclar columnas de tablas de hechizos.

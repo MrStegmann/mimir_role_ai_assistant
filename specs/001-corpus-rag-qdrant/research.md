@@ -69,3 +69,10 @@
 - **Alternatives considered**:
   - *TinyDB en archivo JSON local*: Descartado y eliminado por la Constitución v2.0.0; no escala entre contenedores y fragmentaba la persistencia de aplicación.
   - *Upsert en Qdrant sin borrado previo*: Dejaría puntos huérfanos si un documento actualizado reduce su número de chunks.
+
+### 5. Cohesión de Subsecciones Markdown en `chunkers.py` (2026-12-17)
+
+- **Decision**: Agrupar subsecciones consecutivas pequeñas (`###`, `####`) que comparten la misma sección padre (`##`) en un único `ChunkUnit` siempre que su longitud combinada no supere `CHUNK_MAX_CHARS` (por defecto `1800` caracteres).
+- **Rationale**: Mecánicas completas como `## 3. Mecánica de Clase: Abrazar las Sombras` contienen subencabezados breves para procedimiento, tabla y clarificaciones (~1.600 caracteres en total). Mantenerlos en un único chunk evita que `RAG_TOP_K` recupere solo una subsección parcial (p. ej. únicamente las clarificaciones) y entrega al LLM la regla íntegra en un solo resultado.
+- **Alternatives considered**:
+  - *Aumentar `RAG_TOP_K` únicamente*: Mitiga parcialmente pero desperdicia presupuesto de tokens y sigue exponiendo a que otros chunks compitan en RRF dejando fuera la tabla o el procedimiento.

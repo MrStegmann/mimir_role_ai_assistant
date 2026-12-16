@@ -138,6 +138,16 @@ description: "Task list for Preparación del Corpus e Infraestructura de Búsque
 
 ---
 
+## Phase 8: Subsection Coalescing & Corpus Re-ingestion (2026-12-17)
+
+**Purpose**: Ensure consecutive small `###`/`####` subsections under the same `##` parent coalesce into a single `ChunkUnit` up to `CHUNK_MAX_CHARS` (FR-001).
+
+- [X] T025 [P] [US1] Add unit tests verifying consecutive small `###` subsections under a `##` parent coalesce into one `ChunkUnit` when combined length `<= CHUNK_MAX_CHARS` (including `gu_a_oficial_para_usuarios_de_sombras_v1_0.md` Section 3) in `agent/tests/unit/test_chunkers_markdown.py`
+- [X] T026 [US1] Implement consecutive child-subsection coalescing under parent `##` headings up to `max_chars` in `agent/src/dmai_agent/rag/chunkers.py`
+- [ ] T027 [US1] Run `uv run pytest agent/tests/unit/test_chunkers_markdown.py` and re-ingest `docs/manual/` into Qdrant so updated cohesive chunks are indexed
+
+---
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies

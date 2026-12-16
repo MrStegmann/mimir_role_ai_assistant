@@ -142,6 +142,20 @@ description: "Task list for Agente Conversacional con Guardrails Anti-Alucinaci�
 
 ---
 
+## Phase 8: CSV Contamination Prevention, Context Budget Balance & Observability (2026-12-17)
+
+**Purpose**: Eliminate arbitrary top-N CSV fallback contamination, balance `RAG_CONTEXT_MAX_CHARS` between CSV and Qdrant, reinforce prompt abstention, and log `dropped_docs_count` (FR-014..FR-018, SC-007).
+
+- [X] T034 [P] [US1] Add unit tests verifying `MongoCsvTool.execute` returns empty evidence (no top-N fallback) when `search_text` is non-empty with 0 matches and scores partial token matches `< 1.0` in `agent/tests/unit/test_csv_mongo_tool.py`
+- [X] T035 [P] [US1] Add unit tests verifying `RAG_CONTEXT_MAX_CHARS` reserves `>= 50%` budget for Qdrant chunks when CSV and Qdrant results coexist and logs `dropped_docs_count` in `agent/tests/unit/test_langgraph_flow.py`
+- [X] T036 [US1] Restrict fallback #2 in `MongoCsvTool.execute` (only when `search_text` is empty or `_RANKING_HINT_RE` matches), score token matches `< 1.0`, and update `CSV_TOOL_PLANNER_SYSTEM_PROMPT` to skip `*_spells` for general class mechanics in `agent/src/dmai_agent/tools/csv_mongo_tool.py`
+- [X] T037 [US1] Balance `RAG_CONTEXT_MAX_CHARS` between CSV and Qdrant results (reserving `>= 50%` for Qdrant) and compute `dropped_docs_count` in `agent/src/dmai_agent/graph/workflow.py`
+- [X] T038 [P] [US1] Strengthen `ANTI_CONTAMINATION_SYSTEM_PROMPT` to forbid inferring general class mechanics from unrelated CSV table columns/rows in `agent/src/dmai_agent/graph/prompts.py`
+- [X] T039 [US4] Emit `dropped_docs_count` in structured `agent_query` log records (`_log_turn`) in `agent/src/dmai_agent/graph/workflow.py`
+- [ ] T040 [US1] Run `uv run pytest` in `agent/` and validate the `"¿Cómo funciona el abrazo de las sombras?"` scenario in `specs/002-rag-agent-guardrails/quickstart.md`
+
+---
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies

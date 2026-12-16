@@ -342,3 +342,42 @@ async def test_ingest_csv_directory_imports_real_manual_csvs(
     assert "arcane_spells" in names
     assert "rasgos_positivos" in names
     assert "strength_skills" in names
+
+
+@pytest.mark.asyncio
+async def test_mongo_csv_tool_no_top_n_fallback_on_unmatched_entity_and_scores_partial_tokens(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="shadow_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Utilidad,Efecto,Maná\n"
+            "Toque corruptor,Sombras,Ofensiva,1d4 (Daño DoT),0\n"
+            "Palabra de las Sombras: Dolor,Sombras,Ofensiva,1d6 (Daño DoT),3\n"
+            "Peste devoradora,Sombras,Ofensiva,1d10 (DoT + Curación),8\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+
+    # Unmatched specific mechanic lookup must return [] (never top-N arbitrary spells)
+    empty_json, empty_evidence = await tool.execute(
+        "query_csv_collection",
+        {"collection": "shadow_spells", "search_text": "Abrazar las sombras"},
+        user_query_hint="¿Cómo funciona el abrazo de las sombras?",
+    )
+    empty_data = json.loads(empty_json)
+    assert empty_data["total_returned"] == 0
+    assert empty_data["rows"] == []
+    assert empty_evidence == []
+
+    # Partial token match ("Peste" -> "Peste devoradora") must have score < 1.0
+    tok_json, tok_evidence = await tool.execute(
+        "query_csv_collection",
+        {"collection": "shadow_spells", "search_text": "Peste mortal"},
+        user_query_hint="¿Qué hace Peste mortal?",
+    )
+    tok_data = json.loads(tok_json)
+    assert tok_data["total_returned"] == 1
+    assert len(tok_evidence) == 1
+    assert tok_evidence[0].score < 1.0

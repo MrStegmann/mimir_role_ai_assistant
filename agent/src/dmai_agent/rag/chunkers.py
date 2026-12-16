@@ -172,7 +172,16 @@ class _MarkdownSection:
     """A Markdown section associated with a full heading hierarchy path."""
 
     heading_path: list[str]
+    heading_levels: list[int] = field(default_factory=list)
     blocks: list[_MarkdownBlock] = field(default_factory=list)
+
+    @property
+    def h2_parent_key(self) -> tuple[str, ...] | None:
+        """Return the heading path up to the active level-2 (##) heading, if any."""
+        for idx, lvl in enumerate(self.heading_levels):
+            if lvl == 2:
+                return tuple(self.heading_path[: idx + 1])
+        return None
 
 
 def _extract_markdown_sections(raw_text: str, fallback_title: str) -> list[_MarkdownSection]:
@@ -206,6 +215,7 @@ def _extract_markdown_sections(raw_text: str, fallback_title: str) -> list[_Mark
 
             current_section = _MarkdownSection(
                 heading_path=[title for _, title in heading_stack],
+                heading_levels=[lvl for lvl, _ in heading_stack],
             )
             idx += 3  # heading_open, inline, heading_close
             continue
@@ -368,6 +378,71 @@ def _split_section_blocks(
     return sub_texts
 
 
+def _coalesce_h2_subsections(
+    sections: list[_MarkdownSection],
+    max_chars: int,
+) -> list[_MarkdownSection]:
+    """Merge consecutive small ###/#### subsections under the same ## parent when they fit max_chars."""
+    if not sections:
+        return sections
+
+    coalesced: list[_MarkdownSection] = []
+    idx = 0
+    total = len(sections)
+
+    while idx < total:
+        base = sections[idx]
+        parent_key = base.h2_parent_key
+        if parent_key is None:
+            coalesced.append(base)
+            idx += 1
+            continue
+
+        # Start a merged group anchored at the ## parent heading path
+        parent_len = len(parent_key)
+        group_path = list(parent_key)
+        group_levels = list(base.heading_levels[:parent_len])
+        group_blocks: list[_MarkdownBlock] = []
+
+        def _append_section_blocks(sec: _MarkdownSection, target: list[_MarkdownBlock]) -> None:
+            if len(sec.heading_path) > parent_len:
+                sub_title = " > ".join(sec.heading_path[parent_len:])
+                sub_lvl = sec.heading_levels[-1] if sec.heading_levels else 3
+                hashes = "#" * min(max(sub_lvl, 3), 6)
+                target.append(_MarkdownBlock(kind="prose", text=f"{hashes} {sub_title}"))
+            target.extend(sec.blocks)
+
+        _append_section_blocks(base, group_blocks)
+        prefix_line = f"[{' > '.join(group_path)}]"
+
+        j = idx + 1
+        while j < total and sections[j].h2_parent_key == parent_key:
+            candidate_blocks = list(group_blocks)
+            _append_section_blocks(sections[j], candidate_blocks)
+            candidate_body = "\n\n".join(b.text for b in candidate_blocks).strip()
+            candidate_text = f"{prefix_line}\n\n{candidate_body}"
+            if len(candidate_text) <= max_chars:
+                group_blocks = candidate_blocks
+                j += 1
+            else:
+                break
+
+        if j == idx + 1:
+            # No following subsections were merged; keep original section untouched (preserves exact heading_path)
+            coalesced.append(base)
+        else:
+            coalesced.append(
+                _MarkdownSection(
+                    heading_path=group_path,
+                    heading_levels=group_levels,
+                    blocks=group_blocks,
+                )
+            )
+        idx = j
+
+    return coalesced
+
+
 def chunk_markdown_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUnit]:
     """Split a Markdown manual file by heading hierarchy while keeping tables and stat blocks intact."""
     raw_text = file_path.read_text(encoding="utf-8-sig")
@@ -377,7 +452,10 @@ def chunk_markdown_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUni
     if _looks_like_csv_content(raw_text):
         return _format_csv_rows_to_chunks(raw_text, doc_id=doc_id, filename=file_path.name)
 
-    sections = _extract_markdown_sections(raw_text, fallback_title=doc_id)
+    sections = _coalesce_h2_subsections(
+        _extract_markdown_sections(raw_text, fallback_title=doc_id),
+        max_chars=max_chars,
+    )
     chunks: list[ChunkUnit] = []
     chunk_index = 0
 

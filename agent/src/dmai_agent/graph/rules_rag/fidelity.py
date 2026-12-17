@@ -13,6 +13,7 @@ from dmai_agent.concurrency.inference_gate import (
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.prompts import FIDELITY_SYSTEM_PROMPT, build_fidelity_user_prompt
 from dmai_agent.graph.rules_rag.schemas import FidelityVerdict, UnsupportedClaim
+from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, extract_structured_output
 from dmai_agent.rag.schemas import SearchResult
 
@@ -43,9 +44,13 @@ async def verify_fidelity(
 
     async def _invoke() -> str:
         async with timed_inference_slot(inference_gate):
-            return await llm_client.generate(
-                system_prompt=FIDELITY_SYSTEM_PROMPT,
-                user_prompt=prompt,
+            return await call_llm_generate(
+                llm_client,
+                FIDELITY_SYSTEM_PROMPT,
+                prompt,
+                temperature=0.0,
+                think=False,
+                options={"num_predict": 512},
             )
 
     try:

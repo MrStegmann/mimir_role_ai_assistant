@@ -100,10 +100,15 @@ Todos los endpoints operan bajo un **único perfil uniforme de jugador**, sin ru
 ## 3. Contratos Internos de Servicio (Python)
 
 ### `OllamaLLMClient` (`agent/src/dmai_agent/llm/ollama_client.py`)
-- Carga `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS` y `OLLAMA_TEMPERATURE` exclusivamente desde `Settings` (`.env`, cero defaults para URL/modelo).
-- `async def generate(self, system_prompt: str, user_prompt: str) -> str`: invoca `POST ${OLLAMA_BASE_URL}/api/chat` con `model=OLLAMA_MODEL`, `stream=False` y `options={"temperature": temperature}` mediante `httpx.AsyncClient`.
+- Carga `OLLAMA_BASE_URL`, `OLLAMA_MODEL` (`rol-qwen3:latest`, ~8.2B `Q3_K_M`, `num_ctx = 8192`, sin nuevos modelos), `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_TEMPERATURE` y `OLLAMA_THINK` exclusivamente desde `Settings` (`.env`, cero defaults para URL/modelo).
+- `async def generate(self, system_prompt: str, user_prompt: str, *, temperature: float | None = None, think: bool | None = None, options: dict[str, Any] | None = None) -> str`: invoca `POST ${OLLAMA_BASE_URL}/api/chat` con `model=OLLAMA_MODEL`, `stream=False`, `options={"temperature": resolved_temperature, ...}` y campo opcional `think` (resuelto desde el parámetro por llamada o `OLLAMA_THINK`).
+- `options` opcionales soportadas en `generate()` y `generate_with_tools()`: `num_predict`, `repeat_penalty`, `top_k`, `top_p` y `num_ctx` (validado `<= 8192`). Se evita modificar `num_ctx` de forma constante entre llamadas para no forzar reasignación de memoria ni invalidación de *KV cache*.
 - `async def check_health(self) -> bool`: comprobación ligera no bloqueante contra Ollama.
 - `async def aclose(self) -> None`: cierra el pool `httpx.AsyncClient`.
+
+### `DeterministicLLMClient` (`agent/src/dmai_agent/llm/ollama_client.py`)
+- Envoltorio compatible con `LLMClient` que aplica `temperature=0.0` por defecto **únicamente cuando el llamador no especifica `temperature`** (`temperature is None`).
+- Si el código en Python pasa explícitamente `temperature`, `think` o `options` correspondientes a un perfil de tarea distinto (p. ej. perfil conversacional/elaborado), `DeterministicLLMClient` **DEBE preservarlos y reenviarlos** al cliente subyacente sin sobrescribir `temperature` a `0.0`.
 
 ### `DomainPreFilter` (`agent/src/dmai_agent/graph/prefilter.py`)
 - `def classify_with_flags(self, query: str) -> tuple[IntentType, bool]`: clasifica en `< 5 ms` devolviendo `(intent, mixed_greeting)`.

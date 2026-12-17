@@ -312,3 +312,11 @@ Setup + Foundational juntos; luego **A:US1, B:US2, C:US4, D:US3**; integrar sin 
 - [X] T086 [P] Actualizar `agent/src/dmai_agent/graph/rules_rag/prompts.py` y `generation.py` para permitir tono natural, cercano y colaborativo en español con temperatura baja controlada (`> 0.0`) y explicación explícita de qué consta y qué falta en la evidencia (FR-018)
 - [X] T087 [P] Integrar el formateador Markdown determinista para **1 único hechizo** vs. **lista/tabla resumida** en `agent/src/dmai_agent/graph/rules_rag/generation.py` (y pruebas unitarias en `agent/tests/unit/test_rules_rag_subgraph.py`) (FR-021)
 
+---
+
+## Phase 12: Control Dinámico de Inferencia y Reconciliación de `DeterministicLLMClient` (`rol-qwen3:latest`, `num_ctx = 8192`)
+
+- [X] T088 Reconciliar `DeterministicLLMClient` en `agent/src/dmai_agent/llm/ollama_client.py` y su uso en `agent/src/dmai_agent/graph/rules_rag/subgraph.py` para respetar `temperature`, `think` y `options` explícitos por llamada (aplicando `temperature=0.0` solo cuando `temperature is None`)
+- [X] T089 Aplicar perfiles de inferencia por etapa en `rules_rag` (`query_construction`, `fidelity_verify`, `regenerate_once` con `temperature=0.0`, `think=False` y `num_predict` acotado opcional; `generate_draft` con perfil conversacional `temperature > 0.0`, `think` por perfil/`OLLAMA_THINK` y `options` opcionales sin variar `num_ctx` constantemente) en `agent/src/dmai_agent/graph/rules_rag/`
+- [X] T090 Añadir pruebas unitarias en `agent/tests/unit/test_rules_rag_subgraph.py` y `agent/tests/unit/test_ollama_client.py` verificando que `generate_draft` conserva su temperatura conversacional a través de `DeterministicLLMClient` mientras los pasos de control usan `temperature=0.0` y `think=False`
+

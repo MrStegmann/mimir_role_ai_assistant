@@ -132,17 +132,20 @@ class RulesRAGResult(BaseModel):
 
 ---
 
-## E. Interfaz de inferencia (`LLMClient`, proveedor independiente; `langchain-huggingface`; Constitución Principio IV)
+## E. Interfaz de inferencia (`LLMClient` / `OllamaLLMClient`; Constitución v4.0.0 Principio IV)
 
 ```python
-class LLMClient(Protocol):                 # dmai_agent.llm.chat_model.LLMClient (reutilizado)
+class LLMClient(Protocol):                 # dmai_agent.llm.ollama_client.LLMClient
     async def generate(self, system_prompt: str, user_prompt: str) -> str: ...
     def close(self) -> None: ...
 ```
-- **Por defecto** `LocalLLMClient`/`DeferredLocalLLMClient`, `transformers`, `accelerate`, `bitsandbytes` opcional CUDA + CPU/GPU fallback, **`Qwen/Qwen2.5-0.5B-Instruct`** (`LLM_MODEL_ID`, único obligatorio; `Literal`), `dtype` nativo, `HF_TOKEN` opcional, `hf_cache`, carga única diferida `lifespan`. 
-- **Determinismo (FR-018; Principio IV; `docs`)**: `do_sample=False`, `temperature=None`, `top_p=None`, `return_full_text=False`, `max_new_tokens`, `asyncio.Lock`, `asyncio.to_thread`, `asyncio.wait_for`, `InferenceGate`, `LLM_GENERATION_TIMEOUT_SECONDS`, `max_time`. **Pasos de control sin creatividad**; `regenerate_once` más estricto. *(GAP: corregir `chat_model.py` `do_sample=True→False`, `temperature/top_p→None`.)* 
-- **Provider independence**: inyectar otra implementación `LLMClient` sin cambiar contrato funcional/fidelidad. **Ollama no se entrega configurado** (Principio IV; requiere enmienda; `research.md` §Conflictos #1). 
-- **Sin tool-calling autónomo**; grafo determinista. 
+- **Motor único**: **Ollama** sobre el modelo actual (`rol-qwen3:latest`, ~8.2B `Q3_K_M`, `num_ctx = 8192`, sin añadir modelos adicionales), configurado exclusivamente en `.env` (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_TEMPERATURE`, `OLLAMA_THINK`) vía `OllamaLLMClient`.
+- **Control dinámico por tarea desde Python**: `OllamaLLMClient.generate()` y `generate_with_tools()` aceptan parámetros por llamada `temperature`, `think` y `options` opcionales (`num_predict`, `repeat_penalty`, `top_k`, `top_p`, `num_ctx <= 8192`):
+  - **Pasos de control/estructurados** (`query_construction`, `fidelity_verify`, `regenerate_once`): `temperature=0.0`, `think=False`, `num_predict` acotado opcional.
+  - **Redacción didáctica** (`generate_draft`, salvo plantilla Markdown determinista de hechizos): temperatura baja controlada (`> 0.0`, p. ej. `0.2`–`0.3` o `OLLAMA_TEMPERATURE`), `think` según perfil/`OLLAMA_THINK` y `options` calibradas.
+  - **Estabilidad de `num_ctx`**: evitar cambios constantes de `num_ctx` entre llamadas para no forzar reasignación de memoria ni invalidación de *KV cache*.
+- **Reconciliación de `DeterministicLLMClient`**: cuando `RulesRAGSubgraph` envuelve al cliente con `DeterministicLLMClient`, este DEBE aceptar y reenviar `temperature`, `think` y `options` explícitos por llamada sin sobrescribir `temperature` a `0.0` cuando el llamador (como `generate_draft`) seleccione un perfil distinto; solo fuerza `temperature=0.0` cuando `temperature is None`.
+- **Sin tool-calling autónomo** en `rules_rag`; grafo determinista protegido por `InferenceGate`.
 
 ---
 
@@ -173,8 +176,8 @@ Nombres sanitizados (valores reales solo en `.env`/entorno; `.env.example` ficti
 
 | Env | Default | Notas |
 |-----|---------|-------|
-| `LLM_MODEL_ID` | `Qwen/Qwen2.5-0.5B-Instruct` | único obligatorio |
-| `LLM_QUANTIZATION`/`LLM_DEVICE` | `auto`/`auto` | `accelerate`,`bitsandbytes` opcional CUDA |
+| `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | obligatorio `.env` | modelo único `rol-qwen3:latest` (~8.2B `Q3_K_M`, `num_ctx = 8192`), sin hardcodes ni nuevos modelos |
+| `OLLAMA_TEMPERATURE` / `OLLAMA_THINK` | `0.2` / `None` | valores base por defecto; sobrescribibles por llamada desde Python según perfil de tarea |
 | `LLM_MAX_NEW_TOKENS` | `256` | ≥32 |
 | `LLM_GENERATION_TIMEOUT_SECONDS` | `90.0` | >0; `< AGENT_API_TIMEOUT_SECONDS`; subgrafo tiene además 2 intentos + pasos |
 | `RAG_SCORE_THRESHOLD` | `0.015` | legacy; **fallback** subgrafo |

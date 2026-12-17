@@ -424,8 +424,14 @@ class TemperatureAwareLLM:
         user_prompt: str,
         *,
         temperature: float | None = None,
+        think: bool | None = None,
+        options: dict[str, object] | None = None,
     ) -> str:
         self.temperatures.append(temperature)
+        self.thinks = getattr(self, "thinks", [])
+        self.thinks.append(think)
+        self.options_list = getattr(self, "options_list", [])
+        self.options_list.append(options)
         return self._responder(system_prompt, user_prompt)
 
     def close(self) -> None:
@@ -455,5 +461,6 @@ async def test_subgraph_forces_deterministic_temperature_for_every_llm_step() ->
     )
 
     assert result["decision"] == "llm_generated"
-    assert len(llm.temperatures) >= 3  # rewrite + generation + fidelity
-    assert all(value == 0.0 for value in llm.temperatures)
+    assert llm.temperatures == [0.0, 0.25, 0.0]  # rewrite (0.0) + generate_draft (0.25) + fidelity (0.0)
+    assert llm.thinks[0] is False  # rewrite uses think=False
+    assert llm.thinks[2] is False  # fidelity uses think=False

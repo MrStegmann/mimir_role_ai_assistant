@@ -32,7 +32,7 @@ from dmai_agent.graph.prompts import (
     extract_unique_sources,
 )
 from dmai_agent.graph.state import AgentGraphState
-from dmai_agent.llm.ollama_client import LLMClient
+from dmai_agent.llm.ollama_client import LLMClient, call_llm_generate
 from dmai_agent.observability.query_log import (
     GUARDRAIL_DECISIONS,
     build_query_record,
@@ -228,9 +228,12 @@ class AgentWorkflow:
                 queue_wait_ms = round((time.perf_counter() - queue_start) * 1000.0, 2)
                 gen_start = time.perf_counter()
                 raw_llm_output = await asyncio.wait_for(
-                    self.llm_client.generate(
-                        system_prompt=GREETING_SYSTEM_PROMPT,
-                        user_prompt=user_prompt,
+                    call_llm_generate(
+                        self.llm_client,
+                        GREETING_SYSTEM_PROMPT,
+                        user_prompt,
+                        think=False,
+                        options={"num_predict": 256, "repeat_penalty": 1.1},
                     ),
                     timeout=self.generation_timeout_seconds,
                 )
@@ -330,9 +333,13 @@ class AgentWorkflow:
         try:
             async with self.inference_gate.slot():
                 raw_rewritten = await asyncio.wait_for(
-                    self.llm_client.generate(
-                        system_prompt=QUERY_REWRITER_SYSTEM_PROMPT,
-                        user_prompt=rewriter_prompt,
+                    call_llm_generate(
+                        self.llm_client,
+                        QUERY_REWRITER_SYSTEM_PROMPT,
+                        rewriter_prompt,
+                        temperature=0.0,
+                        think=False,
+                        options={"num_predict": 128},
                     ),
                     timeout=timeout_s,
                 )
@@ -671,9 +678,11 @@ class AgentWorkflow:
                 queue_wait_ms = round((time.perf_counter() - queue_start) * 1000.0, 2)
                 gen_start = time.perf_counter()
                 raw_llm_output = await asyncio.wait_for(
-                    self.llm_client.generate(
-                        system_prompt=ANTI_CONTAMINATION_SYSTEM_PROMPT,
-                        user_prompt=user_prompt,
+                    call_llm_generate(
+                        self.llm_client,
+                        ANTI_CONTAMINATION_SYSTEM_PROMPT,
+                        user_prompt,
+                        options={"repeat_penalty": 1.1, "top_k": 40, "top_p": 0.9},
                     ),
                     timeout=self.generation_timeout_seconds,
                 )

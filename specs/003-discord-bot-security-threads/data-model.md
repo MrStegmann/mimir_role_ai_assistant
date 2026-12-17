@@ -1,7 +1,7 @@
-# Data Model: Bot de Discord, Seguridad, Hilos Privados y Consumo Directo de Ollama
+# Data Model: Bot de Discord, Seguridad, Hilos Privados e Integración con `api-agent`
 
 **Feature**: `003-discord-bot-security-threads`  
-**Date**: 2026-12-02  
+**Date**: 2026-12-17  
 **Spec**: [spec.md](spec.md)
 
 ## 1. Entidades Persistentes (MongoDB vía `MONGO_URI`)
@@ -19,6 +19,8 @@ Registra de forma persistente la propiedad de cada hilo privado creado mediante 
 | `guild_id` | `int` | Sí | ID del servidor (`GUILD_ID`, `> 0`) donde se creó el hilo. |
 | `channel_id` | `int` | Sí | ID del canal especializado padre (`SPECIALIZED_CHANNEL_ID`, `> 0`). |
 | `session_key` | `str` | Sí | Clave normalizada `discord:thread:<thread_id>` que vincula el hilo con su historial aislado. |
+| `thread_purpose` | `Literal["assistant", "character", "campaign", "notes"]` | Sí (default `"assistant"`) | Propósito del hilo privado creado por comando en `SPECIALIZED_CHANNEL_ID`. |
+| `linked_entity_id` | `str \| None` | No | ID opcional de ficha, campaña o nota vinculada al hilo exclusivo del creador. |
 | `created_at` | `datetime` | Sí | Marca temporal UTC de creación del hilo. |
 | `last_activity_at` | `datetime` | Sí | Marca temporal UTC de la última consulta procesada en el hilo. |
 
@@ -57,40 +59,36 @@ Persiste los turnos conversacionales aislados por `session_key` (tanto hilos pri
 
 ### 2.1 `DiscordBotSettings` (`pydantic-settings`, `discord/src/dmai_discord/config.py`)
 
-Configuración tipada cargada exclusivamente desde `.env` / entorno del proceso. **Prohibido** definir valores hardcodeados o defaults en código para `OLLAMA_BASE_URL` y `OLLAMA_MODEL` (FR-015, FR-016, SC-007, Constitución v3.0.0 Principio IV).
+Configuración tipada cargada exclusivamente desde `.env` / entorno del proceso. **Prohibido** definir valores hardcodeados o defaults en código para `AGENT_API_URL` (Constitución v4.0.0 Principio IV y V). La configuración de Ollama (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`) reside en `api-agent`, no en `discord-bot`.
 
 | Variable | Tipo | Obligatorio | Default en código | Validación / Descripción |
 |---|---|---|---|---|
 | `DISCORD_TOKEN` | `SecretStr` | Sí | Ninguno | Token secreto del bot en Discord Developer Portal (no vacío). |
 | `GUILD_ID` | `int` | Sí | Ninguno | ID del servidor autorizado (`> 0`). |
 | `PLAYER_ROLE_ID` | `int` | Sí | Ninguno | ID del rol de jugador autorizado (`> 0`). |
-| `SPECIALIZED_CHANNEL_ID` | `int` | Sí | Ninguno | ID del canal especializado para `/asistente` (`> 0`; acepta alias `ASSISTANT_CHANNEL_ID`). |
-| `OLLAMA_BASE_URL` | `str` | **Sí** | **Prohibido (Ninguno)** | URL base HTTP/HTTPS de la instancia local de Ollama; rechaza vacío, espacios o esquema distinto de `http://`/`https://` sin host. |
-| `OLLAMA_MODEL` | `str` | **Sí** | **Prohibido (Ninguno)** | Nombre exacto del modelo en Ollama; rechaza valor faltante o cadena vacía/espacios. |
-| `OLLAMA_TIMEOUT_SECONDS` | `float` | No | `120.0` | Timeout HTTP por petición a Ollama (`> 0.0`), configurable en `.env` según rendimiento local. |
-| `SESSION_HISTORY_WINDOW` | `int` | No | `10` | Número máximo de mensajes recientes por sesión enviados a Ollama (`>= 1`, `<= 100`). |
+| `SPECIALIZED_CHANNEL_ID` | `int` | Sí | Ninguno | ID del canal especializado para comandos con hilos privados (`> 0`; acepta alias `ASSISTANT_CHANNEL_ID`). |
+| `AGENT_API_URL` | `str` | **Sí** | **Prohibido (Ninguno)** | URL base HTTP/HTTPS del servicio `api-agent`; rechaza vacío, espacios o esquema distinto de `http://`/`https://` sin host. |
+| `AGENT_API_TIMEOUT_SECONDS` | `float` | No | `120.0` | Timeout HTTP por petición a `api-agent` (`> 0.0`), configurable en `.env`. |
 | `MONGO_URI` | `str` | Sí | Ninguno | URI de conexión asíncrona a MongoDB (acepta alias `MONGODB_URI`). |
 | `MONGODB_DB` | `str` | Sí | Ninguno | Nombre de la base de datos MongoDB (`min_length=1`). |
 | `DISCORD_MAX_MESSAGE_LEN` | `int` | Sí | Ninguno | Límite máximo de caracteres por mensaje en Discord (`1 <= n <= 2000`). |
 | `USER_COOLDOWN_SECONDS` | `float` | No | `5.0` | Intervalo mínimo en segundos entre consultas por usuario (`<= 0` desactiva el cooldown). |
 
-### 2.2 Esquemas Tipados de Ollama (`discord/src/dmai_discord/ollama_client.py`)
+### 2.2 Esquemas Tipados hacia `api-agent` (`discord/src/dmai_discord/agent_client.py`)
 
-- **`OllamaChatMessage`** (`ConfigDict(extra="forbid")`):
-  - `role: Literal["system", "user", "assistant"]`
-  - `content: str` (validado no vacío tras `strip()` para mensajes enviados en la petición)
-- **`OllamaChatRequest`** (`ConfigDict(extra="forbid")`):
-  - `model: str` (obligatorio, no vacío, proveniente exclusivamente de `settings.OLLAMA_MODEL`)
-  - `messages: list[OllamaChatMessage]` (mínimo 1 mensaje: `[system_prompt, *session_history, current_user_message]`)
-  - `stream: Literal[False] = False`
-- **`OllamaResponseMessage`** (`ConfigDict(extra="ignore")`):
-  - `role: str = "assistant"`
-  - `content: str = ""` (se valida explícitamente en `OllamaClient.chat()`: si `not content.strip()`, se eleva `OllamaEmptyResponseError` en lugar de un `ValidationError` genérico)
-- **`OllamaChatResponse`** (`ConfigDict(extra="ignore")` — tolera telemetría adicional de Ollama como `created_at`, `total_duration`, `eval_count`):
-  - `model: str | None = None`
-  - `message: OllamaResponseMessage`
-  - `done: bool = True`
-  - `done_reason: str | None = None`
+- **`AgentQueryRequest`** (`ConfigDict(extra="forbid")`):
+  - `session_key: str` (`discord:thread:<id>` o `discord:dm:<id>`)
+  - `query: str` (`1..4000` chars tras `strip()`)
+  - `user_id: str | None = None` (identificador del jugador en Discord para aislamiento de campañas/notas/búsqueda)
+- **`AgentQueryResponse`** (`ConfigDict(extra="ignore")`):
+  - `session_key: str`
+  - `response: str` (no vacío)
+  - `intent: str`
+  - `decision: str`
+  - `sources: list[str] = []`
+  - `llm_invoked: bool`
+  - `persistence_available: bool = True`
+  - `next_suggested_step: str | None = None`
 
 ### 2.3 `AuthorizationResult` (`discord/src/dmai_discord/auth.py`)
 

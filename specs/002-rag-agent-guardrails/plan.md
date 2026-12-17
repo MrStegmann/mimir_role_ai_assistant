@@ -5,16 +5,16 @@
 
 ## Summary
 
-Actualizar el servicio conversacional del agente (`api-agent` sobre **FastAPI**) y su integración con consumidores directos (como `discord-bot`) para que el flujo **RAG sobre Qdrant**, el contexto autorizado en **MongoDB** y todos los **guardrails anti-alucinación** operen de forma nativa con el LLM local **Ollama** configurado exclusivamente por variables de entorno (`OLLAMA_BASE_URL` y `OLLAMA_MODEL`, sin valores por defecto ni hardcoding en código).
+Actualizar el servicio conversacional del agente (`api-agent` sobre **FastAPI**) como **punto único de entrada** para `discord-bot` y el Backoffice, eliminando el bypass directo de Discord hacia Ollama (Constitución v4.0.0). El flujo **RAG sobre Qdrant**, el contexto autorizado en **MongoDB**, el **tono natural en español**, el **formato determinista de hechizos**, la **gestión de contexto ~8k con búsqueda aislada de historial**, el **workflow por nodos de creación de personajes** y la **gestión de campañas y notas** operan en `api-agent` consumiendo el LLM local **Ollama** configurado exclusivamente por variables de entorno (`OLLAMA_BASE_URL` y `OLLAMA_MODEL`, sin valores por defecto ni hardcoding en código).
 
-El sistema implementa un **doble modo de exposición** (FR-001):
-1. **Chat RAG completo en `api-agent` (`POST /agent/query`)**: Grafo determinista en **LangGraph** que:
-   - Permite que **Ollama responda siempre con naturalidad a los saludos puros** (`greeting`), sin exigir recuperación en Qdrant ni plantillas rígidas.
-   - Rechaza de forma determinista y sin invocar al LLM las consultas **fuera de dominio** (sistemas externos como D&D/Pathfinder/WoW, temas ajenos a Qdrant/MongoDB o *prompt injection*), manejando mensajes mixtos (saludo + fuera de dominio) sin responder al tema externo.
-   - Ejecuta recuperación híbrida obligatoria en **Qdrant** (`QDRANT_URI`, `BAAI/bge-m3`, `RAG_SCORE_THRESHOLD`) y lectura autorizada en **MongoDB** (`MONGO_URI`, `MONGODB_DB`: solo historial y ficha 1:1 del propio `session_key` más metadatos no sensibles de `documents`, excluyendo `users` y otras sesiones).
-   - Omite la llamada a Ollama cuando no hay fragmentos por encima del umbral ni datos aplicables en MongoDB, devolviendo `"No tengo datos sobre esa consulta en el manual"`.
-   - Invoca a **Ollama** (`httpx.AsyncClient` hacia `POST /api/chat` con temperatura baja configurable) únicamente con el contexto validado, prohibiendo usar conocimiento previo o rellenar vacíos (declarando explícitamente que no tiene la información faltante) y garantizando citas de `payload.fuente`.
-2. **Contexto y Guardrails para consumidores directos de Ollama (`POST /agent/context`)**: Endpoint tipado que ejecuta el mismo pre-filtro de dominio/saludos, recuperación en Qdrant y lectura autorizada en MongoDB, devolviendo la decisión de corte o los prompts validados (`system_prompt`, `user_prompt`, `sources`) para que `discord-bot` pueda invocar directamente a Ollama bajo las mismas garantías.
+El sistema implementa un flujo unificado (FR-001, FR-019..FR-024):
+1. **Chat RAG y Orquestación Unificada en `api-agent` (`POST /agent/query`)**: Grafo determinista en **LangGraph** que:
+   - Permite que **Ollama responda siempre con naturalidad a los saludos puros** (`greeting`), sin exigir recuperación en Qdrant ni plantillas rígidas, y utilice tono cercano y colaborativo en español (temperatura conversacional calibrada `> 0.0`) manteniendo cero invención.
+   - Rechaza de forma determinista y sin invocar al LLM las consultas **fuera de dominio** (sistemas externos, temas ajenos o *prompt injection*), diferenciando claramente **fuera de dominio**, **información no encontrada** e **indisponibilidad temporal**.
+   - Ejecuta recuperación híbrida obligatoria en **Qdrant** (`QDRANT_URI`, `BAAI/bge-m3`, `RAG_SCORE_THRESHOLD`) y lectura autorizada en **MongoDB** (`MONGO_URI`, `MONGODB_DB`), aplicando el **formato Markdown determinista para 1 hechizo** o tabla/lista resumida para múltiples hechizos.
+   - Gestiona ventanas de **~8k tokens** mediante presupuesto por bloques, detección de continuidad vs. nuevo tema, resúmenes persistidos (`session_summaries`) y una herramienta de **búsqueda bajo demanda sobre el historial** aislada por `session_key`/usuario/hilo (`HistorySearchTool`).
+   - Orquesta la creación guiada de personajes mediante **workflow por nodos** (`character_flow`) con validación contra catálogos y soporte de actualizaciones directas, además de operaciones aisladas para `characters`, `campaigns` y `saved_notes`.
+2. **Endpoint legado/diagnóstico (`POST /agent/context`)**: Mantenido únicamente para diagnóstico interno o compatibilidad de pruebas; `discord-bot` consume exclusivamente `POST /agent/query` y los endpoints de gestión.
 
 ## Technical Context
 
@@ -43,12 +43,12 @@ El sistema implementa un **doble modo de exposición** (FR-001):
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-- **I. RAG Obligatorio en Agente y Consumo Directo Controlado en Discord**: **PASS** — `api-agent` mantiene el grafo determinista en LangGraph (`validate_and_route → retrieve_from_qdrant → evaluate_threshold → generate_response | fixed_no_data_response`) para consultas informativas/personaje y habilita saludos naturales sin requerir Qdrant. Además, expone `POST /agent/context` para que `discord-bot` aplique los mismos guardrails y contexto validado antes de llamar directamente a Ollama.
-- **II. Rol Único de Jugador y Aislamiento de Accesos**: **PASS** — Todos los endpoints y estados del agente operan bajo un único perfil uniforme de jugador (FR-013), aislando estrictamente los datos de MongoDB al `session_key` del solicitante (excluyendo `users` y otras sesiones, FR-006).
-- **III. Backoffice Ligero y Autenticación Persistida en MongoDB**: **PASS** — Compatible con el Backoffice (`admin:<session_id>`) y con la colección `users` aislada exclusivamente para autenticación administrativa.
-- **IV. Inferencia Local con Ollama (Cero Hardcoding en Código) y Persistencia Unificada por URI**: **PASS** — `OLLAMA_BASE_URL` y `OLLAMA_MODEL` se validan estrictamente desde `.env` mediante `pydantic-settings` sin defaults ni valores hardcodeados, fallando al arrancar si faltan. Qdrant vía `QDRANT_URI` y MongoDB vía `MONGO_URI` (`motor`) sin TinyDB.
-- **V. Contratos Tipados, Confidencialidad Documental y Calidad Verificable**: **PASS** — Esquemas Pydantic v2 para Ollama (`/api/chat`), `POST /agent/query` y `POST /agent/context`, cero credenciales o IDs reales en `specs/`, trazabilidad estructurada en `loguru` (FR-014) y suite verificable en `pytest` + `pytest-asyncio`.
-- **Post-Design Re-check**: **PASS** — `research.md`, `data-model.md`, `contracts/agent-api-contracts.md` y `quickstart.md` cumplen íntegramente los 5 principios de la Constitución v3.0.0.
+- **I. Flujo Unificado en `api-agent`, RAG Obligatorio y Fidelidad sin Invención**: **PASS** — `api-agent` centraliza LangGraph, Qdrant, MongoDB, formato determinista de hechizos y tono natural en español para `discord-bot` y Backoffice (Constitución v4.0.0).
+- **II. Rol Único de Jugador y Aislamiento de Accesos**: **PASS** — Perfil único de jugador, aislamiento estricto por `session_key` y `owner_user_id` en `characters`, `campaigns`, `saved_notes` y búsqueda de historial.
+- **III. Backoffice Ligero y Autenticación Persistida en MongoDB**: **PASS** — Compatible con el Backoffice (`admin:<session_id>`) y colección `users` aislada.
+- **IV. Inferencia Local con Ollama (Cero Hardcoding), Gestión de Contexto (~8k) y Persistencia Unificada por URI**: **PASS** — `OLLAMA_BASE_URL` y `OLLAMA_MODEL` obligatorios en `.env`, presupuesto ~8k con `session_summaries`, Qdrant por `QDRANT_URI` y MongoDB por `MONGO_URI`.
+- **V. Contratos Tipados, Confidencialidad Documental y Calidad Verificable**: **PASS** — Esquemas Pydantic v2, cero secretos en `specs/`, trazabilidad en `loguru` y pruebas en `pytest` + `pytest-asyncio`.
+- **Post-Design Re-check**: **PASS** — Todos los artefactos cumplen la Constitución v4.0.0.
 
 ## Project Structure
 
@@ -113,9 +113,9 @@ agent/
 discord/
 └── src/
     └── dmai_discord/
-        ├── config.py                  # OLLAMA_BASE_URL y OLLAMA_MODEL obligatorios sin defaults + AGENT_API_URL opcional/configurada
-        ├── ollama_client.py           # Cliente directo hacia Ollama /api/chat usando contexto/guardrails validados
-        └── bot.py                     # Consumo de contexto/guardrails validados antes de invocar a Ollama
+        ├── config.py                  # AGENT_API_URL obligatorio sin defaults + MONGO_URI (sin conexión directa a Ollama)
+        ├── agent_client.py            # Cliente HTTP tipado hacia api-agent (/agent/query y gestión de fichas/campañas/notas)
+        └── bot.py                     # Guardia de roles, comandos exclusivos en SPECIALIZED_CHANNEL_ID con hilos privados y enrutamiento a api-agent
 ```
 
 **Structure Decision**: Se actualiza `agent/src/dmai_agent/` sustituyendo la inferencia acoplada a `Qwen/Qwen2.5-0.5B-Instruct` por `OllamaLLMClient` configurable únicamente por `.env`, añadiendo la preparación y exposición dual-mode de contexto y guardrails (`POST /agent/context`) para que tanto `api-agent` como consumidores directos de Ollama (`discord-bot`) compartan exactamente las mismas reglas de dominio, umbral Qdrant, aislamiento MongoDB y cero relleno de vacíos.

@@ -67,7 +67,7 @@ Como administrador del sistema, quiero una vista de chat dentro del Backoffice c
 2. **Given** el administrador en la barra lateral de sesiones, **When** pulsa "Nueva sesión", **Then** se crea una nueva sesión persistente en MongoDB, se añade al listado y queda seleccionada en el área principal lista para recibir mensajes.
 3. **Given** una sesión existente en la barra lateral, **When** el administrador abre el menú contextual de tres puntos (`...`) y elige "Renombrar", **Then** puede editar el título de la sesión y el nuevo nombre queda guardado en MongoDB y visible en el listado.
 4. **Given** una sesión existente en la barra lateral, **When** el administrador abre el menú contextual de tres puntos (`...`) y elige "Eliminar" y confirma, **Then** la sesión y todo su historial de mensajes se eliminan de forma permanente de MongoDB y desaparecen del listado.
-5. **Given** una sesión activa en el área principal, **When** el administrador envía una consulta, **Then** la consulta atraviesa exactamente las mismas reglas de cero invención y motor de respuesta con `Qwen/Qwen2.5-0.5B-Instruct` que utilizan los jugadores, mostrando la respuesta formateada y permitiendo desplegar opcionalmente los fragmentos de origen y puntuaciones de relevancia recuperados para depuración.
+5. **Given** una sesión activa en el área principal, **When** el administrador envía una consulta, **Then** la consulta atraviesa exactamente las mismas reglas de cero invención y motor de respuesta unificado en `api-agent` (Ollama configurado por `.env`, Constitución v4.0.0) que utilizan los jugadores, mostrando la respuesta formateada y permitiendo desplegar opcionalmente los fragmentos de origen y puntuaciones de relevancia recuperados para depuración.
 
 ---
 
@@ -93,7 +93,7 @@ Como administrador del sistema, quiero una vista de chat dentro del Backoffice c
 - **FR-008**: El sistema DEBE exigir confirmación explícita mediante un diálogo modal antes de eliminar un documento, y al confirmarse debe borrar el archivo físico, su registro de metadatos en MongoDB y todos sus fragmentos asociados en Qdrant.
 - **FR-009**: El sistema DEBE proporcionar una vista de chat con barra lateral izquierda colapsable/fija para gestionar sesiones de prueba administrativas en MongoDB (crear, listar ordenadas por fecha, renombrar y eliminar con su historial).
 - **FR-010**: Cada elemento de sesión en la barra lateral DEBE ofrecer un menú contextual de tres puntos (`...`) con las acciones **Renombrar** y **Eliminar**.
-- **FR-011**: Las consultas enviadas desde el chat del Backoffice DEBEN ejecutarse exactamente a través del mismo motor de respuesta (`Qwen/Qwen2.5-0.5B-Instruct` + Qdrant por URI) y las mismas salvaguardas de cero invención y rol uniforme de jugador que atienden a los usuarios finales.
+- **FR-011**: Las consultas enviadas desde el chat del Backoffice DEBEN ejecutarse exactamente a través del mismo motor de respuesta unificado en `api-agent` (Ollama vía `.env` + Qdrant por URI + MongoDB por URI, Constitución v4.0.0) y las mismas salvaguardas de cero invención y rol uniforme de jugador que atienden a los usuarios finales.
 - **FR-012**: Cada respuesta del asistente en el chat del Backoffice DEBE poder mostrar de forma opcional y desplegable los metadatos de depuración (fragmentos recuperados, fuentes y puntuaciones de relevancia).
 
 ### Key Entities

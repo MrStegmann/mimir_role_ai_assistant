@@ -58,31 +58,23 @@ Todos los endpoints operan bajo un **único perfil uniforme de jugador**, sin ru
   - Consulta con respaldo en Qdrant/MongoDB: invoca a Ollama con el contexto validado, prohibiendo rellenar vacíos y garantizando citas (`decision="llm_generated"`, `llm_invoked=true`).
 - **Error Responses**: `422 Unprocessable Entity` si `session_key` es inválido o `query` está vacía.
 
-### `POST /agent/context`
-- **Propósito**: Exponer la recuperación validada de Qdrant/MongoDB y la evaluación de guardrails para consumidores directos de Ollama como `discord-bot` (Modo B de FR-001).
-- **Request Body** (`AgentQueryRequest`): `{ "session_key": "...", "query": "..." }`
-- **Response `200 OK`** (`GuardedContextResponse`):
-  ```json
-  {
-    "session_key": "discord:thread:smoke-1",
-    "intent": "rules_query",
-    "decision": "ready_for_ollama",
-    "allow_llm": true,
-    "cutoff_message": null,
-    "system_prompt": "...",
-    "user_prompt": "[CONTEXTO DEL MANUAL]\n...",
-    "sources": ["guia_combate.md :: 1. Iniciativa"],
-    "max_score": 0.032,
-    "persistence_available": true,
-    "character_sheet": null,
-    "next_suggested_step": null
-  }
-  ```
-- Cuando `allow_llm` es `false` (`out_of_domain_cutoff`, `no_data_cutoff` o `sheet_action`), el consumidor **no debe invocar a Ollama** y debe devolver `cutoff_message` directamente.
+### `POST /agent/context` *(Legado / Diagnóstico Interno)*
+- **Propósito**: Mantenido únicamente para diagnóstico interno o compatibilidad de pruebas; en Constitución v4.0.0, `discord-bot` DEBE invocar `POST /agent/query` y los endpoints de gestión en lugar de llamar directamente a Ollama.
 
 ### `GET /agent/sessions/{session_key}/character`
 - **Propósito**: Recuperar la ficha activa 1:1 y el siguiente paso sugerido desde MongoDB (solo lectura, sin LLM).
 - **Responses**: `200 OK` (`CharacterSheetResponse`), `404 Not Found` (sin ficha activa), `503 Service Unavailable` (MongoDB no disponible), `422 Unprocessable Entity` (`session_key` inválido).
+
+### `POST /agent/sessions/{session_key}/history/search`
+- **Propósito**: Búsqueda bajo demanda sobre el historial conversacional persistido en MongoDB (`HistorySearchTool`), filtrada estrictamente por `session_key` (y `owner_user_id` cuando aplica) para recuperar turnos anteriores en ventanas de ~8k sin contaminar otras sesiones.
+- **Request Body**: `{ "query": "<término o tema>", "limit": 5 }`
+- **Responses**: `200 OK` (`HistorySearchResponse`), `422 Unprocessable Entity`.
+
+### `POST /agent/campaigns` y `GET /agent/campaigns`
+- **Propósito**: Crear, listar y actualizar campañas en MongoDB (`campaigns`), exigiendo `owner_user_id` y `session_key` (`discord:thread:<id>`) y rechazando con `403 Forbidden` cualquier acceso de terceros.
+
+### `POST /agent/notes` y `GET /agent/notes`
+- **Propósito**: Guardar, listar y buscar notas/información de partida en MongoDB (`saved_notes`), aisladas por `owner_user_id` y `session_key` (`discord:thread:<id>`), rechazando con `403 Forbidden` cualquier acceso de terceros.
 
 ---
 

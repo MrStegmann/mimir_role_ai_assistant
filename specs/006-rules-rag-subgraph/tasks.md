@@ -304,3 +304,11 @@ Setup + Foundational juntos; luego **A:US1, B:US2, C:US4, D:US3**; integrar sin 
 
 - [X] T084 `agent/src/dmai_agent/config.py` preserve threshold precedence `RULES_RAG_SCORE_THRESHOLD` > `RAG_SCORE_THRESHOLD` > `0.48`: `RULES_RAG_SCORE_THRESHOLD=0.48` effective default; `RULES_RAG_SCORE_THRESHOLD` explicitly undefined/empty uses `RAG_SCORE_THRESHOLD`; do not let legacy `rag_score_threshold=0.015` shadow rules_rag default when `RAG_SCORE_THRESHOLD` is not explicitly set; explicitly empty `RAG_SCORE_THRESHOLD` falls back to `0.48`; keep range `0..1`, legacy `rag_score_threshold` unchanged, and add unset/empty/explicit tests per T081/FR-009/plan Conflictos #2 (partial)
 
+---
+
+## Phase 11: Reconciliación v4.0.0 — Reducción de Latencia (~8k), Tono Natural y Formato Determinista de Hechizos
+
+- [ ] T085 Optimizar `agent/src/dmai_agent/graph/rules_rag/query_rewriting.py` y `subgraph.py` para omitir la llamada LLM de reescritura cuando la consulta es autocontenida sin referencias implícitas, reduciendo latencia en modelos locales (~8k) (FR-021)
+- [ ] T086 [P] Actualizar `agent/src/dmai_agent/graph/rules_rag/prompts.py` y `generation.py` para permitir tono natural, cercano y colaborativo en español con temperatura baja controlada (`> 0.0`) y explicación explícita de qué consta y qué falta en la evidencia (FR-018)
+- [ ] T087 [P] Integrar el formateador Markdown determinista para **1 único hechizo** vs. **lista/tabla resumida** en `agent/src/dmai_agent/graph/rules_rag/generation.py` (y pruebas unitarias en `agent/tests/unit/test_rules_rag_subgraph.py`) (FR-021)
+

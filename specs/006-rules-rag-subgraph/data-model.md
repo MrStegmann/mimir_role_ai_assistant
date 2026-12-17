@@ -1,6 +1,6 @@
 # Data Model: Flujo de Consultas al Manual — El Gran Libro de las Cosas (Subgrafo RAG de Reglas y Lore)
 
-**Feature**: `006-rules-rag-subgraph` | **Date**: 2026-12-04 | **Constitución**: v2.0.0
+**Feature**: `006-rules-rag-subgraph` | **Date**: 2026-12-17 | **Constitución**: v4.0.0
 
 Todos los contratos son **Pydantic v2** (`extra="forbid"`, `model_config=ConfigDict(...)`); configuración tipada con `pydantic-settings`. **Cero datos sensibles** (Principio V): no se guardan URIs con credenciales/hosts privados, API keys, tokens Discord/HF, secretos JWT, contraseñas, hashes ni identificadores reales de servidor/roles/canales. Idioma español. Este documento referencia `research.md` y `contracts/rules-rag-contracts.md`.
 
@@ -26,7 +26,7 @@ Estado **fresco por invocación**, **aislado por `session_key`**, sin estado glo
 | `fidelity` | `FidelityVerdict` | salida `fidelity_verify` (FR-014) |
 | `unsupported_claims` | `list[UnsupportedClaim]` | del veredicto; instrucción de corrección en reintento (FR-016) |
 | `decision` | `RulesRAGDecision` | ver §6; mapeo FR-003/017/020 |
-| `response` | `str` | texto final; mensajes fijos exactos; `<1800` ideal (no truncar reglas; SC-006); **sin secretos**; sin historial embebido |
+| `response` | `str` | texto final; tono natural en español o plantilla Markdown determinista de hechizo (FR-021); `<1800` ideal (no truncar reglas; SC-006); **sin secretos**; sin historial embebido |
 | `sources` | `list[str]` | `fuente` únicos (`payload.fuente`, orden de ranking); informativo; **no exigir cita visible**; `AgentQueryResponse.sources` |
 | `max_score` | `float \| None` | máx `score`; `None` si sin resultados |
 | `llm_invoked` | `bool` | `false` en cortes sin inferencia (dominio/umbral); `true` si se usó inferencia |

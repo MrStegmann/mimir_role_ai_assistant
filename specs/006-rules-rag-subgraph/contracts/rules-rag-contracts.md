@@ -1,6 +1,6 @@
 # Contracts: Flujo de Consultas al Manual — El Gran Libro de las Cosas (Subgrafo `rules_rag`)
 
-**Feature**: `006-rules-rag-subgraph` | **Date**: 2026-12-04 | **Constitución**: v2.0.0 | **Pydantic v2**
+**Feature**: `006-rules-rag-subgraph` | **Date**: 2026-12-17 | **Constitución**: v4.0.0 | **Pydantic v2**
 
 Subgrafo LangGraph **interno**; **no añade endpoints HTTP externos**. El contrato HTTP externo se **conserva**. Contratos tipados `Pydantic v2` (`extra="forbid"`, validación estricta, `model_dump`), config `pydantic-settings`. **Cero datos sensibles** (Principio V): ninguna URI con credenciales/host privado, API key, token Discord/HF, secreto JWT, contraseña, hash real ni identificador real de servidor/rol/canal en contratos, `specs/`, logs ni artefactos. Idioma español. 
 
@@ -46,7 +46,7 @@ Subgrafo LangGraph **interno**; **no añade endpoints HTTP externos**. El contra
 
 ---
 
-## B. Mensajes deterministas exactos (español; sin secretos; sin revelar instrucciones internas)
+## B. Mensajes deterministas y Formato de Hechizos (español; sin secretos; sin revelar instrucciones internas)
 
 ```python
 # OUT_OF_DOMAIN_MESSAGE (FR-003) — EXACTO
@@ -55,10 +55,10 @@ Subgrafo LangGraph **interno**; **no añade endpoints HTTP externos**. El contra
 # INSUFFICIENT_EVIDENCE_MESSAGE (FR-010/FR-017) — EXACTO
 "No he encontrado información suficiente y verificada en **El Gran Libro de las Cosas** para responder con seguridad a esa consulta."
 
-# TEMPORARY_UNAVAILABLE_MESSAGE (FR-020) — determinista, DISTINTO de insuficiente (texto elegido en diseño)
+# TEMPORARY_UNAVAILABLE_MESSAGE (FR-020) — determinista, DISTINTO de insuficiente
 "El servicio no está disponible temporalmente. Por favor, inténtalo de nuevo más tarde."
 ```
-- `NO_DATA_MESSAGE`/`OUT_OF_DOMAIN_MESSAGE` legacy (`prefilter.py`) permanecen para el grafo plano; el subgrafo usa las constantes anteriores. 
+- Cuando la consulta resuelva **1 único hechizo**, la salida DEBE cumplir exactamente la plantilla Markdown determinista especificada en `002-rag-agent-guardrails` (FR-020) y `006-rules-rag-subgraph` (FR-021), indicando campos ausentes sin inventar. Cuando devuelva **varios hechizos**, se entrega lista/tabla resumida determinista con opción de pedir el detalle completo. 
 
 ---
 

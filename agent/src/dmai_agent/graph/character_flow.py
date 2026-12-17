@@ -7,7 +7,11 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from dmai_agent.persistence.schemas import CharacterSheet, compute_next_suggested_step
+from dmai_agent.persistence.schemas import (
+    CHARACTER_NODE_ORDER,
+    CharacterSheet,
+    compute_next_suggested_step,
+)
 
 
 def _norm(text: str) -> str:
@@ -88,6 +92,33 @@ class CharacterTurnResolution:
     applied_changes: list[str] = field(default_factory=list)
     direct_response: str | None = None
     consultation_notes: list[str] = field(default_factory=list)
+    current_node: str = "raza_linaje"
+
+
+def get_active_character_node(sheet: CharacterSheet | None) -> str:
+    """Return the first incomplete node in CHARACTER_NODE_ORDER for guided node-based creation."""
+    if sheet is None or not sheet.raza_linaje:
+        return CHARACTER_NODE_ORDER[0]
+    if not sheet.atributos:
+        return CHARACTER_NODE_ORDER[1]
+    if not sheet.talentos:
+        return CHARACTER_NODE_ORDER[2]
+    if not sheet.rasgos_positivos:
+        return CHARACTER_NODE_ORDER[3]
+    if not sheet.rasgos_negativos:
+        return CHARACTER_NODE_ORDER[4]
+    if not sheet.profesion:
+        return CHARACTER_NODE_ORDER[5]
+    if not sheet.hechizos:
+        return CHARACTER_NODE_ORDER[6]
+    if not sheet.aptitudes_heroicas:
+        return CHARACTER_NODE_ORDER[7]
+    return CHARACTER_NODE_ORDER[8]
+
+
+def advance_character_node(sheet: CharacterSheet | None) -> tuple[str, str]:
+    """Return (active_node, next_suggested_step) for node-based character workflow."""
+    return get_active_character_node(sheet), compute_next_suggested_step(sheet)
 
 
 def format_character_sheet_summary(sheet: CharacterSheet) -> str:
@@ -438,4 +469,5 @@ def resolve_character_turn(
         applied_changes=changes,
         direct_response=None,
         consultation_notes=notes,
+        current_node=get_active_character_node(updated_sheet),
     )

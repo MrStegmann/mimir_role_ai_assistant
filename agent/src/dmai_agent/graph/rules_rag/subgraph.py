@@ -28,8 +28,10 @@ from dmai_agent.graph.rules_rag.schemas import (
     MAX_CLEAN_TURN_CHARS,
     MAX_STATE_QUERY_CHARS,
     CleanTurn,
+    FidelityVerdict,
     RulesRAGResult,
 )
+from dmai_agent.graph.spell_formatter import try_format_spell_response
 from dmai_agent.graph.rules_rag.state import RulesRAGState
 from dmai_agent.llm.ollama_client import DeterministicLLMClient
 from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN
@@ -239,17 +241,38 @@ class RulesRAGSubgraph:
         bundle = state.get("evidence")
         items = list(bundle.items) if bundle is not None else []
         attempts = int(state.get("attempts", 0)) + 1
+        query = state.get("query", "")
+        deterministic_spell = try_format_spell_response(query, items)
+        if deterministic_spell is not None:
+            return {
+                "draft": deterministic_spell,
+                "attempts": attempts,
+                "llm_invoked": False,
+                "deterministic_spell_formatted": True,
+            }
         draft = await generate_draft(
             self.llm_client,
-            state.get("query", ""),
+            query,
             items,
             inference_gate=self.inference_gate,
             timeout_seconds=self.generation_timeout_seconds,
             max_answer_chars=self.max_answer_chars,
         )
-        return {"draft": draft, "attempts": attempts, "llm_invoked": True}
+        return {
+            "draft": draft,
+            "attempts": attempts,
+            "llm_invoked": True,
+            "deterministic_spell_formatted": False,
+        }
 
     async def _node_fidelity_verify(self, state: RulesRAGState) -> dict[str, Any]:
+        if state.get("deterministic_spell_formatted"):
+            verdict = FidelityVerdict(
+                supported=True,
+                unsupported_claims=[],
+                notes="Deterministic spell formatter",
+            )
+            return {"fidelity": verdict, "unsupported_claims": []}
         bundle = state.get("evidence")
         items = list(bundle.items) if bundle is not None else []
         verdict = await verify_fidelity(

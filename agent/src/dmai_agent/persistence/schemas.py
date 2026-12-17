@@ -177,3 +177,92 @@ def compute_next_suggested_step(sheet: CharacterSheet | None) -> str:
         "Ficha completa: todos los campos principales están registrados. Puedes consultar o modificar cualquier campo en "
         "cualquier momento usando formato `clave: valor` o lenguaje natural (ej. `cambiar profesion: Alquimia`)."
     )
+
+
+CHARACTER_NODE_ORDER: tuple[str, ...] = (
+    "raza_linaje",
+    "atributos",
+    "talentos",
+    "rasgos_positivos",
+    "rasgos_negativos",
+    "profesion",
+    "hechizos",
+    "aptitudes_heroicas",
+    "resumen",
+)
+
+
+class SessionSummary(BaseModel):
+    """Persisted compact summary and active topic for ~8k context management."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str
+    active_topic: str | None = None
+    summary_text: str = ""
+    summarized_turn_count: int = Field(default=0, ge=0)
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("session_key", mode="before")
+    @classmethod
+    def _validate_session_key(cls, value: object) -> str:
+        if not isinstance(value, str) or not SESSION_KEY_PATTERN.match(value.strip()):
+            raise ValueError("session_key inválido en SessionSummary.")
+        return value.strip()
+
+
+class HistorySearchResult(BaseModel):
+    """Isolated on-demand search results over a session's conversation history."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str
+    query: str
+    matches: list[ConversationTurn] = Field(default_factory=list)
+    total_searched: int = Field(default=0, ge=0)
+
+
+class Campaign(BaseModel):
+    """Persistent RPG campaign isolated by owner_user_id and linked private thread session_key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    campaign_id: str = Field(default_factory=lambda: str(uuid4()))
+    owner_user_id: str = Field(..., min_length=1, max_length=64)
+    session_key: str
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    status: Literal["active", "paused", "archived"] = "active"
+    character_ids: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("session_key", mode="before")
+    @classmethod
+    def _validate_session_key(cls, value: object) -> str:
+        if not isinstance(value, str) or not SESSION_KEY_PATTERN.match(value.strip()):
+            raise ValueError("session_key inválido en Campaign.")
+        return value.strip()
+
+
+class SavedNote(BaseModel):
+    """Persistent player note isolated by owner_user_id and session_key."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: str = Field(default_factory=lambda: str(uuid4()))
+    owner_user_id: str = Field(..., min_length=1, max_length=64)
+    session_key: str
+    campaign_id: str | None = None
+    title: str = Field(..., min_length=1, max_length=120)
+    content: str = Field(..., min_length=1, max_length=4000)
+    tags: list[str] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("session_key", mode="before")
+    @classmethod
+    def _validate_session_key(cls, value: object) -> str:
+        if not isinstance(value, str) or not SESSION_KEY_PATTERN.match(value.strip()):
+            raise ValueError("session_key inválido en SavedNote.")
+        return value.strip()

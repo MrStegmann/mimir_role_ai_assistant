@@ -14,9 +14,13 @@ from pymongo.errors import PyMongoError
 from dmai_agent.concurrency.write_serializer import WriteSerializer
 from dmai_agent.persistence.schemas import (
     SESSION_KEY_PATTERN,
+    Campaign,
     CharacterSession,
     CharacterSheet,
     ConversationTurn,
+    HistorySearchResult,
+    SavedNote,
+    SessionSummary,
     derive_channel_type,
 )
 
@@ -27,7 +31,16 @@ class MongoPersistenceService:
     Strictly isolates session reads/writes by session_key and explicitly excludes 'users' and foreign sessions.
     """
 
-    ALLOWED_COLLECTIONS = frozenset({"character_sessions", "characters", "documents"})
+    ALLOWED_COLLECTIONS = frozenset(
+        {
+            "character_sessions",
+            "characters",
+            "documents",
+            "session_summaries",
+            "campaigns",
+            "saved_notes",
+        }
+    )
     EXCLUDED_COLLECTIONS = frozenset({"users"})
 
     def __init__(
@@ -53,6 +66,9 @@ class MongoPersistenceService:
         self.sessions_col = self._db["character_sessions"]
         self.characters_col = self._db["characters"]
         self.documents_col = self._db["documents"]
+        self.summaries_col = self._db["session_summaries"]
+        self.campaigns_col = self._db["campaigns"]
+        self.notes_col = self._db["saved_notes"]
         self._indexes_ensured = False
 
     @staticmethod
@@ -280,6 +296,168 @@ class MongoPersistenceService:
         except PyMongoError as exc:
             logger.warning(f"Error de MongoDB en archive_and_reset_character ({session_key}): {exc}")
             return None
+
+    async def get_session_summary(self, session_key: str) -> SessionSummary | None:
+        """Retrieve persisted ~8k context summary for a single isolated session_key."""
+        validated = self._validate_session_key(session_key)
+        try:
+            doc = await self.summaries_col.find_one({"session_key": validated})
+            if not doc:
+                return None
+            clean = {k: v for k, v in doc.items() if k != "_id"}
+            return SessionSummary.model_validate(clean)
+        except PyMongoError as exc:
+            logger.warning(f"Error de MongoDB en get_session_summary ({validated}): {exc}")
+            return None
+
+    async def upsert_session_summary(
+        self,
+        session_key: str,
+        *,
+        summary_text: str,
+        active_topic: str | None = None,
+        summarized_turn_count: int = 0,
+    ) -> SessionSummary | None:
+        """Persist or update the compact summary for ~8k context management."""
+        validated = self._validate_session_key(session_key)
+        summary = SessionSummary(
+            session_key=validated,
+            active_topic=active_topic,
+            summary_text=summary_text.strip(),
+            summarized_turn_count=max(0, summarized_turn_count),
+            updated_at=datetime.now(timezone.utc),
+        )
+        try:
+            async with self.write_serializer.write():
+                await self.summaries_col.update_one(
+                    {"session_key": validated},
+                    {"$set": summary.model_dump(mode="python")},
+                    upsert=True,
+                )
+            return summary
+        except PyMongoError as exc:
+            logger.warning(f"Error de MongoDB en upsert_session_summary ({validated}): {exc}")
+            return None
+
+    async def search_session_history(
+        self,
+        session_key: str,
+        query: str,
+        *,
+        limit: int = 5,
+    ) -> HistorySearchResult:
+        """Search conversation turns strictly within the caller's session_key."""
+        validated = self._validate_session_key(session_key)
+        cleaned_query = (query or "").strip().lower()
+        tokens = [t for t in cleaned_query.split() if len(t) >= 2]
+        try:
+            doc = await self.sessions_col.find_one({"session_key": validated})
+            if not doc:
+                return HistorySearchResult(session_key=validated, query=query, matches=[], total_searched=0)
+            clean = {k: v for k, v in doc.items() if k != "_id"}
+            session = CharacterSession.model_validate(clean)
+            turns = list(session.recent_messages)
+            if not tokens:
+                matched = turns[-max(1, min(limit, 20)) :]
+            else:
+                scored: list[tuple[int, int, ConversationTurn]] = []
+                for idx, turn in enumerate(turns):
+                    low = turn.content.lower()
+                    hits = sum(1 for tok in tokens if tok in low)
+                    if hits > 0:
+                        scored.append((hits, idx, turn))
+                scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                matched = [item[2] for item in scored[: max(1, min(limit, 20))]]
+            return HistorySearchResult(
+                session_key=validated,
+                query=query,
+                matches=matched,
+                total_searched=len(turns),
+            )
+        except PyMongoError as exc:
+            logger.warning(f"Error de MongoDB en search_session_history ({validated}): {exc}")
+            return HistorySearchResult(session_key=validated, query=query, matches=[], total_searched=0)
+
+    async def create_campaign(self, campaign: Campaign) -> Campaign:
+        """Persist a new campaign strictly owned by owner_user_id."""
+        self._validate_session_key(campaign.session_key)
+        async with self.write_serializer.write():
+            await self.campaigns_col.insert_one(campaign.model_dump(mode="python"))
+        return campaign
+
+    async def list_campaigns(
+        self,
+        *,
+        owner_user_id: str,
+        session_key: str | None = None,
+    ) -> list[Campaign]:
+        """List campaigns belonging exclusively to owner_user_id (and optional session_key)."""
+        filt: dict[str, Any] = {"owner_user_id": owner_user_id.strip()}
+        if session_key is not None:
+            filt["session_key"] = self._validate_session_key(session_key)
+        cursor = self.campaigns_col.find(filt).sort("updated_at", -1)
+        docs = await cursor.to_list(length=50)
+        return [Campaign.model_validate({k: v for k, v in d.items() if k != "_id"}) for d in docs]
+
+    async def update_campaign(
+        self,
+        campaign_id: str,
+        *,
+        owner_user_id: str,
+        title: str | None = None,
+        description: str | None = None,
+        status: str | None = None,
+    ) -> Campaign | None:
+        """Update a campaign only if owned by owner_user_id; raises PermissionError on foreign access."""
+        existing = await self.campaigns_col.find_one({"campaign_id": campaign_id})
+        if not existing:
+            return None
+        current = Campaign.model_validate({k: v for k, v in existing.items() if k != "_id"})
+        if current.owner_user_id != owner_user_id.strip():
+            raise PermissionError("Acceso denegado: la campaña pertenece a otro usuario.")
+        updates: dict[str, Any] = {"updated_at": datetime.now(timezone.utc)}
+        if title is not None:
+            updates["title"] = title.strip()
+        if description is not None:
+            updates["description"] = description.strip()
+        if status is not None:
+            updates["status"] = status
+        async with self.write_serializer.write():
+            await self.campaigns_col.update_one({"campaign_id": campaign_id}, {"$set": updates})
+        updated = await self.campaigns_col.find_one({"campaign_id": campaign_id})
+        return Campaign.model_validate({k: v for k, v in updated.items() if k != "_id"}) if updated else None
+
+    async def create_note(self, note: SavedNote) -> SavedNote:
+        """Persist a new player note strictly owned by owner_user_id."""
+        self._validate_session_key(note.session_key)
+        async with self.write_serializer.write():
+            await self.notes_col.insert_one(note.model_dump(mode="python"))
+        return note
+
+    async def list_notes(
+        self,
+        *,
+        owner_user_id: str,
+        session_key: str | None = None,
+        query: str | None = None,
+    ) -> list[SavedNote]:
+        """List or search saved notes belonging exclusively to owner_user_id."""
+        filt: dict[str, Any] = {"owner_user_id": owner_user_id.strip()}
+        if session_key is not None:
+            filt["session_key"] = self._validate_session_key(session_key)
+        cursor = self.notes_col.find(filt).sort("updated_at", -1)
+        docs = await cursor.to_list(length=100)
+        notes = [SavedNote.model_validate({k: v for k, v in d.items() if k != "_id"}) for d in docs]
+        if query and query.strip():
+            q = query.strip().lower()
+            notes = [
+                n
+                for n in notes
+                if q in n.title.lower()
+                or q in n.content.lower()
+                or any(q in tag.lower() for tag in n.tags)
+            ]
+        return notes
 
     def close(self) -> None:
         """Close underlying motor client."""

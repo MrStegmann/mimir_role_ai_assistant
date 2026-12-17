@@ -108,7 +108,28 @@ class Settings(BaseSettings):
         ge=0.0,
         le=1.0,
         validation_alias=AliasChoices("OLLAMA_TEMPERATURE", "ollama_temperature"),
-        description="Temperatura de generacion para Ollama (0.0 a 1.0).",
+        description="Temperatura determinista por defecto para clasificacion y formato estructurado (0.0 a 1.0).",
+    )
+    ollama_conversational_temperature: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        validation_alias=AliasChoices("OLLAMA_CONVERSATIONAL_TEMPERATURE", "ollama_conversational_temperature"),
+        description="Temperatura baja controlada para redaccion conversacional natural en espanol.",
+    )
+    context_window_max_tokens: int = Field(
+        default=8192,
+        ge=1024,
+        le=131072,
+        validation_alias=AliasChoices("CONTEXT_WINDOW_MAX_TOKENS", "context_window_max_tokens"),
+        description="Presupuesto maximo de ventana de contexto (~8k por defecto).",
+    )
+    context_summary_trigger_turns: int = Field(
+        default=8,
+        ge=4,
+        le=100,
+        validation_alias=AliasChoices("CONTEXT_SUMMARY_TRIGGER_TURNS", "context_summary_trigger_turns"),
+        description="Numero de turnos a partir del cual se compacta un resumen de sesion en MongoDB.",
     )
     ollama_think: bool | None = Field(
         default=None,

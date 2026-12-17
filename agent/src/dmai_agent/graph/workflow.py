@@ -12,6 +12,8 @@ from loguru import logger
 
 from dmai_agent.concurrency.inference_gate import InferenceBusyError, InferenceGate
 from dmai_agent.graph.character_flow import format_character_sheet_summary, resolve_character_turn
+from dmai_agent.graph.spell_formatter import try_format_spell_response
+from dmai_agent.tools.history_search_tool import HistorySearchTool, should_search_history
 from dmai_agent.graph.prefilter import (
     NO_DATA_MESSAGE,
     OUT_OF_DOMAIN_MESSAGE,
@@ -616,9 +618,40 @@ class AgentWorkflow:
         dropped_docs_count = max(0, len(valid_docs) - len(prompt_docs))
         prompt_sources = extract_unique_sources(prompt_docs)
         effective_query = (state.get("rewritten_query") or query).strip()
+
+        if intent == "rules_query":
+            deterministic_spell = try_format_spell_response(effective_query, prompt_docs)
+            if deterministic_spell is not None:
+                return {
+                    "decision": "llm_generated",
+                    "response": deterministic_spell,
+                    "allow_llm": False,
+                    "llm_invoked": False,
+                    "sources": prompt_sources,
+                    "character_sheet": current_sheet,
+                    "pending_reset_confirmation": pending_reset,
+                    "next_suggested_step": (
+                        compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                    ),
+                }
+
+        recalled_history: list[ConversationTurn] | None = None
+        if (
+            self.persistence is not None
+            and should_search_history(query)
+            and hasattr(self.persistence, "search_session_history")
+        ):
+            search_res = await HistorySearchTool(self.persistence).search(
+                session_key=session_key,
+                query=query,
+                limit=3,
+            )
+            recalled_history = search_res.matches or None
+
         user_prompt = build_user_context_prompt(
             query=effective_query,
             valid_docs=prompt_docs,
+            history=recalled_history,
             character_sheet=current_sheet if intent == "character_creation" else None,
             sheet_updates_summary=sheet_updates_summary,
             sheet_consultation_notes=sheet_consultation_notes if intent == "character_creation" else None,

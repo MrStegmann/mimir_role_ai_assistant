@@ -301,7 +301,9 @@ async def test_rules_rag_subgraph_answers_csv_query_even_when_qdrant_returns_emp
     )
 
     assert result["decision"] == "llm_generated"
-    assert "5 de Maná" in result["response"]
+    assert "### Bola de fuego" in result["response"]
+    assert "| Coste (Maná) |" in result["response"]
+    assert "| No especificado en el manual | 5 | 2 |" in result["response"]
     assert result["sources"] == ["arcane_spells.csv :: Fila 2 (Bola de fuego)"]
     assert result["max_score"] == 1.0
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -29,6 +29,14 @@ class ThreadSessionRecord(BaseModel):
     guild_id: int = Field(..., gt=0, description="ID del servidor (GUILD_ID).")
     channel_id: int = Field(..., gt=0, description="ID del canal especializado padre (SPECIALIZED_CHANNEL_ID).")
     session_key: str = Field(..., description="Clave normalizada discord:thread:<thread_id>.")
+    thread_purpose: Literal["assistant", "character", "campaign", "notes"] = Field(
+        default="assistant",
+        description="Propósito del hilo privado exclusivo del creador.",
+    )
+    linked_entity_id: str | None = Field(
+        default=None,
+        description="ID opcional de ficha, campaña o nota vinculada.",
+    )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
         description="Marca temporal UTC de creación del hilo.",
@@ -111,6 +119,8 @@ class ThreadSessionStore:
         owner_user_id: int,
         guild_id: int,
         channel_id: int,
+        thread_purpose: Literal["assistant", "character", "campaign", "notes"] = "assistant",
+        linked_entity_id: str | None = None,
     ) -> ThreadSessionRecord:
         """Create, persist in MongoDB, and cache a new ThreadSessionRecord."""
         now = datetime.now(timezone.utc)
@@ -120,6 +130,8 @@ class ThreadSessionStore:
             guild_id=guild_id,
             channel_id=channel_id,
             session_key=f"discord:thread:{thread_id}",
+            thread_purpose=thread_purpose,
+            linked_entity_id=linked_entity_id,
             created_at=now,
             last_activity_at=now,
         )

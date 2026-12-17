@@ -46,15 +46,26 @@ class DiscordBotSettings(BaseSettings):
         ),
         description="ID del canal padre especializado para /asistente.",
     )
-    OLLAMA_BASE_URL: str = Field(
+    AGENT_API_URL: str = Field(
         ...,
-        validation_alias=AliasChoices("OLLAMA_BASE_URL", "ollama_base_url"),
-        description="URL base HTTP/HTTPS de la instancia local de Ollama (obligatoria en .env).",
+        validation_alias=AliasChoices("AGENT_API_URL", "agent_api_url", "RAG_CONTEXT_API_URL"),
+        description="URL base HTTP/HTTPS del servicio api-agent (obligatoria en .env).",
     )
-    OLLAMA_MODEL: str = Field(
-        ...,
+    AGENT_API_TIMEOUT_SECONDS: float = Field(
+        default=120.0,
+        gt=0.0,
+        validation_alias=AliasChoices("AGENT_API_TIMEOUT_SECONDS", "agent_api_timeout_seconds"),
+        description="Timeout HTTP por consulta hacia api-agent (> 0.0).",
+    )
+    OLLAMA_BASE_URL: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OLLAMA_BASE_URL", "ollama_base_url"),
+        description="Opcional/legado en discord-bot (la inferencia reside en api-agent).",
+    )
+    OLLAMA_MODEL: str | None = Field(
+        default=None,
         validation_alias=AliasChoices("OLLAMA_MODEL", "ollama_model"),
-        description="Nombre exacto del modelo en Ollama (obligatorio en .env).",
+        description="Opcional/legado en discord-bot (la inferencia reside en api-agent).",
     )
     OLLAMA_TIMEOUT_SECONDS: float = Field(
         default=120.0,
@@ -141,14 +152,27 @@ class DiscordBotSettings(BaseSettings):
             raise ValueError("DISCORD_TOKEN no puede estar vacío.")
         return value
 
-    @field_validator("OLLAMA_BASE_URL")
+    @field_validator("AGENT_API_URL")
     @classmethod
-    def _validate_ollama_base_url(cls, value: str) -> str:
+    def _validate_agent_api_url(cls, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("OLLAMA_BASE_URL es obligatorio y no puede estar vacío.")
+            raise ValueError("AGENT_API_URL es obligatorio y no puede estar vacío.")
         if any(ch.isspace() for ch in cleaned):
-            raise ValueError("OLLAMA_BASE_URL no puede contener espacios internos.")
+            raise ValueError("AGENT_API_URL no puede contener espacios internos.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "AGENT_API_URL debe ser una URL válida con esquema http:// o https:// y host."
+            )
+        return cleaned.rstrip("/")
+
+    @field_validator("OLLAMA_BASE_URL", mode="before")
+    @classmethod
+    def _validate_ollama_base_url(cls, value: object) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        cleaned = str(value).strip()
         parsed = urlparse(cleaned)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(
@@ -156,13 +180,12 @@ class DiscordBotSettings(BaseSettings):
             )
         return cleaned.rstrip("/")
 
-    @field_validator("OLLAMA_MODEL")
+    @field_validator("OLLAMA_MODEL", mode="before")
     @classmethod
-    def _validate_ollama_model(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("OLLAMA_MODEL es obligatorio y no puede estar vacío.")
-        return cleaned
+    def _validate_ollama_model(cls, value: object) -> str | None:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return str(value).strip()
 
     @field_validator("OLLAMA_THINK", mode="before")
     @classmethod
@@ -215,11 +238,19 @@ class DiscordBotSettings(BaseSettings):
         return self.SPECIALIZED_CHANNEL_ID
 
     @property
-    def ollama_base_url(self) -> str:
+    def agent_api_url(self) -> str:
+        return self.AGENT_API_URL
+
+    @property
+    def agent_api_timeout_seconds(self) -> float:
+        return self.AGENT_API_TIMEOUT_SECONDS
+
+    @property
+    def ollama_base_url(self) -> str | None:
         return self.OLLAMA_BASE_URL
 
     @property
-    def ollama_model(self) -> str:
+    def ollama_model(self) -> str | None:
         return self.OLLAMA_MODEL
 
     @property

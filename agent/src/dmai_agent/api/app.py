@@ -19,11 +19,15 @@ from dmai_agent.api.admin_documents import router as admin_documents_router
 from dmai_agent.api.schemas import (
     AgentQueryRequest,
     AgentQueryResponse,
+    CampaignCreateRequest,
+    CampaignUpdateRequest,
     CharacterSheetResponse,
     GuardedContextRequest,
     GuardedContextResponse,
     HealthResponse,
+    HistorySearchRequest,
     LivenessResponse,
+    SavedNoteCreateRequest,
 )
 from dmai_agent.concurrency.inference_gate import InferenceGate
 from dmai_agent.concurrency.write_serializer import WriteSerializer
@@ -36,7 +40,14 @@ from dmai_agent.observability.logging_setup import configure_logging
 from dmai_agent.persistence.admin_store import AdminStore
 from dmai_agent.persistence.csv_catalog_store import CsvCatalogStore
 from dmai_agent.persistence.mongo_store import MongoPersistenceService
-from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, ConversationTurn, compute_next_suggested_step
+from dmai_agent.persistence.schemas import (
+    SESSION_KEY_PATTERN,
+    Campaign,
+    ConversationTurn,
+    HistorySearchResult,
+    SavedNote,
+    compute_next_suggested_step,
+)
 from dmai_agent.rag.document_registry import DocumentRegistry
 from dmai_agent.rag.embeddings import BgeM3EmbeddingProvider
 from dmai_agent.rag.qdrant_store import QdrantCorpusStore, build_qdrant_client
@@ -465,6 +476,111 @@ def create_app(
             character_sheet=sheet,
             next_suggested_step=compute_next_suggested_step(sheet),
             persistence_available=persistence_ok,
+        )
+
+    @application.post(
+        "/agent/sessions/{session_key}/history/search",
+        response_model=HistorySearchResult,
+    )
+    async def search_session_history(
+        session_key: str,
+        payload: HistorySearchRequest,
+        request: Request,
+    ) -> HistorySearchResult:
+        """Isolated on-demand search over a single session's conversation history."""
+        cleaned_key = session_key.strip()
+        if not SESSION_KEY_PATTERN.match(cleaned_key):
+            raise HTTPException(
+                status_code=422,
+                detail="session_key inválido. Use discord:thread:<id>, discord:dm:<id> o admin:<session_id>.",
+            )
+        runtime: AgentRuntime = request.app.state.runtime
+        return await runtime.persistence.search_session_history(
+            session_key=cleaned_key,
+            query=payload.query,
+            limit=payload.limit,
+        )
+
+    @application.post("/agent/campaigns", response_model=Campaign)
+    async def create_campaign(
+        payload: CampaignCreateRequest,
+        request: Request,
+    ) -> Campaign:
+        """Create a campaign isolated by owner_user_id and private thread session_key."""
+        runtime: AgentRuntime = request.app.state.runtime
+        campaign = Campaign(
+            owner_user_id=payload.owner_user_id,
+            session_key=payload.session_key,
+            title=payload.title,
+            description=payload.description,
+        )
+        return await runtime.persistence.create_campaign(campaign)
+
+    @application.get("/agent/campaigns", response_model=list[Campaign])
+    async def list_campaigns(
+        owner_user_id: str,
+        request: Request,
+        session_key: str | None = None,
+    ) -> list[Campaign]:
+        """List campaigns belonging exclusively to owner_user_id."""
+        runtime: AgentRuntime = request.app.state.runtime
+        return await runtime.persistence.list_campaigns(
+            owner_user_id=owner_user_id,
+            session_key=session_key,
+        )
+
+    @application.patch("/agent/campaigns/{campaign_id}", response_model=Campaign)
+    async def update_campaign(
+        campaign_id: str,
+        payload: CampaignUpdateRequest,
+        request: Request,
+    ) -> Campaign:
+        """Update a campaign belonging exclusively to owner_user_id."""
+        runtime: AgentRuntime = request.app.state.runtime
+        try:
+            updated = await runtime.persistence.update_campaign(
+                campaign_id,
+                owner_user_id=payload.owner_user_id,
+                title=payload.title,
+                description=payload.description,
+                status=payload.status,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Campaña no encontrada.")
+        return updated
+
+    @application.post("/agent/notes", response_model=SavedNote)
+    async def create_note(
+        payload: SavedNoteCreateRequest,
+        request: Request,
+    ) -> SavedNote:
+        """Create a saved note isolated by owner_user_id and session_key."""
+        runtime: AgentRuntime = request.app.state.runtime
+        note = SavedNote(
+            owner_user_id=payload.owner_user_id,
+            session_key=payload.session_key,
+            campaign_id=payload.campaign_id,
+            title=payload.title,
+            content=payload.content,
+            tags=payload.tags,
+        )
+        return await runtime.persistence.create_note(note)
+
+    @application.get("/agent/notes", response_model=list[SavedNote])
+    async def list_notes(
+        owner_user_id: str,
+        request: Request,
+        session_key: str | None = None,
+        query: str | None = None,
+    ) -> list[SavedNote]:
+        """List or search saved notes belonging exclusively to owner_user_id."""
+        runtime: AgentRuntime = request.app.state.runtime
+        return await runtime.persistence.list_notes(
+            owner_user_id=owner_user_id,
+            session_key=session_key,
+            query=query,
         )
 
     return application

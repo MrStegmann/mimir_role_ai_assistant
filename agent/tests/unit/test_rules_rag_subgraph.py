@@ -463,4 +463,67 @@ async def test_subgraph_forces_deterministic_temperature_for_every_llm_step() ->
     assert result["decision"] == "llm_generated"
     assert llm.temperatures == [0.0, 0.25, 0.0]  # rewrite (0.0) + generate_draft (0.25) + fidelity (0.0)
     assert llm.thinks[0] is False  # rewrite uses think=False
+    assert llm.thinks[1] is False  # generate_draft uses think=False
     assert llm.thinks[2] is False  # fidelity uses think=False
+    assert llm.options_list[1] is not None and llm.options_list[1]["num_predict"] == 1024
+
+
+async def test_single_csv_spell_not_contaminated_by_qdrant_chunks() -> None:
+    from dmai_agent.rag.schemas import ChunkPayload, SearchResult
+
+    csv_spell = SearchResult(
+        chunk_id="mongodb_csv_arcane_spells:0",
+        text=(
+            "Bola de fuego | Nombre: Bola de fuego | Tipo: Arcano | "
+            "Tipo de hechizo: Hechizo | Utilidad: Ofensiva | Ranuras de hechizo: 2 | "
+            "Maná: 5 | Acciones: 2 | Ataque Oportunidad: True | Canalizable: False | "
+            "Turnos: 0 | Enfriamiento: 2 | Efecto: 4d6 Fuego | "
+            "Descripción: Lanzas una esfera explosiva."
+        ),
+        score=0.99,
+        payload=ChunkPayload(
+            doc_id="arcane_spells",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="Hechizo",
+            fuente="arcane_spells.csv :: Bola de fuego",
+        ),
+    )
+    qdrant_chunk = SearchResult(
+        chunk_id="qdrant_magia_0",
+        text="| Hechizo | Descripción: texto narrativo con | y : de Qdrant |",
+        score=0.82,
+        payload=ChunkPayload(
+            doc_id="manual_magia",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="general",
+            fuente="manual_magia.md :: Magia Arcana",
+        ),
+    )
+
+    class FakeCsvTool:
+        async def resolve_query_with_llm(self, *_args: object, **_kwargs: object) -> list[SearchResult]:
+            return [csv_spell]
+
+    responder = Responder(drafts=["no-llm-draft"], verdicts=[True])
+    llm = TemperatureAwareLLM(responder)
+    subgraph = build_rules_rag_subgraph(
+        llm_client=llm,
+        retriever=FakeHybridRetriever(results=[qdrant_chunk]),
+        csv_tool=FakeCsvTool(),  # type: ignore[arg-type]
+    )
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:single-spell",
+            "query": "Explícame el hechizo Bola de fuego con todos sus datos y reglas",
+        }
+    )
+
+    assert result["llm_invoked"] is False
+    assert result["evidence_count"] == 1
+    assert result["sources"] == ["arcane_spells.csv :: Bola de fuego"]
+    assert result["response"].startswith("### Bola de fuego\n")
+    assert "| Hechizo | Tipo | Categoría | Coste | Utilidad |" not in result["response"]
+    assert "No especificado en el manual" not in result["response"]

@@ -143,11 +143,12 @@ async def test_ingest_manual_directory_uses_mongodb_registry_and_indexes_md_txt_
     assert "viaje" in qdrant_doc_ids
     assert "arcane_spells" not in qdrant_doc_ids
 
-    # Verify CSV WAS uploaded to its own MongoDB collection matching the filename
-    csv_docs = fake_mongo_client["dmai_cli_db"]["arcane_spells"].docs
+    # Verify spell CSV WAS uploaded to the unified 'spells' MongoDB collection
+    csv_docs = fake_mongo_client["dmai_cli_db"]["spells"].docs
     assert len(csv_docs) == 1
     assert csv_docs[0]["Nombre"] == "Chispa arcana"
     assert csv_docs[0]["Efecto"] == "1d4 Arcano"
+    assert csv_docs[0]["Escuela"] == "Magia Arcana"
 
 
 def test_build_qdrant_client_passes_url_and_api_key(monkeypatch: pytest.MonkeyPatch) -> None:

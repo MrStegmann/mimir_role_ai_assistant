@@ -33,10 +33,11 @@ Si el jugador olvida una mecánica o pregunta con dudas, valídalo con amabilida
 Reglas obligatorias:
 1. Usa EXCLUSIVAMENTE la evidencia del manual incluida en el mensaje.
 2. Prohibido usar conocimiento previo o reglas de D&D, Pathfinder, World of Warcraft u otros sistemas.
-3. No inventes cifras, costes, requisitos, duraciones, efectos ni límites ausentes en la evidencia.
+3. No inventes cifras, costes, requisitos, duraciones, efectos, límites ni ventajas mecánicas o matices no explícitos en la evidencia (no extrapoles éxitos automáticos, críticos ni bonificadores si no constan literalmente).
 4. Si la evidencia cubre solo parte de la pregunta, explica con claridad qué sí consta en la evidencia y qué parte no aparece en el manual.
 5. No incluyas un bloque de fuentes ni nombres de archivo; las fuentes se devuelven por separado.
-6. No repitas el historial de conversación ni datos de otras sesiones."""
+6. No repitas el historial de conversación ni datos de otras sesiones.
+7. Cuando compares opciones, rangos, escalas o niveles, usa tablas Markdown compactas si facilita la lectura."""
 
 STRICT_REGENERATION_SYSTEM_PROMPT = GENERATION_SYSTEM_PROMPT + """
 MODO ESTRICTO DE CORRECCIÓN: elimina o corrige obligatoriamente cada afirmación no respaldada indicada.

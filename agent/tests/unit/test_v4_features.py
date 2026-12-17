@@ -64,7 +64,7 @@ def _make_spell_doc(
 
 
 def test_format_single_spell_exact_markdown_structure() -> None:
-    doc = _make_spell_doc("c1", "Descarga Necrótica Menor", omit_cooldown=True)
+    doc = _make_spell_doc("mongodb_csv_hechizos_de_nigromancia:1", "Descarga Necrótica Menor", omit_cooldown=True)
     md = try_format_spell_response("¿Cómo funciona Descarga Necrótica Menor?", [doc])
     assert md is not None
     assert md.startswith("### Descarga Necrótica Menor\n\n> **Tipo:** Nigromancia · **Categoría:** Truco · **Utilidad:** Ofensiva")
@@ -76,8 +76,8 @@ def test_format_single_spell_exact_markdown_structure() -> None:
 
 def test_format_spell_list_summary_table() -> None:
     docs = [
-        _make_spell_doc("c1", "Descarga Necrótica Menor"),
-        _make_spell_doc("c2", "Espora de Putrefacción", mana="2", turnos="2"),
+        _make_spell_doc("mongodb_csv_hechizos_de_nigromancia:1", "Descarga Necrótica Menor"),
+        _make_spell_doc("mongodb_csv_hechizos_de_nigromancia:2", "Espora de Putrefacción", mana="2", turnos="2"),
     ]
     md = try_format_spell_response("Lista hechizos de nigromancia", docs)
     assert md is not None
@@ -85,6 +85,42 @@ def test_format_spell_list_summary_table() -> None:
     assert "| Descarga Necrótica Menor | Nigromancia | Truco | 0 (Maná) | Ofensiva |" in md
     assert "| Espora de Putrefacción | Nigromancia | Truco | 2 (Maná) | Ofensiva |" in md
     assert "dime su nombre y te la muestro" in md
+
+
+def test_try_format_spell_response_ignores_qdrant_chunks() -> None:
+    qdrant_spell_like_chunk = SearchResult(
+        chunk_id="qdrant_chunk_1",
+        text="| Tabla de magia | Coste: variable | Nota: no es CSV |",
+        score=0.80,
+        payload=ChunkPayload(
+            doc_id="manual_magia",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="general",
+            fuente="manual_magia.md :: Magia",
+        ),
+    )
+    assert try_format_spell_response("Explícame Bola de fuego", [qdrant_spell_like_chunk]) is None
+
+    qdrant_csv_like_chunk = SearchResult(
+        chunk_id="6b29fc40-ca47-1067-b31d-00dd010662da",
+        text="Bola de fuego | Nombre: Bola de fuego | Tipo: Conjuración | Efecto: 1d8",
+        score=0.80,
+        payload=ChunkPayload(
+            doc_id="arcane_spells",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="Básico",
+            fuente="arcane_spells.csv :: Fila 4 (Bola de fuego)",
+        ),
+    )
+    assert try_format_spell_response("Explícame Bola de fuego", [qdrant_csv_like_chunk]) is None
+
+    csv_spell = _make_spell_doc("mongodb_csv_arcane_spells:0", "Bola de fuego")
+    md = try_format_spell_response("Explícame Bola de fuego", [csv_spell, qdrant_spell_like_chunk])
+    assert md is not None
+    assert md.startswith("### Bola de fuego\n")
+    assert "| Hechizo | Tipo | Categoría | Coste | Utilidad |" not in md
 
 
 def test_node_based_character_workflow_progression() -> None:

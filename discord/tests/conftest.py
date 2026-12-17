@@ -295,6 +295,8 @@ def test_env_vars() -> dict[str, Any]:
         "GUILD_ID": 111111111111111111,
         "PLAYER_ROLE_ID": 222222222222222222,
         "SPECIALIZED_CHANNEL_ID": 333333333333333333,
+        "AGENT_API_URL": "http://api-agent.test:8000",
+        "AGENT_API_TIMEOUT_SECONDS": 30.0,
         "OLLAMA_BASE_URL": "http://ollama.test:11434",
         "OLLAMA_MODEL": "test-ollama-model",
         "OLLAMA_TIMEOUT_SECONDS": 30.0,

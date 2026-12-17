@@ -11,10 +11,10 @@ from urllib.parse import urlparse
 from loguru import logger
 from motor.motor_asyncio import AsyncIOMotorClient
 
+from dmai_discord.agent_client import AgentClient
 from dmai_discord.bot import DMAIDiscordBot
 from dmai_discord.config import DiscordBotSettings, get_settings
 from dmai_discord.history_store import SessionHistoryStore
-from dmai_discord.ollama_client import OllamaClient
 from dmai_discord.session_queue import SessionQueueManager
 from dmai_discord.thread_store import ThreadSessionStore
 
@@ -82,16 +82,14 @@ def build_bot(settings: DiscordBotSettings | None = None) -> DMAIDiscordBot:
         db_name=cfg.mongodb_db,
         window_size=cfg.session_history_window,
     )
-    ollama_client = OllamaClient(
-        base_url=cfg.ollama_base_url,
-        model=cfg.ollama_model,
-        timeout_seconds=cfg.ollama_timeout_seconds,
-        think=cfg.ollama_think,
+    agent_client = AgentClient(
+        base_url=cfg.agent_api_url,
+        timeout_seconds=cfg.agent_api_timeout_seconds,
     )
     session_queue = SessionQueueManager()
     return DMAIDiscordBot(
         settings=cfg,
-        ollama_client=ollama_client,
+        agent_client=agent_client,
         thread_store=thread_store,
         history_store=history_store,
         session_queue=session_queue,
@@ -107,10 +105,7 @@ async def run_bot(settings: DiscordBotSettings | None = None) -> None:
     logger.info(
         f"Iniciando DMAI Discord Bot (GUILD_ID={cfg.guild_id}, "
         f"SPECIALIZED_CHANNEL_ID={cfg.specialized_channel_id}, "
-        f"OLLAMA_BASE_URL={_sanitize_url_for_log(cfg.ollama_base_url)}, "
-        f"OLLAMA_MODEL={cfg.ollama_model}, "
-        f"OLLAMA_THINK={cfg.ollama_think}, "
-        f"RAG_CONTEXT_API_URL={_sanitize_url_for_log(cfg.rag_context_api_url)}, "
+        f"AGENT_API_URL={_sanitize_url_for_log(cfg.agent_api_url)}, "
         f"SESSION_HISTORY_WINDOW={cfg.session_history_window})..."
     )
     try:
@@ -118,7 +113,8 @@ async def run_bot(settings: DiscordBotSettings | None = None) -> None:
             await bot.start(cfg.discord_token.get_secret_value())
     finally:
         logger.info("Cerrando recursos de DMAI Discord Bot...")
-        await bot.ollama_client.aclose()
+        if bot.agent_client is not None:
+            await bot.agent_client.aclose()
         bot.close_resources()
 
 

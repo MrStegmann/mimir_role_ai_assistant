@@ -12,7 +12,10 @@ from loguru import logger
 from qdrant_client import QdrantClient
 
 from dmai_agent.config import Settings, get_settings
-from dmai_agent.persistence.csv_catalog_store import CsvCatalogStore
+from dmai_agent.persistence.csv_catalog_store import (
+    DUPLICATE_SPELL_DOC_IDS,
+    CsvCatalogStore,
+)
 from dmai_agent.rag import configure_rag_logging
 from dmai_agent.rag.chunkers import (
     chunk_markdown_file,
@@ -61,9 +64,15 @@ async def ingest_csv_directory(
             [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() == ".csv"],
             key=lambda p: p.name.lower(),
         )
+        csv_doc_ids = {normalize_doc_id(p.name) for p in csv_files}
         records: list[DocumentRecord] = []
         for file_path in csv_files:
             doc_id = normalize_doc_id(file_path.name)
+            if doc_id in DUPLICATE_SPELL_DOC_IDS and "hechizos_de_elune" in csv_doc_ids:
+                logger.info(
+                    f"Omitiendo CSV duplicado '{file_path.name}' (cubierto por 'hechizos_de_elune.csv')."
+                )
+                continue
             try:
                 meta = await catalog_store.import_csv_file(file_path)
                 record = DocumentRecord(
@@ -170,9 +179,15 @@ async def ingest_manual_directory(
             records.append(record)
 
         # CSV files are intentionally excluded from Qdrant and uploaded to MongoDB collections.
+        csv_doc_ids = {normalize_doc_id(p.name) for p in csv_files}
         for file_path in csv_files:
             doc_id = normalize_doc_id(file_path.name)
             store.delete_by_doc_id(doc_id)
+            if doc_id in DUPLICATE_SPELL_DOC_IDS and "hechizos_de_elune" in csv_doc_ids:
+                logger.info(
+                    f"Omitiendo CSV duplicado '{file_path.name}' (cubierto por 'hechizos_de_elune.csv')."
+                )
+                continue
             meta = await catalog_store.import_csv_file(file_path)
             csv_record = DocumentRecord(
                 doc_id=doc_id,

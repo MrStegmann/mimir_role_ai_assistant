@@ -78,7 +78,7 @@ async def generate_draft(
     evidence: Sequence[SearchResult],
     *,
     inference_gate: InferenceGate | None = None,
-    timeout_seconds: float = 90.0,
+    timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
 ) -> str:
     """Generate the first draft using ONLY the current query and retrieved evidence (no history)."""
@@ -90,7 +90,8 @@ async def generate_draft(
         inference_gate=inference_gate,
         timeout_seconds=timeout_seconds,
         temperature=0.25,
-        options={"repeat_penalty": 1.1, "top_k": 40, "top_p": 0.9},
+        think=False,
+        options={"num_predict": 1024, "repeat_penalty": 1.08, "top_k": 40, "top_p": 0.9},
     )
     return truncate_answer(str(raw), max_answer_chars)
 
@@ -102,7 +103,7 @@ async def regenerate_once(
     unsupported_claims: Sequence[UnsupportedClaim],
     *,
     inference_gate: InferenceGate | None = None,
-    timeout_seconds: float = 90.0,
+    timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
 ) -> str:
     """Exactly one stricter regeneration using the same evidence and mandatory corrections."""
@@ -115,7 +116,7 @@ async def regenerate_once(
         timeout_seconds=timeout_seconds,
         temperature=0.0,
         think=False,
-        options={"repeat_penalty": 1.1},
+        options={"num_predict": 1024, "repeat_penalty": 1.08},
     )
     return truncate_answer(str(raw), max_answer_chars)
 

@@ -31,7 +31,7 @@ from dmai_agent.graph.rules_rag.schemas import (
     FidelityVerdict,
     RulesRAGResult,
 )
-from dmai_agent.graph.spell_formatter import try_format_spell_response
+from dmai_agent.graph.spell_formatter import is_spell_list_query, try_format_spell_response
 from dmai_agent.graph.rules_rag.state import RulesRAGState
 from dmai_agent.llm.ollama_client import DeterministicLLMClient
 from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN
@@ -204,10 +204,19 @@ class RulesRAGSubgraph:
                 timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
             )
             if csv_items:
-                existing_ids = {item.chunk_id for item in csv_items}
-                qdrant_tail = [item for item in bundle.items if item.chunk_id not in existing_ids]
-                merged_cap = max(self.total_k, len(csv_items))
-                merged_items = (list(csv_items) + qdrant_tail)[:merged_cap]
+                is_single_spell_csv = (
+                    len(csv_items) == 1
+                    and getattr(csv_items[0].payload, "tipo", None) == "hechizo"
+                    and not is_spell_list_query(csv_query)
+                )
+                if is_single_spell_csv:
+                    merged_items = list(csv_items)
+                    merged_cap = 1
+                else:
+                    existing_ids = {item.chunk_id for item in csv_items}
+                    qdrant_tail = [item for item in bundle.items if item.chunk_id not in existing_ids]
+                    merged_cap = max(self.total_k, len(csv_items))
+                    merged_items = (list(csv_items) + qdrant_tail)[:merged_cap]
                 max_score = max((float(item.score) for item in merged_items), default=bundle.max_score)
                 bundle = bundle.model_copy(
                     update={

@@ -125,18 +125,31 @@ def format_spell_list(docs: Sequence[SearchResult]) -> str:
     return "\n".join(lines)
 
 
+def is_spell_list_query(query: str) -> bool:
+    """Return True if the query appears to ask for a list/comparison of spells."""
+    return bool(_SPELL_LIST_HINT_RE.search(query or ""))
+
+
+def is_structured_csv_spell(doc: SearchResult) -> bool:
+    """Return True only if doc is a structured spell row from MongoCsvTool (not a Qdrant chunk)."""
+    if getattr(doc.payload, "tipo", None) != "hechizo":
+        return False
+    text = doc.text or ""
+    if "|" not in text or ":" not in text:
+        return False
+    chunk_id = str(getattr(doc, "chunk_id", "") or "")
+    return chunk_id.startswith("mongodb_csv_")
+
+
 def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str | None:
     """Return deterministic Markdown if docs represent structured CSV spells; otherwise None."""
-    spell_docs = [
-        d
-        for d in docs
-        if d.payload.tipo == "hechizo" and "|" in (d.text or "") and ":" in (d.text or "")
-    ]
+    spell_docs = [d for d in docs if is_structured_csv_spell(d)]
     if not spell_docs:
         return None
-    if len(spell_docs) == 1 and not _SPELL_LIST_HINT_RE.search(query or ""):
+    list_hint = is_spell_list_query(query)
+    if len(spell_docs) == 1 and not list_hint:
         return format_single_spell(spell_docs[0])
-    if len(spell_docs) > 1 or _SPELL_LIST_HINT_RE.search(query or ""):
+    if len(spell_docs) > 1 or list_hint:
         return format_spell_list(spell_docs)
     return None
 
@@ -144,6 +157,8 @@ def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str |
 __all__ = [
     "format_single_spell",
     "format_spell_list",
+    "is_spell_list_query",
+    "is_structured_csv_spell",
     "parse_csv_result_fields",
     "try_format_spell_response",
 ]

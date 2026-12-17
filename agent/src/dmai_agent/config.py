@@ -137,7 +137,7 @@ class Settings(BaseSettings):
         description="Controla el modo thinking en Ollama (true/false; None omite el parametro).",
     )
     llm_generation_timeout_seconds: float = Field(
-        default=90.0,
+        default=120.0,
         gt=0.0,
         validation_alias=AliasChoices("LLM_GENERATION_TIMEOUT_SECONDS", "llm_generation_timeout_seconds"),
         description="Presupuesto de generacion LLM; MUST ser menor que AGENT_API_TIMEOUT_SECONDS del bot.",
@@ -199,7 +199,7 @@ class Settings(BaseSettings):
         description="Longitud objetivo de la respuesta final en caracteres.",
     )
     rules_rag_rewrite_timeout_seconds: float = Field(
-        default=8.0,
+        default=20.0,
         gt=0.0,
         validation_alias=AliasChoices(
             "RULES_RAG_REWRITE_TIMEOUT_SECONDS", "rules_rag_rewrite_timeout_seconds"
@@ -207,7 +207,7 @@ class Settings(BaseSettings):
         description="Timeout de la construcción de consultas autónomas (> 0).",
     )
     rules_rag_verify_timeout_seconds: float = Field(
-        default=20.0,
+        default=45.0,
         gt=0.0,
         validation_alias=AliasChoices(
             "RULES_RAG_VERIFY_TIMEOUT_SECONDS", "rules_rag_verify_timeout_seconds"

@@ -11,7 +11,8 @@ Validada mediante `pydantic-settings` al iniciar `api-agent` y `discord-bot` **s
 | `OLLAMA_BASE_URL` | `str` | Sí | No vacía, esquema `http://` o `https://` válido, sin trailing slash |
 | `OLLAMA_MODEL` | `str` | Sí | No vacía; identificador exacto del modelo en Ollama |
 | `OLLAMA_TIMEOUT_SECONDS` | `float` | No (default `120.0`) | `> 0.0`; tiempo máximo HTTP hacia `/api/chat` |
-| `OLLAMA_TEMPERATURE` | `float` | No (default `0.0`) | `0.0 <= T <= 1.0`; baja aleatoriedad para respuestas fieles al contexto |
+| `OLLAMA_TEMPERATURE` | `float` | No (default `0.2`) | `0.0 <= T <= 1.0`; temperatura conversacional baja controlada (`0.0` forzado en clasificación y formato de hechizos) |
+| `CONTEXT_WINDOW_MAX_TOKENS` | `int` | No (default `8192`) | Presupuesto total de ventana de contexto del modelo local (~8k) |
 
 ## 2. Estado del Grafo LangGraph (`AgentGraphState`)
 
@@ -93,7 +94,47 @@ Relación 1:1 activa por `session_key` (índice único parcial `{session_key: 1,
 - `aptitudes_heroicas`: `list[str]`
 - `created_at` / `updated_at`: `datetime` (UTC)
 
-### Transiciones de Estado de Ficha
-1. **Creación / Actualización no lineal**: Cualquier campo puede definirse o modificarse en cualquier orden (`compute_next_suggested_step` sugiere el primer campo pendiente).
-2. **Solicitud de reinicio**: Al pedir un nuevo personaje existiendo uno activo, `pending_reset_confirmation` pasa a `True` y se pide confirmación al jugador.
-3. **Confirmación de reinicio**: Si confirma, la ficha activa pasa a `status="archived"` y se crea una nueva ficha `status="active"` vacía con `pending_reset_confirmation=False`. Si cancela, se conserva la ficha activa y `pending_reset_confirmation` vuelve a `False`.
+### Transiciones de Estado de Ficha (Workflow por Nodos)
+1. **Workflow por nodos (`character_flow`)**: Pasos ordenados (`raza_linaje` → `atributos` → `talentos` → `rasgos` → `profesion` → `hechizos` → `aptitudes_heroicas` → `resumen`), validando cada selección contra los catálogos/reglas de MongoDB/Qdrant.
+2. **Actualizaciones directas explícitas**: Si el jugador indica campos explícitos en cualquier orden, el workflow actualiza esos campos validados y sugiere el siguiente nodo pendiente (`compute_next_suggested_step`).
+3. **Solicitud y confirmación de reinicio**: Al pedir un nuevo personaje existiendo uno activo, `pending_reset_confirmation` pasa a `True`; si confirma, la ficha activa pasa a `status="archived"` y se crea una nueva `status="active"`.
+
+---
+
+## 5. Nuevas Entidades para Contexto ~8k, Búsqueda de Historial, Hechizos, Campañas y Notas
+
+### 5.1 `SessionSummary` (Colección `session_summaries` en `MONGODB_DB`)
+- `session_key`: `str` (índice único, aislado por sesión)
+- `active_topic`: `str | None` (último tema detectado para evaluar continuidad vs. cambio de tema)
+- `summary_text`: `str` (resumen compacto persistido cuando el historial excede el presupuesto de bloque ~8k)
+- `summarized_turn_count`: `int`
+- `updated_at`: `datetime` (UTC)
+
+### 5.2 `HistorySearchResult` (Salida de `HistorySearchTool`, aislada por `session_key` / `owner_user_id` / `thread_id`)
+- `session_key`: `str` (filtro obligatorio; nunca cruza sesiones ni usuarios)
+- `matches`: `list[ConversationTurn]` (turnos anteriores recuperados bajo demanda dentro de la misma sesión/hilo)
+- `total_searched`: `int`
+
+### 5.3 `Campaign` (Colección `campaigns` en `MONGODB_DB`)
+- `campaign_id`: `str` (UUID, índice único)
+- `owner_user_id`: `str` (ID de Discord del creador; aislamiento estricto de lectura/escritura)
+- `session_key`: `str` (hilo privado vinculado `discord:thread:<id>`)
+- `title`: `str` (`1..120` chars)
+- `description`: `str` (`0..2000` chars)
+- `status`: `Literal["active", "paused", "archived"]`
+- `character_ids`: `list[str]`
+- `created_at` / `updated_at`: `datetime` (UTC)
+
+### 5.4 `SavedNote` (Colección `saved_notes` en `MONGODB_DB`)
+- `note_id`: `str` (UUID, índice único)
+- `owner_user_id`: `str` (ID de Discord del creador; aislamiento estricto)
+- `session_key`: `str` (hilo privado vinculado `discord:thread:<id>`)
+- `campaign_id`: `str | None`
+- `title`: `str` (`1..120` chars)
+- `content`: `str` (`1..4000` chars)
+- `tags`: `list[str]`
+- `created_at` / `updated_at`: `datetime` (UTC)
+
+### 5.5 `SpellDetailOutput` (Formato Determinista para 1 Hechizo vs. Lista)
+- **Modo 1 hechizo**: `nombre`, `tipo`, `categoria`, `utilidad`, `ranuras`, `coste`, `acciones`, `ataque_oportunidad`, `canalizable`, `duracion`, `enfriamiento`, `efecto_principal`, `descripcion_reglas` (campos ausentes en fuente marcados explícitamente como `"No especificado en el manual"` sin inventar).
+- **Modo lista (`> 1` hechizos)**: tabla/lista resumida determinista con `nombre`, `tipo`, `categoria` y `coste`, invitando a solicitar el detalle completo de un hechizo concreto.

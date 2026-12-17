@@ -207,3 +207,16 @@ Task: "T020 [P] [US3] Write integration tests for typing() and error recovery in
 - [X] T039 Create `docs/deployment/discord-setup.md` documenting Discord Developer Portal privileged intents (`GUILD_MEMBERS`, `MESSAGE_CONTENT`), required bot permissions, `SPECIALIZED_CHANNEL_ID` permission overrides denying `Manage Threads` for `@everyone` and `PLAYER_ROLE_ID`, and local Ollama `.env` setup per FR-009, T026, plan: deployment docs (missing)
 - [X] T040 Update `README.md` (`discord-bot` architecture, environment variables table, and local/Docker execution instructions) to reflect direct local Ollama consumption via `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS`, and `SESSION_HISTORY_WINDOW` instead of `api-agent` per plan: README alignment (partial)
 - [X] T041 Run `uv sync --group dev && uv run pytest` from `discord/` and validate `docker compose config` against `specs/003-discord-bot-security-threads/quickstart.md` per Constitution V, quickstart.md, T027, T028 (partial)
+
+---
+
+## Phase 9: Reconciliación v4.0.0 — Flujo Unificado con `api-agent` y Comandos Exclusivos con Hilos Privados
+
+**Purpose**: Revertir el bypass directo a Ollama (v3.0.0), restaurar el cliente tipado hacia `api-agent` (`AGENT_API_URL` en `.env`) y restringir creación/guardado/gestión de fichas, campañas y notas a slash commands en `SPECIALIZED_CHANNEL_ID` con hilos privados exclusivos para el creador.
+
+- [ ] T042 Restaurar `AGENT_API_URL` (obligatorio sin default en código) y `AGENT_API_TIMEOUT_SECONDS` en `discord/src/dmai_discord/config.py` (`DiscordBotSettings`), eliminando la dependencia directa de `OLLAMA_BASE_URL`/`OLLAMA_MODEL` en `discord-bot` (Constitución v4.0.0 Principio IV/V, FR-015)
+- [ ] T043 [P] Implementar `AgentClient` (`POST {AGENT_API_URL}/agent/query` y clientes de gestión para fichas/campañas/notas) en `discord/src/dmai_discord/agent_client.py` y retirar `discord/src/dmai_discord/ollama_client.py` del flujo de `DMAIDiscordBot` (FR-014, FR-017)
+- [ ] T044 Actualizar `ThreadSessionRecord` y `ThreadSessionStore` en `discord/src/dmai_discord/thread_store.py` con `thread_purpose` (`assistant|character|campaign|notes`) y `linked_entity_id`, garantizando aislamiento exclusivo del `owner_user_id` (FR-005, FR-007, FR-016)
+- [ ] T045 Implementar en `discord/src/dmai_discord/bot.py` los slash commands `/ficha`, `/campana` y `/guardar`/`/notas` restringidos a `GUILD_ID`, `PLAYER_ROLE_ID` y `SPECIALIZED_CHANNEL_ID`, creando o vinculando hilos privados (`invitable=False`) exclusivos para el creador y enrutando `on_message` a `AgentClient.query(...)` (US3, US6, FR-004, FR-016)
+- [ ] T046 [P] Restaurar `depends_on: api-agent` (`service_healthy`) y `AGENT_API_URL` para `discord-bot` en `docker-compose.yml` y `.env.example` (sin defaults hardcodeados)
+- [ ] T047 Actualizar pruebas unitarias e integración en `discord/tests/unit/test_config.py`, `discord/tests/unit/test_agent_client.py` y `discord/tests/integration/test_bot_handlers.py` cubriendo `AGENT_API_URL`, comandos exclusivos en `SPECIALIZED_CHANNEL_ID`, rechazo a terceros y flujo completo hacia `api-agent`

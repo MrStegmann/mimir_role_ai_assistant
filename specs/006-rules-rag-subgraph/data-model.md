@@ -133,7 +133,11 @@ Externo `AgentQueryResponse` (sin romper): `session_key,response,intent="rules_q
 
 Knobs del subgrafo (feature spec Assumption; sin alterar contrato funcional; nombres sanitizados): 
 `RULES_RAG_HISTORY_TURNS=4` (2–4); `RULES_RAG_SCORE_THRESHOLD=0.48` (0.45–0.55 recom.; 0–1; **fallback `RAG_SCORE_THRESHOLD`**); `RULES_RAG_PER_QUERY_K=5`; `RULES_RAG_TOTAL_K=6`; `RULES_RAG_MAX_GENERATION_ATTEMPTS=2` (**cap duro 2**, no se excede; SC-004); `RULES_RAG_MAX_ANSWER_CHARS=1800`; `RULES_RAG_REWRITE_TIMEOUT_SECONDS`, `RULES_RAG_VERIFY_TIMEOUT_SECONDS`, `RULES_RAG_RETRIEVAL_TIMEOUT_SECONDS`. 
-Reutiliza: `RAG_SCORE_THRESHOLD`, `RAG_TOP_K`, `RAG_CONTEXT_MAX_CHARS`, `SESSION_HISTORY_WINDOW`, `QDRANT_URI`,`QDRANT_API`,`QDRANT_COLLECTION`, `MONGO_URI`,`MONGODB_DB`, `LLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct`, `LLM_MAX_NEW_TOKENS`, `LLM_GENERATION_TIMEOUT_SECONDS`, `INFERENCE_MAX_CONCURRENCY`, `INFERENCE_QUEUE_TIMEOUT_SECONDS`, `EMBEDDING_MODEL_NAME=BAAI/bge-m3`, `DISCORD_MAX_MESSAGE_LEN`. Secretos (`QDRANT_API`,`MONGO_URI`,`DISCORD_TOKEN`,`HF_TOKEN`,`JWT_SECRET`,`ADMIN_PASSWORD_HASH`,...) **solo** por entorno/`.env`, nunca en `specs/`. 
+Reutiliza: `RAG_SCORE_THRESHOLD`, `RAG_TOP_K`, `RAG_CONTEXT_MAX_CHARS`, `SESSION_HISTORY_WINDOW`, `QDRANT_URI`,`QDRANT_API`,`QDRANT_COLLECTION`, `MONGO_URI`,`MONGODB_DB`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL` (modelo único `rol-qwen3:latest`, ~8.2B `Q3_K_M`, `num_ctx = 8192`, sin modelos adicionales), `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_TEMPERATURE`, `OLLAMA_THINK`, `INFERENCE_MAX_CONCURRENCY`, `INFERENCE_QUEUE_TIMEOUT_SECONDS`, `EMBEDDING_MODEL_NAME=BAAI/bge-m3`, `DISCORD_MAX_MESSAGE_LEN`. Secretos (`QDRANT_API`,`MONGO_URI`,`DISCORD_TOKEN`,`HF_TOKEN`,`JWT_SECRET`,`ADMIN_PASSWORD_HASH`,...) **solo** por entorno/`.env`, nunca en `specs/`.
+
+### 10.1 Perfiles de Inferencia por Etapa en `rules_rag`
+- `query_construction`, `fidelity_verify`, `regenerate_once`: perfil corto/estructurado (`temperature=0.0`, `think=False`, `num_predict` acotado opcional).
+- `generate_draft`: perfil conversacional/elaborado (`temperature > 0.0`, p. ej. `0.2`–`0.3` o `OLLAMA_TEMPERATURE`; `think` según perfil/`OLLAMA_THINK`; `options` opcionales `num_predict`, `repeat_penalty`, `top_k`, `top_p`, `num_ctx <= 8192` estable sin cambios por llamada). `DeterministicLLMClient` preserva la `temperature` explícita de `generate_draft` sin forzar `0.0`.
 
 ## 11. Persistencia (MongoDB por URI; sin TinyDB; Principio IV)
 

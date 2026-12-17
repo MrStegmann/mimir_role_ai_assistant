@@ -9,10 +9,22 @@ Validada mediante `pydantic-settings` al iniciar `api-agent` y `discord-bot` **s
 | Variable | Tipo | Obligatoria | Reglas de Validación |
 | --- | --- | --- | --- |
 | `OLLAMA_BASE_URL` | `str` | Sí | No vacía, esquema `http://` o `https://` válido, sin trailing slash |
-| `OLLAMA_MODEL` | `str` | Sí | No vacía; identificador exacto del modelo en Ollama |
+| `OLLAMA_MODEL` | `str` | Sí | No vacía; identificador exacto del modelo en Ollama (actualmente `rol-qwen3:latest`, ~8.2B `Q3_K_M`, sin modelos adicionales) |
 | `OLLAMA_TIMEOUT_SECONDS` | `float` | No (default `120.0`) | `> 0.0`; tiempo máximo HTTP hacia `/api/chat` |
-| `OLLAMA_TEMPERATURE` | `float` | No (default `0.2`) | `0.0 <= T <= 1.0`; temperatura conversacional baja controlada (`0.0` forzado en clasificación y formato de hechizos) |
-| `CONTEXT_WINDOW_MAX_TOKENS` | `int` | No (default `8192`) | Presupuesto total de ventana de contexto del modelo local (~8k) |
+| `OLLAMA_TEMPERATURE` | `float` | No (default `0.2`) | `0.0 <= T <= 1.0`; temperatura base conversacional cuando la llamada no especifica perfil (`0.0` en tareas deterministas) |
+| `OLLAMA_THINK` | `bool \| None` | No (default `None`) | `true`/`false` o `None` (omite el campo); valor base de *thinking* sobrescribible por llamada según perfil de tarea |
+| `CONTEXT_WINDOW_MAX_TOKENS` | `int` | No (default `8192`) | Presupuesto total de ventana de contexto del modelo local (`num_ctx = 8192`) |
+
+### 1.1 Perfiles de Inferencia Dinámica (`InferenceProfile` / `options` de Ollama)
+
+Sin introducir modelos adicionales, Python selecciona por tarea los parámetros enviados a `OllamaLLMClient.generate()` / `generate_with_tools()`:
+
+| Perfil | Casos de uso | `temperature` | `think` | `options` opcionales |
+| --- | --- | --- | --- | --- |
+| `structured_routing` | Reescritura (`query_construction`), planificación CSV, extracción/validación estructurada, `fidelity_verify`, `regenerate_once` | `0.0` | `False` | `num_predict` acotado opcional; `num_ctx` estable (sin cambios por turno) |
+| `conversational_rag` | Saludos naturales, síntesis narrativa RAG, creación guiada de personajes | `> 0.0` (p. ej. `0.2`–`0.3` o `OLLAMA_TEMPERATURE`) | `OLLAMA_THINK` / según perfil | `num_predict`, `repeat_penalty`, `top_k`, `top_p` opcionales; `num_ctx <= 8192` solo si se requiere explícitamente |
+
+> **Regla de estabilidad de *KV cache***: Se evita cambiar `num_ctx` entre llamadas; cualquier `num_ctx` explícito debe mantenerse dentro de `<= 8192` y estable para no forzar reasignación de memoria en Ollama. Asimismo, `DeterministicLLMClient` respeta la `temperature` (y `think` / `options`) explícita del perfil en lugar de forzar `0.0` incondicionalmente.
 
 ## 2. Estado del Grafo LangGraph (`AgentGraphState`)
 

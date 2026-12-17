@@ -238,3 +238,86 @@ async def test_ollama_client_sends_think_false_when_disabled() -> None:
     assert captured_bodies[0]["think"] is False
     assert captured_bodies[1]["think"] is False
     assert captured_bodies[2]["think"] is True
+
+
+@pytest.mark.asyncio
+async def test_ollama_client_supports_optional_options_and_validates_num_ctx() -> None:
+    captured_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "OK."}},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = OllamaLLMClient(
+            base_url="http://localhost:11434",
+            model="rol-qwen3:latest",
+            temperature=0.2,
+            http_client=http_client,
+        )
+        await client.generate(
+            "SYS",
+            "USER",
+            temperature=0.0,
+            think=False,
+            options={"num_predict": 256, "repeat_penalty": 1.1, "top_k": 40, "top_p": 0.9, "num_ctx": 8192},
+        )
+        with pytest.raises(ValueError, match="8192"):
+            await client.generate("SYS", "USER", options={"num_ctx": 16384})
+
+    assert captured_bodies[0]["think"] is False
+    assert captured_bodies[0]["options"] == {
+        "temperature": 0.0,
+        "num_predict": 256,
+        "repeat_penalty": 1.1,
+        "top_k": 40,
+        "top_p": 0.9,
+        "num_ctx": 8192,
+    }
+
+
+class _FullOptionsRecordingLLM:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float | None = None,
+        think: bool | None = None,
+        options: dict[str, object] | None = None,
+    ) -> str:
+        self.calls.append({"temperature": temperature, "think": think, "options": options})
+        return "ok"
+
+    def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_deterministic_adapter_preserves_explicit_profile_parameters() -> None:
+    base = _FullOptionsRecordingLLM()
+    wrapped = DeterministicLLMClient(base)
+
+    # Default call without temperature still forces 0.0
+    await wrapped.generate("SYS", "USER")
+    # Explicit profile call preserves temperature, think, and options
+    await wrapped.generate(
+        "SYS",
+        "USER",
+        temperature=0.25,
+        think=False,
+        options={"repeat_penalty": 1.1, "num_predict": 300},
+    )
+
+    assert base.calls[0] == {"temperature": 0.0, "think": None, "options": None}
+    assert base.calls[1] == {
+        "temperature": 0.25,
+        "think": False,
+        "options": {"repeat_penalty": 1.1, "num_predict": 300},
+    }

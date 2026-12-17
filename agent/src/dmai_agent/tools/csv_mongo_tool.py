@@ -10,6 +10,7 @@ from typing import Any
 from loguru import logger
 
 from dmai_agent.concurrency.inference_gate import InferenceGate, timed_inference_slot
+from dmai_agent.llm.ollama_client import call_llm_generate, call_llm_generate_with_tools
 from dmai_agent.persistence.csv_catalog_store import (
     CsvCatalogStore,
     _strip_accents,
@@ -462,12 +463,16 @@ class MongoCsvTool:
             try:
                 async def _run_native() -> str:
                     async with timed_inference_slot(inference_gate):
-                        return await llm_client.generate_with_tools(
-                            system_prompt=CSV_TOOL_PLANNER_SYSTEM_PROMPT,
-                            user_prompt=user_prompt,
+                        return await call_llm_generate_with_tools(
+                            llm_client,
+                            CSV_TOOL_PLANNER_SYSTEM_PROMPT,
+                            user_prompt,
                             tools=self.get_tool_definitions(),
                             tool_executor=_tool_executor,
                             max_tool_rounds=3,
+                            temperature=0.0,
+                            think=False,
+                            options={"num_predict": 256},
                             should_stop=lambda: bool(collected_evidence),
                         )
 
@@ -482,9 +487,13 @@ class MongoCsvTool:
         try:
             async def _run_json() -> str:
                 async with timed_inference_slot(inference_gate):
-                    return await llm_client.generate(
-                        system_prompt=CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT,
-                        user_prompt=user_prompt,
+                    return await call_llm_generate(
+                        llm_client,
+                        CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT,
+                        user_prompt,
+                        temperature=0.0,
+                        think=False,
+                        options={"num_predict": 256},
                     )
 
             raw = await asyncio.wait_for(_run_json(), timeout=timeout_seconds)

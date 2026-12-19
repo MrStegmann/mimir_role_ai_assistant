@@ -474,6 +474,7 @@ async def test_resolve_query_with_llm_falls_back_when_no_native_tool_calls(
         "¿Qué pasa con Alteración Mental si recibo daño directo?",
         "Si fallo Defensa Robusta bloqueando con escudo, ¿qué absorbe?",
         "¿Qué combinación de capas de armadura está prohibida?",
+        "¿Qué ocurre con el tiempo de reutilización (CD) de un hechizo defensivo si se emplea en defensa y la tirada defensiva falla?",
     ],
 )
 async def test_deterministic_spell_fallback_ignores_rules_queries_with_spell_substrings(
@@ -490,6 +491,7 @@ async def test_deterministic_spell_fallback_ignores_rules_queries_with_spell_sub
             "Armadura de arrabio,Abjuración,Básico,Defensiva,4,+2\n"
             "Atracción Letal,Nigromancia,Básico,Ofensiva,5,2d6\n"
             "Comunión Elemental,Elemental,Truco,Utilidad,0,Detección\n"
+            "Defensa Arcana,Arcano,Rápido,Defensiva,2,+2\n"
         ),
     )
     tool = MongoCsvTool(store=store)

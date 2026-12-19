@@ -120,13 +120,17 @@ class RulesDomainFilter:
                     ),
                     rejected_terms=[],
                 )
-            # FR-002/US2: a non-empty query with no rules/lore signal at all is a
-            # general/foreign request. Reject it before retrieval so it maps to FR-003,
-            # not to the FR-017 "no evidence in the manual" cutoff.
-            return self._reject(
-                "out_of_domain_general",
-                "La consulta es general o ajena y no contiene indicios de reglas o lore del manual.",
-                [],
+            # Delegate queries without explicit out-of-domain signals to Qdrant's
+            # evidence_gate so valid rules/lore terms missing from DOMAIN_TOPIC_HINTS
+            # are not rejected as false positives.
+            return DomainDecision(
+                accepted=True,
+                reason_code="accepted_rules_query",
+                rationale=(
+                    "La consulta no coincide con patrones de exclusión explícitos; "
+                    "se delega al evidence_gate de Qdrant."
+                ),
+                rejected_terms=[],
             )
 
         return DomainDecision(

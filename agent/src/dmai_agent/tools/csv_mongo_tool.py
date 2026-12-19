@@ -10,6 +10,7 @@ from typing import Any
 from loguru import logger
 
 from dmai_agent.concurrency.inference_gate import InferenceGate, timed_inference_slot
+from dmai_agent.graph.spell_formatter import is_analytical_or_rules_query
 from dmai_agent.llm.ollama_client import call_llm_generate, call_llm_generate_with_tools
 from dmai_agent.persistence.csv_catalog_store import (
     UNIFIED_SPELLS_COLLECTION,
@@ -35,7 +36,7 @@ REGLAS IMPORTANTES:
 3. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de `spells` (o de una escuela concreta):
    - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` en `search_text`).
    - Deja `search_text` vacío/omitido, usa `filters` si se pide una escuela (ej. `{"Escuela": "Magia Arcana"}`) y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit: 10`.
-4. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`).
+4. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`). Si una pregunta analítica o comparativa menciona un hechizo concreto por nombre dentro de una escuela (por ejemplo "¿qué distingue a Imposición de Manos en Luz Sagrada?"), busca ese nombre exacto con `search_text` en lugar de volcar 10 filas de toda la escuela.
 5. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre `spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
 
 CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT = """Eres un selector de herramienta MongoDB para tablas CSV de un manual de rol.
@@ -69,6 +70,9 @@ _SEARCH_STOPWORDS = frozenset(
         "dame", "muestra", "muestrame", "cuales", "son", "top", "arcano", "arcanos",
         "arcana", "arcanas", "sombra", "sombras", "naturaleza", "elemental",
         "elementales", "nigromancia", "elune", "chi", "luz", "sagrada",
+        "ocurre", "pasa", "sucede", "tiempo", "reutilizacion", "defensivo",
+        "defensiva", "defensa", "emplea", "tirada", "falla", "fallo",
+        "caracteristica", "distingue", "diferencia", "respecto", "convencional",
     }
 )
 
@@ -616,8 +620,9 @@ class MongoCsvTool:
                 if exact_rows:
                     return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.85) for r in exact_rows]
 
-        # Token-level fallback on 'Nombre' only when the query expresses explicit spell intent
-        if not has_spell_word:
+        # Token-level fallback on 'Nombre' only when the query expresses explicit spell lookup intent
+        # and is not an analytical, comparative, or general mechanics question.
+        if not has_spell_word or is_analytical_or_rules_query(query):
             return []
 
         distinctive = [

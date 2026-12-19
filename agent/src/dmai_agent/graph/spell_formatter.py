@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Sequence
 
 from dmai_agent.rag.schemas import SearchResult
@@ -18,6 +19,25 @@ _SPELL_INTENT_RE = re.compile(
     r"\b(hechizo|hechizos|spell|spells|conjuro|conjuros|truco|trucos|sortilegio|sortilegios)\b",
     re.IGNORECASE,
 )
+
+_ANALYTICAL_QUERY_RE = re.compile(
+    r"\b("
+    r"que\s+(?:ocurre|pasa|sucede)|"
+    r"que\s+caracteristica\w*|"
+    r"distingue\w*|diferencia\w*|respecto\s+a|en\s+comparacion|"
+    r"por\s+que|"
+    r"si\s+(?:se\s+)?(?:emplea|usa|utiliza|falla|fallo|lanza|estoy|tengo|recibo)|"
+    r"cuando\s+(?:se\s+)?(?:emplea|usa|utiliza|falla|fallo|lanza)|"
+    r"tiempo\s+de\s+reutilizacion|tirada\s+defensiva"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_accents(text: str) -> str:
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn"
+    )
 
 
 def parse_csv_result_fields(doc: SearchResult) -> dict[str, str]:
@@ -140,6 +160,13 @@ def has_spell_intent(query: str) -> bool:
     return bool(_SPELL_INTENT_RE.search(query or ""))
 
 
+def is_analytical_or_rules_query(query: str) -> bool:
+    """Return True if the query asks an analytical, comparative, or conditional mechanics question."""
+    if not query:
+        return False
+    return bool(_ANALYTICAL_QUERY_RE.search(_strip_accents(query)))
+
+
 def is_structured_csv_spell(doc: SearchResult) -> bool:
     """Return True only if doc is a structured spell row from MongoCsvTool (not a Qdrant chunk)."""
     if getattr(doc.payload, "tipo", None) != "hechizo":
@@ -154,6 +181,8 @@ def is_structured_csv_spell(doc: SearchResult) -> bool:
 def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str | None:
     """Return deterministic Markdown if docs represent structured CSV spells; otherwise None."""
     if not docs:
+        return None
+    if is_analytical_or_rules_query(query):
         return None
     spell_docs = [d for d in docs if is_structured_csv_spell(d)]
     if not spell_docs:
@@ -174,6 +203,7 @@ __all__ = [
     "format_single_spell",
     "format_spell_list",
     "has_spell_intent",
+    "is_analytical_or_rules_query",
     "is_spell_list_query",
     "is_structured_csv_spell",
     "parse_csv_result_fields",

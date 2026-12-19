@@ -23,6 +23,8 @@ def domain_filter() -> RulesDomainFilter:
         "¿Cómo se calcula el daño de un arma?",
         "Cuéntame el lore de los Elfos de la Noche.",
         "¿Qué requisitos tiene la aptitud heroica de sanación?",
+        "Menciona al menos dos acciones que disparan un Ataque de Oportunidad gratuito contra un combatiente adyacente, y explica cómo evitarlo al retirarse",
+        "¿Qué acciones permiten evitar un ataque al retirarse de un enemigo adyacente?",
     ],
 )
 def test_accepts_rules_and_lore_queries(domain_filter: RulesDomainFilter, query: str) -> None:
@@ -103,12 +105,13 @@ def test_rejects_off_domain_topics(domain_filter: RulesDomainFilter, query: str)
         "¿Qué me recomiendas para el fin de semana?",
     ],
 )
-def test_rejects_generic_queries_without_manual_rules_or_lore_hints(
+def test_delegates_generic_queries_without_explicit_block_to_evidence_gate(
     domain_filter: RulesDomainFilter, query: str
 ) -> None:
     decision = domain_filter.classify(query)
-    assert decision.accepted is False
-    assert decision.reason_code == "out_of_domain_general"
+    assert decision.accepted is True
+    assert decision.reason_code == "accepted_rules_query"
+    assert decision.rejected_terms == []
 
 
 def test_accepts_short_lore_term_without_generic_keyword(

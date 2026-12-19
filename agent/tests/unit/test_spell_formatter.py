@@ -91,6 +91,22 @@ def test_try_format_spell_response_formats_mixed_when_query_has_spell_intent() -
     assert "Aquí tienes los hechizos encontrados en el manual según tu consulta:" in result
 
 
+def test_try_format_spell_response_returns_none_for_analytical_and_rules_queries_even_when_all_csv() -> None:
+    single = [_make_csv_spell("1", "Escudo de Tierra")]
+    q1 = (
+        "¿Qué ocurre con el tiempo de reutilización (CD) de un hechizo defensivo "
+        "si se emplea en defensa y la tirada defensiva falla?"
+    )
+    assert try_format_spell_response(q1, single) is None
+
+    ten_spells = [_make_csv_spell(str(i), f"Hechizo de Luz {i}") for i in range(10)]
+    q2 = (
+        "En el catálogo de Luz Sagrada, ¿qué característica distingue a "
+        "Imposición de Manos respecto a una curación convencional?"
+    )
+    assert try_format_spell_response(q2, ten_spells) is None
+
+
 @pytest.mark.parametrize("filename", ["elemental_spells.csv", "hechizos_de_chi.csv"])
 def test_repaired_spell_csvs_have_consistent_column_counts(manual_dir: Path, filename: str) -> None:
     csv_path = manual_dir / filename

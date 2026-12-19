@@ -1,12 +1,19 @@
 {
-  "version": 2,
   "skills": {
+    "create-readme": {
+      "commit": "ccf3a00b8ff9e1f885aa0b6d6599d04ec11d226b",
+      "computedHash": "59e7a20cc6e183f31c0161a619b66f96d05656378c1cef886522b6845d33c953",
+      "skillPath": "skills/create-readme/SKILL.md",
+      "source": "github/awesome-copilot",
+      "sourceType": "github"
+    },
     "mongodb-connection": {
-      "source": "mongodb/agent-skills",
       "commit": "967cbea1a51e6b9387304e1e88ebf57151207c70",
-      "sourceType": "github",
+      "computedHash": "448e267d2b0802eef24b2fdda250d5e2f4ab181033d2861c043cc347be41d448",
       "skillPath": "skills/mongodb-connection/SKILL.md",
-      "computedHash": "448e267d2b0802eef24b2fdda250d5e2f4ab181033d2861c043cc347be41d448"
+      "source": "mongodb/agent-skills",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

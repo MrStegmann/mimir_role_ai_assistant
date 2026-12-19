@@ -1,0 +1,248 @@
+"""Typed async HTTP client for api-agent (/agent/query, campaigns, and notes)."""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+MAX_QUERY_CHARS = 4000
+
+
+class AgentClientError(Exception):
+    """Base typed error for api-agent communication failures with friendly user message."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        user_message: str,
+        reason: str,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.user_message = user_message
+        self.reason = reason
+        self.status_code = status_code
+
+
+class AgentTimeoutError(AgentClientError):
+    def __init__(self, message: str = "Timeout esperando respuesta de api-agent.") -> None:
+        super().__init__(
+            message,
+            user_message=(
+                "⏳ El asistente está tardando más de lo esperado en responder. "
+                "Por favor, inténtalo de nuevo en unos instantes."
+            ),
+            reason="timeout",
+        )
+
+
+class AgentConnectionError(AgentClientError):
+    def __init__(self, message: str = "No se pudo conectar con api-agent.") -> None:
+        super().__init__(
+            message,
+            user_message=(
+                "⚠️ No pude conectar con el servicio del asistente en este momento. "
+                "Inténtalo de nuevo más tarde."
+            ),
+            reason="connection_error",
+        )
+
+
+class AgentServiceError(AgentClientError):
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(
+            message,
+            user_message=(
+                "⚠️ El servicio del asistente tuvo un problema temporal al procesar tu consulta. "
+                "Por favor, inténtalo de nuevo."
+            ),
+            reason="service_error",
+            status_code=status_code,
+        )
+
+
+class AgentEmptyResponseError(AgentClientError):
+    def __init__(self, message: str = "api-agent devolvió una respuesta vacía.") -> None:
+        super().__init__(
+            message,
+            user_message=(
+                "⚠️ El asistente devolvió una respuesta vacía. "
+                "Por favor, reformula tu consulta e inténtalo de nuevo."
+            ),
+            reason="empty_response",
+        )
+
+
+class AgentQueryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_key: str = Field(..., min_length=1)
+    query: str = Field(..., min_length=1, max_length=MAX_QUERY_CHARS)
+    user_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _clean_query(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("query debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("query no puede estar vacía.")
+        return cleaned[:MAX_QUERY_CHARS]
+
+
+class AgentQueryResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    session_key: str
+    response: str
+    intent: str = "rules_query"
+    decision: str = "llm_generated"
+    sources: list[str] = Field(default_factory=list)
+    llm_invoked: bool = True
+    persistence_available: bool = True
+    next_suggested_step: str | None = None
+
+
+class AgentClient:
+    """Async httpx client for unified communication with api-agent."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        timeout_seconds: float = 120.0,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        cleaned = (base_url or "").strip()
+        parsed = urlparse(cleaned)
+        if not cleaned or parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("AGENT_API_URL debe ser una URL válida con esquema http:// o https:// y host.")
+        self.base_url = cleaned.rstrip("/")
+        self.timeout_seconds = float(timeout_seconds)
+        self._owns_client = http_client is None
+        self._http_client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(self.timeout_seconds, connect=5.0)
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._http_client.aclose()
+
+    async def query(
+        self,
+        *,
+        session_key: str,
+        query: str,
+        user_id: str | None = None,
+    ) -> AgentQueryResponse:
+        req = AgentQueryRequest(session_key=session_key, query=query, user_id=user_id)
+        try:
+            resp = await self._http_client.post(
+                f"{self.base_url}/agent/query",
+                json=req.model_dump(mode="json", exclude_none=True),
+                timeout=self.timeout_seconds,
+            )
+        except httpx.TimeoutException as exc:
+            raise AgentTimeoutError(str(exc)) from exc
+        except httpx.RequestError as exc:
+            raise AgentConnectionError(str(exc)) from exc
+
+        if resp.status_code >= 400:
+            raise AgentServiceError(
+                f"HTTP {resp.status_code} desde api-agent",
+                status_code=resp.status_code,
+            )
+        try:
+            data = AgentQueryResponse.model_validate(resp.json())
+        except Exception as exc:
+            raise AgentServiceError(f"Respuesta inválida de api-agent: {exc}") from exc
+
+        if not data.response.strip():
+            raise AgentEmptyResponseError()
+        return data
+
+    async def create_campaign(
+        self,
+        *,
+        owner_user_id: str,
+        session_key: str,
+        title: str,
+        description: str = "",
+    ) -> dict[str, Any]:
+        resp = await self._http_client.post(
+            f"{self.base_url}/agent/campaigns",
+            json={
+                "owner_user_id": owner_user_id,
+                "session_key": session_key,
+                "title": title,
+                "description": description,
+            },
+            timeout=self.timeout_seconds,
+        )
+        if resp.status_code >= 400:
+            raise AgentServiceError(f"HTTP {resp.status_code} creando campaña", status_code=resp.status_code)
+        return dict(resp.json())
+
+    async def list_campaigns(self, *, owner_user_id: str) -> list[dict[str, Any]]:
+        resp = await self._http_client.get(
+            f"{self.base_url}/agent/campaigns",
+            params={"owner_user_id": owner_user_id},
+            timeout=self.timeout_seconds,
+        )
+        if resp.status_code >= 400:
+            raise AgentServiceError(f"HTTP {resp.status_code} listando campañas", status_code=resp.status_code)
+        return list(resp.json())
+
+    async def create_note(
+        self,
+        *,
+        owner_user_id: str,
+        session_key: str,
+        title: str,
+        content: str,
+        tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        resp = await self._http_client.post(
+            f"{self.base_url}/agent/notes",
+            json={
+                "owner_user_id": owner_user_id,
+                "session_key": session_key,
+                "title": title,
+                "content": content,
+                "tags": tags or [],
+            },
+            timeout=self.timeout_seconds,
+        )
+        if resp.status_code >= 400:
+            raise AgentServiceError(f"HTTP {resp.status_code} guardando nota", status_code=resp.status_code)
+        return dict(resp.json())
+
+    async def list_notes(self, *, owner_user_id: str, query: str | None = None) -> list[dict[str, Any]]:
+        params: dict[str, str] = {"owner_user_id": owner_user_id}
+        if query:
+            params["query"] = query
+        resp = await self._http_client.get(
+            f"{self.base_url}/agent/notes",
+            params=params,
+            timeout=self.timeout_seconds,
+        )
+        if resp.status_code >= 400:
+            raise AgentServiceError(f"HTTP {resp.status_code} listando notas", status_code=resp.status_code)
+        return list(resp.json())
+
+
+__all__ = [
+    "AgentClient",
+    "AgentClientError",
+    "AgentConnectionError",
+    "AgentEmptyResponseError",
+    "AgentQueryRequest",
+    "AgentQueryResponse",
+    "AgentServiceError",
+    "AgentTimeoutError",
+]

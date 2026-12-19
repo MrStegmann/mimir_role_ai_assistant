@@ -1,11 +1,11 @@
-# Implementation Plan: Bot de Discord, Seguridad, Hilos Privados y Consumo Directo de Ollama
+# Implementation Plan: Bot de Discord, Seguridad, Hilos Privados e Integración con `api-agent`
 
-**Branch**: `003-discord-bot-security-threads` | **Date**: 2026-12-02 | **Spec**: [spec.md](spec.md)  
+**Branch**: `003-discord-bot-security-threads` | **Date**: 2026-12-17 | **Spec**: [spec.md](spec.md)  
 **Input**: Feature specification from `/specs/003-discord-bot-security-threads/spec.md`
 
 ## Summary
 
-Actualizar y completar el servicio `discord-bot` en Python 3.11+ (`discord.py` v2.4+, `httpx.AsyncClient`, `pydantic` v2, `pydantic-settings`, `motor`, `loguru`) dentro de `discord/` para conectarse **directamente al LLM local de Ollama** ejecutándose en el mismo equipo mediante `POST {OLLAMA_BASE_URL}/api/chat` (`stream: false`), eliminando la dependencia de `api-agent` en el flujo conversacional de Discord. La ubicación y modelo de Ollama (`OLLAMA_BASE_URL` y `OLLAMA_MODEL`) se configuran **exclusivamente en `.env`** sin ningún valor hardcodeado ni por defecto en el código fuente, fallando de forma explícita al arranque si faltan o están vacíos. El bot mantiene la guardia estricta de pertenencia a `GUILD_ID` y rol `PLAYER_ROLE_ID` antes de cualquier llamada al LLM, el comando `/asistente` exclusivo de `SPECIALIZED_CHANNEL_ID` con hilos privados no invitables (`ChannelType.private_thread`, `invitable=False`) persistidos en MongoDB por URI (`discord_threads`), historial conversacional estrictamente aislado por `session_key` (`discord:thread:<id>` y `discord:dm:<id>`) persistido en MongoDB (`discord_session_history`), cola FIFO por sesión con `typing()`, manejo elegante de errores de Ollama y división inteligente de respuestas `> 2000` caracteres preservando bloques ` ``` `.
+Actualizar el servicio `discord-bot` en Python 3.11+ (`discord.py` v2.4+, `httpx.AsyncClient`, `pydantic` v2, `pydantic-settings`, `motor`, `loguru`) dentro de `discord/` para enrutar todas las consultas de jugadores (reglas, hechizos, creación de personajes y gestión de fichas/campañas/notas) hacia **`api-agent`** (`POST {AGENT_API_URL}/agent/query` y endpoints de gestión), eliminando la conexión directa a Ollama desde `discord-bot`. La configuración de `AGENT_API_URL` (y el resto de parámetros sensibles) reside **exclusivamente en `.env`** sin valores hardcodeados ni defaults en código, fallando al arranque si falta. El bot conserva la guardia estricta de `GUILD_ID` + `PLAYER_ROLE_ID`, cola FIFO por `session_key`, rate limiting por usuario (`USER_COOLDOWN_SECONDS`), indicador `typing()` y división inteligente de mensajes `> 2000` caracteres. Además, restringe la creación, guardado y gestión de fichas, campañas y notas a comandos slash ejecutados en `SPECIALIZED_CHANNEL_ID` que crean o vinculan hilos privados no invitables (`ChannelType.private_thread`, `invitable=False`) exclusivos para el usuario creador.
 
 ## Technical Context
 
@@ -23,13 +23,13 @@ Actualizar y completar el servicio `discord-bot` en Python 3.11+ (`discord.py` v
 
 *GATE: Must pass before Phase 0 research. Re-check after Phase 1 design.*
 
-Evaluado frente a `.specify/memory/constitution.md` (**Version 3.0.0**, enmendada el 2026-12-02):
+Evaluado frente a `.specify/memory/constitution.md` (**Version 4.0.0**, enmendada el 2026-12-17):
 
-- **I. RAG Obligatorio en Agente y Consumo Directo Controlado en Discord**: **CUMPLE** — En `discord-bot`, el bot se conecta directamente al LLM local de Ollama en el mismo equipo sin requerir `api-agent` como intermediario, manteniendo el historial conversacional estrictamente aislado por sesión (hilo privado o DM por usuario) y enviando dicho contexto en cada petición a `POST {OLLAMA_BASE_URL}/api/chat`. El servicio `api-agent` y el Backoffice conservan intacto su grafo LangGraph + Qdrant RAG.
-- **II. Rol Único de Jugador y Aislamiento de Accesos**: **CUMPLE** — Todos los usuarios autorizados operan bajo el único perfil de jugador validado por `GUILD_ID` + `PLAYER_ROLE_ID` (`discord.py` v2.4+) **antes** de realizar cualquier llamada a Ollama (`OLLAMA_BASE_URL`); sin comandos de Máster; aislamiento en DMs y en `ChannelType.private_thread` (`invitable=False`) creados exclusivamente mediante `/asistente` en `SPECIALIZED_CHANNEL_ID`, persistidos en `discord_threads` y con revalidación de propietario y rol en cada mensaje.
-- **III. Backoffice Ligero y Autenticación Persistida en MongoDB**: **NO APLICA** directamente a esta feature (no altera el Backoffice ni las rutas `/admin/*`, ni colisiona con sus colecciones `users`, `sessions` y `messages`).
-- **IV. Inferencia Local con Ollama (Cero Hardcoding en Código) y Persistencia Unificada por URI**: **CUMPLE** — `OLLAMA_BASE_URL` y `OLLAMA_MODEL` son obligatorias exclusivamente en `.env` sin valores hardcodeados ni defaults en `discord/src/` ni `docker-compose.yml`, provocando fallo explícito e inmediato al arranque si faltan o están vacías. La persistencia de propiedad de hilos (`discord_threads`) y del historial conversacional (`discord_session_history`) reside exclusivamente en MongoDB conectado vía `MONGO_URI` + `MONGODB_DB` (`motor`), sin TinyDB ni archivos JSON locales.
-- **V. Contratos Tipados, Confidencialidad Documental y Calidad Verificable**: **CUMPLE** — La comunicación HTTP con Ollama (`httpx.AsyncClient`) se rige por esquemas Pydantic v2 (`OllamaChatMessage`, `OllamaChatRequest`, `OllamaResponseMessage`, `OllamaChatResponse`) y configuración validada en `pydantic-settings`; cero datos sensibles o literales de entorno en `specs/`; trazabilidad estructurada en `loguru`; pruebas automatizadas en `pytest` + `pytest-asyncio` cubriendo Ollama, historial aislado, fail-fast de `.env` sin hardcoding, guardia de roles, MongoDB por URI y splitter.
+- **I. Flujo Unificado en `api-agent`, RAG Obligatorio y Fidelidad sin Invención**: **CUMPLE** — `discord-bot` enruta el 100% de las consultas a `api-agent` (`POST {AGENT_API_URL}/agent/query`), eliminando el consumo directo de Ollama desde Discord.
+- **II. Rol Único de Jugador y Aislamiento de Accesos**: **CUMPLE** — Validación de `GUILD_ID` + `PLAYER_ROLE_ID` previa a cualquier llamada a `api-agent`; comandos de creación/guardado/gestión de fichas, campañas y notas restringidos a `SPECIALIZED_CHANNEL_ID` con hilos privados (`ChannelType.private_thread`, `invitable=False`) exclusivos para el creador y persistidos en `discord_threads`.
+- **III. Backoffice Ligero y Autenticación Persistida en MongoDB**: **NO APLICA** directamente a `discord-bot`.
+- **IV. Inferencia Local con Ollama (Cero Hardcoding), Gestión de Contexto (~8k) y Persistencia Unificada por URI**: **CUMPLE** — `AGENT_API_URL` obligatorio en `.env` sin defaults en código; Ollama centralizado en `api-agent`; persistencia en MongoDB por `MONGO_URI`.
+- **V. Contratos Tipados, Confidencialidad Documental y Calidad Verificable**: **CUMPLE** — Esquemas Pydantic v2 en `agent_client.py` hacia `api-agent`, cero secretos en `specs/` y pruebas en `pytest` + `pytest-asyncio`.
 
 *Post-Design Re-check*: Todos los artefactos generados ([research.md](research.md), [data-model.md](data-model.md), [contracts/discord-bot-contracts.md](contracts/discord-bot-contracts.md) y [quickstart.md](quickstart.md)) cumplen íntegramente la Constitución v3.0.0 sin violaciones ni excepciones pendientes. (Nota: la nota histórica de alineación con v2.0.0 en `spec.md` quedó resuelta tras la ratificación de la Constitución v3.0.0.)
 
@@ -58,15 +58,15 @@ discord/
 │   └── dmai_discord/
 │       ├── __init__.py
 │       ├── main.py              # Arranque, validación fail-fast de .env, AsyncIOMotorClient compartido y cierre limpio de OllamaClient + MongoDB
-│       ├── config.py            # DiscordBotSettings (OLLAMA_BASE_URL y OLLAMA_MODEL obligatorios sin defaults; MONGO_URI obligatorio; sin AGENT_API_*)
+│       ├── config.py            # DiscordBotSettings (AGENT_API_URL obligatorio sin defaults; MONGO_URI obligatorio; sin conexión directa a Ollama)
 │       ├── auth.py              # Guardia de membresía GUILD_ID y rol PLAYER_ROLE_ID
-│       ├── thread_store.py      # Persistencia MongoDB por URI (discord_threads) + caché local
-│       ├── history_store.py     # Persistencia MongoDB por URI (discord_session_history) aislada por session_key + ventana
-│       ├── ollama_client.py     # Cliente httpx.AsyncClient hacia POST {OLLAMA_BASE_URL}/api/chat con esquemas Pydantic v2 y errores tipados (reemplaza agent_client.py)
+│       ├── thread_store.py      # Persistencia MongoDB por URI (discord_threads: propietario, propósito y entidad vinculada) + caché local
+│       ├── history_store.py     # Persistencia/búsqueda aislada en MongoDB (discord_session_history) por session_key
+│       ├── agent_client.py      # Cliente httpx.AsyncClient hacia api-agent (POST /agent/query y gestión de fichas/campañas/notas; reemplaza ollama_client.py)
 │       ├── session_queue.py     # Locks asyncio FIFO por session_key
 │       ├── rate_limiter.py      # Cooldown por usuario (USER_COOLDOWN_SECONDS)
 │       ├── splitter.py          # split_discord_message() con balanceo de ```
-│       └── bot.py               # Intents, slash command /asistente, on_message DM/hilos, historial aislado e integración Ollama
+│       └── bot.py               # Intents, comandos slash (/asistente, /ficha, /campana, /notas), hilos privados exclusivos y on_message -> api-agent
 └── tests/
     ├── conftest.py              # Dobles de Discord, FakeInMemoryCollection (con insert_many/find/sort/limit) y fixtures sin secretos reales
     ├── unit/

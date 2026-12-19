@@ -4,25 +4,29 @@
 
 **Created**: 2026-11-27
 
-**Last Updated**: 2026-12-02
+**Last Updated**: 2026-12-17
 
 **Status**: Draft
 
-**Input**: User description: "Keep `docs/scrum/sprint-3/TODO` as a context for specify" | Update (2026-12-02): "Modifica spec `003-discord-bot-security-threads` para que consuma el LLM de ollama alojado en este mismo equipo. Añade la variable de entorno para especificar OLLAMA_BASE_URL= y OLLAMA_MODEL=. No añadas variables hardcodeadas directamente en el codigo. Deben existir unicamente en .env. AC: El bot de discord se conecta con el LLM; Se recibe respuestas del bot en discord por parte del LLM; Las variables existen en .env y no están hardcodeadas en el codebase."
+**Input**: User description: "Keep `docs/scrum/sprint-3/TODO` as a context for specify" | Update (2026-12-17, Constitución v4.0.0): "Reconciliar Discord con `api-agent`: todas las consultas de reglas, hechizos, creación de personajes y gestión de fichas/campañas/notas pasan por `api-agent` (eliminando la conexión directa a Ollama desde Discord), conservando las validaciones de `GUILD_ID`, `PLAYER_ROLE_ID`, `SPECIALIZED_CHANNEL_ID`, cola FIFO, rate limiting y splitter `> 2000` chars. Restringir creación/guardado/gestión de fichas, campañas y notas a slash commands ejecutados en `SPECIALIZED_CHANNEL_ID` que abran o vinculen hilos privados exclusivos para el usuario creador."
 
 ## Clarifications
 
 ### Session 2026-11-27
 
 - Q: When an unauthorized user sends a Direct Message to the bot, how should the bot respond? → A: Reply with a brief, generic access-denied message (without revealing internal server or role details) and block backend calls.
-- Q: How should authorized players start a new private thread in the specialized channel? → A: Only via the `/asistente` slash command.
+- Q: How should authorized players start a new private thread in the specialized channel? → A: Via slash commands restricted to `SPECIALIZED_CHANNEL_ID` (originalmente `/asistente`, ampliado en v4.0.0 a los comandos de gestión de fichas, campañas y notas).
 - Q: How should the bot handle a new message sent by the same player in a thread or DM while their previous query is still being processed? → A: Queue messages per session and process them sequentially in arrival order.
 - Q: How should Direct Message (DM) conversations from an authorized player be identified and persisted as sessions compared to private threads? → A: Use a persistent per-user DM session identifier (same session model as private threads).
 
-### Session 2026-12-02
+### Session 2026-12-02 (Superada por v4.0.0)
 
-- Q: ¿El bot de Discord debe conectarse directamente al servicio local de Ollama (reemplazando la llamada a `api-agent`), o seguir comunicándose con `api-agent` para que sea este quien consuma Ollama? → A: Conexión directa desde el bot de Discord al LLM local de Ollama alojado en el mismo equipo, leyendo `OLLAMA_BASE_URL` y `OLLAMA_MODEL` exclusivamente desde `.env`.
-- Q: Al consumir el LLM de Ollama, ¿cómo debe gestionarse el historial conversacional por sesión (hilo privado / DM)? → A: Mantener historial conversacional aislado por sesión (hilo privado o DM por usuario) y enviarlo junto con cada nueva consulta a Ollama.
+- Q: ¿El bot de Discord debe conectarse directamente al servicio local de Ollama (reemplazando la llamada a `api-agent`), o seguir comunicándose con `api-agent` para que sea este quien consuma Ollama? → A: *(Superada en 2026-12-17 por Constitución v4.0.0)* La conexión directa a Ollama dejó sin uso el grafo LangGraph, `rules_rag`, Qdrant y `character_flow`. En v4.0.0 se restablece el flujo unificado `discord-bot` → `api-agent`.
+
+### Session 2026-12-17 (Reconciliación v4.0.0)
+
+- Q: ¿Cómo debe comunicarse `discord-bot` para responder consultas de reglas, hechizos, creación de personajes y gestión de fichas/campañas/notas? → A: Exclusivamente a través de `api-agent` (`AGENT_API_URL` y `AGENT_API_TIMEOUT_SECONDS` en `.env`), prohibiendo llamadas directas desde `discord-bot` hacia Ollama.
+- Q: ¿Dónde y cómo pueden ejecutarse las acciones de creación, guardado y gestión de fichas de personaje, campañas e información/notas? → A: Únicamente mediante comandos slash autorizados ejecutados en `SPECIALIZED_CHANNEL_ID`, creando o vinculando hilos privados (`ChannelType.private_thread`, `invitable=False`) exclusivos para el usuario creador y rechazando accesos de terceros.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -59,19 +63,35 @@ Como jugador con el rol autorizado, quiero iniciar una sesión privada con el as
 
 ---
 
-### User Story 3 - Consumo del LLM Local de Ollama Configurado Exclusivamente por Entorno (Priority: P1)
+### User Story 3 - Integración Unificada con `api-agent` Configurada Exclusivamente por Entorno (Priority: P1)
 
-Como operador y jugador del servidor de Discord, quiero que el bot consuma el LLM de Ollama alojado en este mismo equipo, tomando su dirección y modelo exclusivamente desde variables de entorno en `.env` (`OLLAMA_BASE_URL` y `OLLAMA_MODEL`) sin valores hardcodeados en el código, para recibir respuestas generadas por el modelo local elegido y poder cambiar de modelo o endpoint sin modificar el código base.
+Como operador y jugador del servidor de Discord, quiero que el bot enrute todas las consultas autorizadas (reglas, hechizos, creación de personajes y gestión de fichas/campañas/notas) hacia el servicio **`api-agent`** configurado exclusivamente mediante variables de entorno en `.env` (`AGENT_API_URL` y `AGENT_API_TIMEOUT_SECONDS`) sin valores hardcodeados en el código, para aprovechar el grafo LangGraph, `rules_rag`, Qdrant, `character_flow` y la persistencia unificada en MongoDB.
 
-**Why this priority**: Es el núcleo funcional de respuesta del bot y un requisito de seguridad operativa y portabilidad: sin conexión al LLM local de Ollama no se generan respuestas en Discord, y sin configuración externa estricta en `.env` el despliegue queda acoplado a valores fijos en el código.
+**Why this priority**: Es el núcleo de integración del sistema: elimina la desconexión entre Discord y el backend RAG/agente, garantizando que los jugadores reciban respuestas verificadas contra el manual y puedan gestionar su progreso de forma persistente.
 
-**Independent Test**: Se puede probar configurando `OLLAMA_BASE_URL` y `OLLAMA_MODEL` únicamente en `.env`, verificando mediante inspección del código base que no existen valores hardcodeados ni por defecto para dichas variables, arrancando el bot contra la instancia local de Ollama y enviando un mensaje autorizado en Discord para confirmar que el bot se conecta al LLM y devuelve su respuesta en el canal/hilo/DM.
+**Independent Test**: Se puede probar configurando `AGENT_API_URL` únicamente en `.env`, verificando que no existen URLs ni credenciales hardcodeadas en `discord/src/`, arrancando el bot junto con `api-agent` y enviando una consulta autorizada en Discord para confirmar que se invoca `POST /agent/query` y se entrega la respuesta en Discord.
 
 **Acceptance Scenarios**:
 
-1. **Given** que `OLLAMA_BASE_URL` y `OLLAMA_MODEL` están definidas con valores válidos en `.env` y el servicio local de Ollama está en ejecución en el mismo equipo, **When** el bot arranca y un jugador autorizado envía una consulta en un DM o hilo privado, **Then** el bot se conecta con el LLM local de Ollama y entrega en Discord la respuesta generada por el modelo.
-2. **Given** que `OLLAMA_BASE_URL` o `OLLAMA_MODEL` falta o está vacía en `.env`, **When** se intenta iniciar el bot, **Then** el arranque falla inmediatamente con un error de configuración claro, sin recurrir a valores hardcodeados ni valores por defecto en el código base.
-3. **Given** el código base del repositorio, **When** se audita la configuración del LLM de Ollama, **Then** tanto la URL base como el nombre del modelo existen únicamente en `.env` y no están hardcodeados en ningún archivo de código.
+1. **Given** que `AGENT_API_URL` está definida con una URL válida en `.env` y el servicio `api-agent` está operativo, **When** un jugador autorizado envía una consulta en un DM o hilo privado, **Then** el bot envía la petición a `api-agent` (`POST /agent/query`) con su `session_key` y entrega la respuesta en Discord sin conectarse directamente a Ollama.
+2. **Given** que `AGENT_API_URL` falta o está vacía en `.env`, **When** se intenta iniciar el bot, **Then** el arranque falla inmediatamente con un error de configuración claro, sin recurrir a valores hardcodeados ni valores por defecto en el código base.
+3. **Given** el código base de `discord/`, **When** se audita el flujo de consultas, **Then** no existen llamadas directas desde el bot hacia Ollama ni secretos/URLs hardcodeados.
+
+---
+
+### User Story 6 - Comandos Exclusivos en Canal Especializado para Fichas, Campañas y Notas en Hilos Privados (Priority: P1)
+
+Como jugador autorizado, quiero que las funciones de creación, guardado y gestión de fichas de personaje, campañas e información/notas estén disponibles únicamente mediante comandos slash ejecutados en el canal especializado (`SPECIALIZED_CHANNEL_ID`), abriendo o vinculando un hilo privado exclusivo para mí, para mantener mis datos de partida aislados y protegidos frente a terceros.
+
+**Why this priority**: Evita que las acciones de escritura/gestión de estado se ejecuten desde canales públicos o DMs no estructurados y garantiza que cada hilo privado pertenezca exclusivamente al usuario creador.
+
+**Independent Test**: Se puede probar invocando los comandos de ficha, campaña y notas dentro y fuera de `SPECIALIZED_CHANNEL_ID`, con usuario autorizado y no autorizado, y comprobando que solo un jugador autorizado en `SPECIALIZED_CHANNEL_ID` obtiene un hilo privado exclusivo (`invitable=False`) vinculado a su usuario y que cualquier tercero es rechazado.
+
+**Acceptance Scenarios**:
+
+1. **Given** un jugador con el rol autorizado en `SPECIALIZED_CHANNEL_ID`, **When** ejecuta un comando de creación/gestión de ficha, campaña o guardado de notas/información, **Then** el bot crea o vincula un hilo privado no invitable exclusivo para ese usuario creador, registra la propiedad en `discord_threads` y enruta la acción hacia `api-agent`.
+2. **Given** un jugador intenta ejecutar un comando de creación/guardado/gestión de fichas, campañas o notas fuera de `SPECIALIZED_CHANNEL_ID` (p. ej. en otro canal o en DM), **When** invoca el comando, **Then** el bot rechaza la acción con un aviso efímero sin modificar datos ni crear hilos.
+3. **Given** un hilo privado vinculado a una ficha, campaña o nota de un usuario creador, **When** otro usuario intenta interactuar o invocar acciones sobre ese hilo, **Then** el bot rechaza o ignora la petición preservando el aislamiento exclusivo del creador.
 
 ---
 
@@ -124,20 +144,20 @@ Como jugador, quiero recibir respuestas extensas del LLM (como reglas detalladas
 - **FR-001**: El bot DEBE habilitar los permisos de escucha necesarios en Discord para inspeccionar miembros del servidor y el contenido de los mensajes recibidos.
 - **FR-002**: Ante cualquier mensaje directo (DM), el bot DEBE verificar que el autor pertenece al servidor configurado y posee el rol de jugador autorizado antes de realizar cualquier llamada al LLM.
 - **FR-003**: Si la verificación de pertenencia al servidor o de rol falla en un mensaje directo, el bot DEBE rechazar la petición localmente con una respuesta breve de acceso denegado sin generar tráfico hacia el LLM.
-- **FR-004**: El bot DEBE ofrecer únicamente el comando `/asistente` disponible en el canal especializado configurado y restringido a usuarios con el rol de jugador autorizado.
-- **FR-005**: Al activar el punto de entrada en el canal especializado, el bot DEBE crear un hilo privado no invitable por terceros, añadir exclusivamente al jugador solicitante, registrar la relación entre identificador de hilo e identificador de jugador en el almacenamiento persistente de sesiones, enviar un mensaje de bienvenida dentro del hilo y responder de forma privada al solicitante.
+- **FR-004**: El bot DEBE restringir los comandos slash (`/asistente` y los comandos de creación/guardado/gestión de fichas, campañas y notas) al `SPECIALIZED_CHANNEL_ID` configurado y únicamente a usuarios con el rol de jugador autorizado (`PLAYER_ROLE_ID`) en `GUILD_ID`.
+- **FR-005**: Al activar un comando en `SPECIALIZED_CHANNEL_ID`, el bot DEBE crear (o vincular si así lo indica el comando para una entidad propia) un hilo privado no invitable por terceros (`invitable=False`), añadir exclusivamente al usuario creador, registrar la relación entre identificador de hilo, propietario y propósito en MongoDB (`discord_threads`), enviar un mensaje de bienvenida dentro del hilo y responder de forma efímera al solicitante.
 - **FR-006**: El bot DEBE escuchar mensajes únicamente en mensajes directos autorizados y en hilos privados registrados del canal especializado, ignorando mensajes propios o de otros bots.
 - **FR-007**: Dentro de un hilo privado registrado, el bot DEBE verificar que el autor del mensaje coincide con el propietario registrado del hilo y mantiene el rol de jugador autorizado, ignorando mensajes de cualquier otro usuario.
-- **FR-008**: Cada sesión de conversación DEBE identificarse de forma única (por identificador de hilo privado o por identificador persistente de sesión DM por usuario), manteniendo su propio historial conversacional aislado y enviando el contexto correspondiente de esa sesión en cada petición al LLM local de Ollama para preservar continuidad sin mezclar conversaciones entre hilos ni entre usuarios.
+- **FR-008**: Cada sesión de conversación DEBE identificarse de forma única mediante `session_key` (`discord:thread:<thread_id>` o `discord:dm:<user_id>`), manteniendo su historial aislado en MongoDB (`discord_session_history` / `character_sessions`) y enviando `session_key` a `api-agent` para preservar continuidad y búsqueda bajo demanda sin mezclar conversaciones entre hilos ni entre usuarios.
 - **FR-009**: El proyecto DEBE documentar y verificar la configuración de permisos del canal especializado para que el rol de jugador no disponga del permiso de gestionar hilos (`Manage Threads`), preservando la privacidad entre jugadores.
-- **FR-010**: Mientras espera la respuesta del LLM, el bot DEBE mantener activo el indicador de "escribiendo..." en el canal o hilo correspondiente de forma asíncrona y no bloqueante, encolando y procesando secuencialmente los mensajes adicionales dentro de la misma sesión.
-- **FR-011**: Ante tiempos de espera agotados, errores de red, indisponibilidad de Ollama, errores de modelo o respuestas de limitación de tasa, el bot DEBE responder con un mensaje informativo amigable y dejar la sesión lista para recibir nuevas consultas.
+- **FR-010**: Mientras espera la respuesta de `api-agent`, el bot DEBE mantener activo el indicador de "escribiendo..." en el canal o hilo correspondiente de forma asíncrona y no bloqueante, encolando (cola FIFO por sesión) y procesando secuencialmente los mensajes adicionales dentro de la misma sesión, aplicando además rate limiting por usuario (`USER_COOLDOWN_SECONDS`).
+- **FR-011**: Ante tiempos de espera agotados, errores de red, indisponibilidad de `api-agent` o respuestas de indisponibilidad temporal, el bot DEBE responder con un mensaje informativo amigable y dejar la sesión lista para recibir nuevas consultas.
 - **FR-012**: El bot DEBE dividir cualquier respuesta superior a 2000 caracteres en fragmentos secuenciales de máximo 2000 caracteres priorizando saltos de párrafo y saltos de línea.
 - **FR-013**: El divisor de mensajes DEBE detectar bloques de código o formato (` ``` `) abiertos en el punto de corte para cerrarlos al final del fragmento saliente y reabrirlos al comienzo del fragmento siguiente.
-- **FR-014**: El bot de Discord DEBE conectarse directamente al LLM de Ollama alojado en este mismo equipo (sin depender de un servicio intermedio para la inferencia) para generar y entregar en Discord las respuestas a las consultas de jugadores autorizados.
-- **FR-015**: La ubicación del servicio local de Ollama y el nombre del modelo a invocar DEBEN configurarse obligatoriamente mediante las variables de entorno `OLLAMA_BASE_URL` y `OLLAMA_MODEL` definidas en el archivo `.env`.
-- **FR-016**: El código base NO DEBE contener valores hardcodeados ni valores por defecto incrustados para `OLLAMA_BASE_URL` ni `OLLAMA_MODEL`; ambas variables DEBEN existir únicamente en `.env` (con claves de ejemplo sin valores de producción en la plantilla de entorno) y su ausencia o valor vacío DEBE impedir el arranque con un error de configuración claro.
-- **FR-017**: Cuando un jugador autorizado envía una consulta válida en un mensaje directo o hilo privado, el bot DEBE conectarse con el LLM configurado mediante `OLLAMA_BASE_URL` y `OLLAMA_MODEL` y enviar la respuesta generada por el LLM al jugador en Discord.
+- **FR-014**: El bot de Discord DEBE conectarse exclusivamente a `api-agent` (prohibiéndose la conexión directa a Ollama desde `discord-bot`) para procesar consultas de reglas, hechizos, creación guiada de personajes y gestión de fichas/campañas/notas.
+- **FR-015**: La ubicación y timeout de `api-agent` DEBEN configurarse obligatoriamente mediante `AGENT_API_URL` y `AGENT_API_TIMEOUT_SECONDS` en `.env` (sin valores hardcodeados ni defaults para `AGENT_API_URL`), fallando explícitamente al arrancar si falta o está vacía.
+- **FR-016**: Las funciones de creación, guardado y gestión de fichas de personaje, campañas e información/notas DEBEN ejecutarse únicamente mediante comandos slash en `SPECIALIZED_CHANNEL_ID` que creen o vinculen hilos privados exclusivos para el usuario creador, rechazando cualquier intento desde otros canales, DMs o por terceros.
+- **FR-017**: Cuando un jugador autorizado envía una consulta válida en un DM o hilo privado, el bot DEBE reenviarla a `POST {AGENT_API_URL}/agent/query` con su `session_key` y entregar la respuesta devuelta en Discord.
 
 ### Key Entities *(include if feature involves data)*
 
@@ -166,4 +186,4 @@ Como jugador, quiero recibir respuestas extensas del LLM (como reglas detalladas
 - La política ante un mensaje directo no autorizado es devolver un mensaje breve y genérico de acceso denegado sin revelar detalles internos de configuración ni contactar con el LLM.
 - El tiempo máximo de espera de cada petición hacia el LLM será configurable mediante variables de entorno para adaptarse al rendimiento del modelo ejecutado en Ollama en el equipo local.
 - La guía de configuración de permisos del canal especializado en Discord forma parte de la documentación operativa del repositorio.
-- **Nota de alineación constitucional**: La conexión directa del bot de Discord a Ollama (sin pasar por LangGraph/Qdrant ni utilizar `Qwen/Qwen2.5-0.5B-Instruct` sobre Hugging Face/PyTorch) entra en tensión con los Principios I y IV de `.specify/memory/constitution.md` (v2.0.0). Se recomienda enmendar la constitución vía `/speckit-constitution` (o documentar explícitamente la excepción en la fase de planificación) antes de ejecutar `/speckit-plan`.
+- **Nota de alineación constitucional**: Especificación alineada con `.specify/memory/constitution.md` (**v4.0.0**), que establece el flujo unificado `discord-bot` → `api-agent` → Ollama/Qdrant/MongoDB y los hilos privados exclusivos por comando en `SPECIALIZED_CHANNEL_ID`.

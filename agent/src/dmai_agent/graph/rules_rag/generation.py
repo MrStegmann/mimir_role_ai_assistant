@@ -18,6 +18,7 @@ from dmai_agent.graph.rules_rag.prompts import (
     build_regeneration_user_prompt,
 )
 from dmai_agent.graph.rules_rag.schemas import UnsupportedClaim
+from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
 
 
@@ -44,12 +45,19 @@ async def _invoke(
     *,
     inference_gate: InferenceGate | None,
     timeout_seconds: float,
+    temperature: float | None = None,
+    think: bool | None = None,
+    options: dict[str, Any] | None = None,
 ) -> str:
     async def _call() -> str:
         async with timed_inference_slot(inference_gate):
-            return await llm_client.generate(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
+            return await call_llm_generate(
+                llm_client,
+                system_prompt,
+                user_prompt,
+                temperature=temperature,
+                think=think,
+                options=options,
             )
 
     try:
@@ -70,7 +78,7 @@ async def generate_draft(
     evidence: Sequence[SearchResult],
     *,
     inference_gate: InferenceGate | None = None,
-    timeout_seconds: float = 90.0,
+    timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
 ) -> str:
     """Generate the first draft using ONLY the current query and retrieved evidence (no history)."""
@@ -81,6 +89,9 @@ async def generate_draft(
         prompt,
         inference_gate=inference_gate,
         timeout_seconds=timeout_seconds,
+        temperature=0.25,
+        think=False,
+        options={"num_predict": 1024, "repeat_penalty": 1.08, "top_k": 40, "top_p": 0.9},
     )
     return truncate_answer(str(raw), max_answer_chars)
 
@@ -92,7 +103,7 @@ async def regenerate_once(
     unsupported_claims: Sequence[UnsupportedClaim],
     *,
     inference_gate: InferenceGate | None = None,
-    timeout_seconds: float = 90.0,
+    timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
 ) -> str:
     """Exactly one stricter regeneration using the same evidence and mandatory corrections."""
@@ -103,6 +114,9 @@ async def regenerate_once(
         prompt,
         inference_gate=inference_gate,
         timeout_seconds=timeout_seconds,
+        temperature=0.0,
+        think=False,
+        options={"num_predict": 1024, "repeat_penalty": 1.08},
     )
     return truncate_answer(str(raw), max_answer_chars)
 

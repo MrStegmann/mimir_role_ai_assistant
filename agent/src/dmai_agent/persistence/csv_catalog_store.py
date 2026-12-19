@@ -6,6 +6,7 @@ import csv
 import io
 import re
 import unicodedata
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,8 +18,22 @@ from pymongo.errors import PyMongoError
 
 from dmai_agent.concurrency.write_serializer import WriteSerializer
 from dmai_agent.rag.chunkers import normalize_doc_id
+from dmai_agent.rag.metadata import infer_categoria, infer_tipo
 
 CSV_METADATA_COLLECTION = "csv_catalog_metadata"
+UNIFIED_SPELLS_COLLECTION = "spells"
+DUPLICATE_SPELL_DOC_IDS = frozenset({"grimorio_de_hechizos_de_elune"})
+
+_CATEGORIA_ESCUELA_LABELS: dict[str, str] = {
+    "magia_arcana": "Magia Arcana",
+    "elune": "Elune",
+    "chi": "Chi",
+    "elemental": "Elemental",
+    "luz_sagrada": "Luz Sagrada",
+    "naturaleza": "Naturaleza",
+    "nigromancia": "Nigromancia",
+    "sombras": "Sombras",
+}
 
 # Reserved system collections that a CSV filename must never overwrite.
 RESERVED_COLLECTIONS = frozenset(
@@ -118,9 +133,15 @@ def build_accent_insensitive_regex(term: str) -> str:
     return "".join(parts)
 
 
-def derive_csv_collection_name(filename: str) -> str:
-    """Derive a safe MongoDB collection name matching the CSV filename (e.g. 'arcane_spells.csv' -> 'arcane_spells')."""
+def derive_csv_collection_name(
+    filename: str,
+    sample_row: Mapping[str, Any] | None = None,
+) -> str:
+    """Derive the MongoDB collection name for a CSV file, unifying all spell CSVs into 'spells'."""
     base = normalize_doc_id(filename)
+    str_row = {str(k): str(v) for k, v in sample_row.items()} if sample_row else None
+    if infer_tipo(base, row=str_row) == "hechizo":
+        return UNIFIED_SPELLS_COLLECTION
     if base in RESERVED_COLLECTIONS:
         return f"csv_{base}"
     return base
@@ -233,10 +254,32 @@ class CsvCatalogStore:
         return await self.import_csv_text(filename=file_path.name, raw_text=raw_text)
 
     async def import_csv_text(self, *, filename: str, raw_text: str) -> dict[str, Any]:
-        """Parse CSV text and replace its MongoDB collection + metadata entry."""
+        """Parse CSV text and replace its MongoDB rows (by _doc_id) + metadata entry."""
         doc_id = normalize_doc_id(filename)
-        collection_name = derive_csv_collection_name(filename)
         columns, rows = parse_csv_rows(raw_text, filename)
+        sample_row = rows[0] if rows else None
+        collection_name = derive_csv_collection_name(filename, sample_row=sample_row)
+
+        if collection_name == UNIFIED_SPELLS_COLLECTION and doc_id in DUPLICATE_SPELL_DOC_IDS:
+            existing_elune = await self.metadata_col.find_one({"doc_id": "hechizos_de_elune"})
+            if existing_elune is not None:
+                logger.info(
+                    f"CSV duplicado '{filename}' omitido porque 'hechizos_de_elune' ya está cargado en '{UNIFIED_SPELLS_COLLECTION}'."
+                )
+                return {k: v for k, v in dict(existing_elune).items() if k != "_id"}
+
+        if collection_name == UNIFIED_SPELLS_COLLECTION:
+            categoria = infer_categoria(doc_id, row=sample_row)
+            escuela_label = _CATEGORIA_ESCUELA_LABELS.get(categoria, categoria)
+            if "Escuela" not in columns:
+                columns = [*columns, "Escuela"]
+            for row in rows:
+                row["_doc_id"] = doc_id
+                if not str(row.get("Escuela") or "").strip():
+                    row["Escuela"] = escuela_label
+        else:
+            for row in rows:
+                row["_doc_id"] = doc_id
 
         sample_names: list[str] = []
         if columns:
@@ -265,7 +308,11 @@ class CsvCatalogStore:
                 await self.ensure_indexes()
 
             col = self._db[collection_name]
-            await col.delete_many({})
+            await col.delete_many({"_doc_id": doc_id})
+            if doc_id == "hechizos_de_elune":
+                for dup_id in DUPLICATE_SPELL_DOC_IDS:
+                    await col.delete_many({"_doc_id": dup_id})
+                    await self.metadata_col.delete_one({"doc_id": dup_id})
             if rows:
                 if hasattr(col, "insert_many"):
                     await col.insert_many(rows)
@@ -288,34 +335,83 @@ class CsvCatalogStore:
         return meta_doc
 
     async def delete_csv_collection(self, doc_id: str) -> bool:
-        """Remove a CSV's MongoDB collection data and its metadata record."""
+        """Remove a CSV's rows (by _doc_id) and its metadata record; drop collection if empty."""
         async with self.write_serializer.write():
             meta = await self.metadata_col.find_one({"doc_id": doc_id})
             collection_name = (
                 str(meta["collection_name"])
                 if meta and meta.get("collection_name")
-                else (f"csv_{doc_id}" if doc_id in RESERVED_COLLECTIONS else doc_id)
+                else derive_csv_collection_name(f"{doc_id}.csv")
             )
             col = self._db[collection_name]
-            if hasattr(col, "drop"):
+            await col.delete_many({"_doc_id": doc_id})
+
+            res = await self.metadata_col.delete_one({"doc_id": doc_id})
+            deleted = bool(getattr(res, "deleted_count", 0) > 0)
+
+            remaining = await self.metadata_col.find_one({"collection_name": collection_name})
+            if remaining is None and hasattr(col, "drop"):
                 try:
                     await col.drop()
                 except Exception:
                     await col.delete_many({})
-            else:
-                await col.delete_many({})
-
-            res = await self.metadata_col.delete_one({"doc_id": doc_id})
-            return bool(getattr(res, "deleted_count", 0) > 0)
+            return deleted
 
     async def list_collections(self) -> list[dict[str, Any]]:
-        """List all registered CSV collections with their columns, row counts, and sample entries."""
+        """List all registered CSV collections, consolidating shared collections (e.g. 'spells')."""
         try:
             cursor = self.metadata_col.find({}).sort("collection_name", ASCENDING)
-            items: list[dict[str, Any]] = []
+            grouped: dict[str, list[dict[str, Any]]] = {}
             async for doc in cursor:
                 clean = {k: v for k, v in dict(doc).items() if k != "_id"}
-                items.append(clean)
+                cname = str(clean.get("collection_name", ""))
+                grouped.setdefault(cname, []).append(clean)
+
+            items: list[dict[str, Any]] = []
+            for cname, entries in grouped.items():
+                if len(entries) == 1:
+                    entry = dict(entries[0])
+                    entry.setdefault("source_doc_ids", [entry.get("doc_id")])
+                    items.append(entry)
+                    continue
+
+                merged_cols: list[str] = []
+                seen_cols: set[str] = set()
+                sample_entries: list[str] = []
+                source_doc_ids: list[str] = []
+                filenames: list[str] = []
+                total_rows = 0
+                latest_updated = None
+
+                for entry in entries:
+                    total_rows += int(entry.get("row_count") or 0)
+                    if entry.get("doc_id"):
+                        source_doc_ids.append(str(entry["doc_id"]))
+                    if entry.get("filename"):
+                        filenames.append(str(entry["filename"]))
+                    for col_name in entry.get("columns") or []:
+                        if col_name not in seen_cols:
+                            seen_cols.add(col_name)
+                            merged_cols.append(col_name)
+                    for sample in entry.get("sample_entries") or []:
+                        if len(sample_entries) < 8 and sample not in sample_entries:
+                            sample_entries.append(sample)
+                    updated_at = entry.get("updated_at")
+                    if updated_at is not None and (latest_updated is None or updated_at > latest_updated):
+                        latest_updated = updated_at
+
+                items.append(
+                    {
+                        "doc_id": cname,
+                        "collection_name": cname,
+                        "filename": ", ".join(filenames),
+                        "source_doc_ids": source_doc_ids,
+                        "columns": merged_cols,
+                        "row_count": total_rows,
+                        "sample_entries": sample_entries,
+                        "updated_at": latest_updated,
+                    }
+                )
             return sorted(items, key=lambda d: str(d.get("collection_name", "")))
         except PyMongoError as exc:
             logger.warning(f"No se pudo listar colecciones CSV en MongoDB: {exc}")
@@ -329,18 +425,28 @@ class CsvCatalogStore:
         raw = collection_hint.strip().lower()
         normalized_hint = _strip_accents(raw).replace(".csv", "").replace("-", "_").replace(" ", "_")
 
-        # 1. Exact match on collection_name, doc_id, or filename
+        # 1. Exact match on collection_name, doc_id, filename, or source_doc_ids
         for meta in collections:
             cname = str(meta.get("collection_name", "")).lower()
             did = str(meta.get("doc_id", "")).lower()
             fname = str(meta.get("filename", "")).lower()
-            if raw in (cname, did, fname) or normalized_hint in (cname, did):
+            source_ids = [str(s).lower() for s in (meta.get("source_doc_ids") or [])]
+            if (
+                raw in (cname, did, fname)
+                or normalized_hint in (cname, did)
+                or normalized_hint in source_ids
+            ):
                 return meta
 
-        # 2. Substring match on collection_name / doc_id
+        # 2. Substring match on collection_name / source_doc_ids
         for meta in collections:
             cname = str(meta.get("collection_name", "")).lower()
-            if normalized_hint and (normalized_hint in cname or cname in normalized_hint):
+            source_ids = [str(s).lower() for s in (meta.get("source_doc_ids") or [])]
+            if normalized_hint and (
+                normalized_hint in cname
+                or cname in normalized_hint
+                or any(normalized_hint in s or s in normalized_hint for s in source_ids)
+            ):
                 return meta
 
         return None

@@ -10,7 +10,10 @@ from typing import Any
 from loguru import logger
 
 from dmai_agent.concurrency.inference_gate import InferenceGate, timed_inference_slot
+from dmai_agent.graph.spell_formatter import is_analytical_or_rules_query
+from dmai_agent.llm.ollama_client import call_llm_generate, call_llm_generate_with_tools
 from dmai_agent.persistence.csv_catalog_store import (
+    UNIFIED_SPELLS_COLLECTION,
     CsvCatalogStore,
     _strip_accents,
     pick_power_sort_columns,
@@ -25,15 +28,16 @@ from dmai_agent.rag.metadata import (
 )
 from dmai_agent.rag.schemas import SearchResult, build_chunk_id
 
-CSV_TOOL_PLANNER_SYSTEM_PROMPT = """Eres un asistente encargado de consultar datos exactos de las tablas CSV almacenadas en MongoDB (hechizos, runas, habilidades, rasgos positivos/negativos, aptitudes heroicas, etc.).
+CSV_TOOL_PLANNER_SYSTEM_PROMPT = """Eres un asistente encargado de consultar datos exactos de las tablas CSV almacenadas en MongoDB (hechizos en la colección unificada `spells`, runas, habilidades, rasgos positivos/negativos, aptitudes heroicas, etc.).
 
 REGLAS IMPORTANTES:
 1. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos"), DEBES llamar a `query_csv_collection`.
-2. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de una colección específica (por ejemplo `arcane_spells`):
+2. Todos los hechizos de todas las escuelas (Magia Arcana, Sombras, Elune, Chi, Elemental, Luz Sagrada, Naturaleza, Nigromancia) están en la colección unificada `spells` (con columna `Escuela`).
+3. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de `spells` (o de una escuela concreta):
    - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` en `search_text`).
-   - Deja `search_text` vacío/omitido y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit: 10`.
-3. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`).
-4. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre tablas `*_spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
+   - Deja `search_text` vacío/omitido, usa `filters` si se pide una escuela (ej. `{"Escuela": "Magia Arcana"}`) y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit: 10`.
+4. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`). Si una pregunta analítica o comparativa menciona un hechizo concreto por nombre dentro de una escuela (por ejemplo "¿qué distingue a Imposición de Manos en Luz Sagrada?"), busca ese nombre exacto con `search_text` en lugar de volcar 10 filas de toda la escuela.
+5. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre `spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
 
 CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT = """Eres un selector de herramienta MongoDB para tablas CSV de un manual de rol.
 Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:
@@ -41,8 +45,8 @@ Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:
 Si la consulta NO requiere consultar ninguna tabla CSV de MongoDB, devuelve exactamente:
 {"tool_calls": []}
 Reglas:
-1. Usa `collection` con el nombre exacto de la lista disponible o `"*"` para buscar en todas las colecciones CSV.
-2. Si el jugador pide LISTAR o los MÁS PODEROSOS de una colección (ej. `arcane_spells`), omite `search_text` y usa `sort_by` (ej. `"Tipo de hechizo,Maná"`) y `sort_order: "desc"`.
+1. Usa `collection: "spells"` para cualquier consulta sobre hechizos, o el nombre exacto de otra colección disponible, o `"*"` para buscar en todas las colecciones CSV.
+2. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos), omite `search_text`, opcionalmente filtra por `{"Escuela": "Magia Arcana"}` y usa `sort_by` (ej. `"Tipo de hechizo,Maná"`) y `sort_order: "desc"`.
 3. Usa `search_text` solo con el nombre concreto a buscar (sin prefijos como `"Tipo:"`).
 4. No devuelvas texto fuera del JSON."""
 
@@ -66,6 +70,9 @@ _SEARCH_STOPWORDS = frozenset(
         "dame", "muestra", "muestrame", "cuales", "son", "top", "arcano", "arcanos",
         "arcana", "arcanas", "sombra", "sombras", "naturaleza", "elemental",
         "elementales", "nigromancia", "elune", "chi", "luz", "sagrada",
+        "ocurre", "pasa", "sucede", "tiempo", "reutilizacion", "defensivo",
+        "defensiva", "defensa", "emplea", "tirada", "falla", "fallo",
+        "caracteristica", "distingue", "diferencia", "respecto", "convencional",
     }
 )
 
@@ -90,8 +97,8 @@ def build_csv_row_search_result(
     score: float = 1.0,
 ) -> SearchResult:
     """Convert an exact or token-matched MongoDB CSV row into a verified SearchResult for the RAG evidence pipeline."""
-    doc_id = str(meta.get("doc_id") or meta.get("collection_name") or "csv_data")
-    filename = str(meta.get("filename") or f"{doc_id}.csv")
+    doc_id = str(row.get("_doc_id") or meta.get("doc_id") or meta.get("collection_name") or "csv_data")
+    filename = str(row.get("_source_file") or meta.get("filename") or f"{doc_id}.csv")
     row_number = int(row.get("_row_number") or 0)
     entry_name = _extract_primary_entry_name(row)
 
@@ -121,7 +128,7 @@ def build_csv_row_search_result(
 
     chunk_index = max(0, row_number)
     return SearchResult(
-        chunk_id=build_chunk_id(f"mongodb_csv_{doc_id}", chunk_index),
+        chunk_id=f"mongodb_csv_{doc_id}:{chunk_index}",
         text=text,
         score=score,
         payload=payload,
@@ -169,7 +176,7 @@ class MongoCsvTool:
                             "collection": {
                                 "type": "string",
                                 "description": (
-                                    "Nombre de la colección MongoDB (ej. 'arcane_spells', 'rasgos_positivos') "
+                                    "Nombre de la colección MongoDB (ej. 'spells', 'rasgos_positivos') "
                                     "o '*' para buscar en todas las colecciones CSV."
                                 ),
                             },
@@ -266,22 +273,40 @@ class MongoCsvTool:
                 limit = self.max_rows_per_query
 
             if collection == "*":
-                if not search_text:
+                if not search_text and not filters and not sort_by:
                     return (
                         json.dumps(
                             {
-                                "error": "Especifica 'collection' o 'search_text' para buscar en los CSV.",
+                                "error": "Especifica 'collection', 'search_text', 'filters' o 'sort_by' para buscar en los CSV.",
                                 "rows": [],
                             },
                             ensure_ascii=False,
                         ),
                         [],
                     )
-                grouped = await self.store.search_all_collections(
-                    search_text=search_text,
-                    limit_per_collection=min(5, limit),
-                    max_total=limit,
-                )
+                if search_text and not filters and not sort_by:
+                    grouped = await self.store.search_all_collections(
+                        search_text=search_text,
+                        limit_per_collection=min(5, limit),
+                        max_total=limit,
+                    )
+                else:
+                    grouped = []
+                    total_found = 0
+                    for col_meta in await self.store.list_collections():
+                        if total_found >= limit:
+                            break
+                        _, matched_rows = await self.store.query_collection(
+                            str(col_meta["collection_name"]),
+                            search_text=search_text,
+                            filters=filters,
+                            sort_by=sort_by,
+                            sort_order=sort_order,
+                            limit=limit - total_found,
+                        )
+                        if matched_rows:
+                            grouped.append((col_meta, matched_rows))
+                            total_found += len(matched_rows)
                 results_payload: list[dict[str, Any]] = []
                 evidence: list[SearchResult] = []
                 for meta, rows in grouped:
@@ -462,17 +487,23 @@ class MongoCsvTool:
             try:
                 async def _run_native() -> str:
                     async with timed_inference_slot(inference_gate):
-                        return await llm_client.generate_with_tools(
-                            system_prompt=CSV_TOOL_PLANNER_SYSTEM_PROMPT,
-                            user_prompt=user_prompt,
+                        return await call_llm_generate_with_tools(
+                            llm_client,
+                            CSV_TOOL_PLANNER_SYSTEM_PROMPT,
+                            user_prompt,
                             tools=self.get_tool_definitions(),
                             tool_executor=_tool_executor,
                             max_tool_rounds=3,
+                            temperature=0.0,
+                            think=False,
+                            options={"num_predict": 256},
                             should_stop=lambda: bool(collected_evidence),
                         )
 
                 await asyncio.wait_for(_run_native(), timeout=timeout_seconds)
-                return collected_evidence
+                if collected_evidence:
+                    return collected_evidence
+                logger.info("Tool calling nativo no devolvió evidencia; intentando fallback JSON.")
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     f"Tool calling nativo falló en MongoCsvTool (usando fallback JSON): {exc}"
@@ -482,9 +513,13 @@ class MongoCsvTool:
         try:
             async def _run_json() -> str:
                 async with timed_inference_slot(inference_gate):
-                    return await llm_client.generate(
-                        system_prompt=CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT,
-                        user_prompt=user_prompt,
+                    return await call_llm_generate(
+                        llm_client,
+                        CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT,
+                        user_prompt,
+                        temperature=0.0,
+                        think=False,
+                        options={"num_predict": 256},
                     )
 
             raw = await asyncio.wait_for(_run_json(), timeout=timeout_seconds)
@@ -494,7 +529,116 @@ class MongoCsvTool:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"No se pudo planificar consulta CSV en MongoDB: {exc}")
 
+        if not collected_evidence:
+            fallback_results = await self._deterministic_spell_fallback(cleaned_query)
+            for item in fallback_results:
+                if item.chunk_id not in seen_ids:
+                    seen_ids.add(item.chunk_id)
+                    collected_evidence.append(item)
+
         return collected_evidence
+
+    async def _deterministic_spell_fallback(self, query: str) -> list[SearchResult]:
+        """Direct MongoDB 'spells' lookup when LLM tool calling and JSON fallback yield no evidence."""
+        spells_meta = await self.store.resolve_collection_metadata(UNIFIED_SPELLS_COLLECTION)
+        if spells_meta is None:
+            return []
+
+        norm_q = _strip_accents(query.lower())
+        columns = list(spells_meta.get("columns") or [])
+        has_spell_word = bool(
+            re.search(
+                r"\b(hechizo|hechizos|spell|spells|conjuro|conjuros|truco|trucos|sortilegio|sortilegios)\b",
+                norm_q,
+            )
+        )
+
+        if has_spell_word and (_LISTING_HINT_RE.search(norm_q) or _RANKING_HINT_RE.search(norm_q)):
+            school_map = {
+                "arcano": "Magia Arcana",
+                "arcanos": "Magia Arcana",
+                "sombra": "Sombras",
+                "sombras": "Sombras",
+                "elune": "Elune",
+                "chi": "Chi",
+                "elemental": "Elemental",
+                "elementales": "Elemental",
+                "luz": "Luz Sagrada",
+                "sagrada": "Luz Sagrada",
+                "naturaleza": "Naturaleza",
+                "nigromancia": "Nigromancia",
+            }
+            school_filter: dict[str, str] | None = None
+            for kw, label in school_map.items():
+                if re.search(rf"\b{kw}\b", norm_q):
+                    school_filter = {"Escuela": label}
+                    break
+            power_cols = pick_power_sort_columns(columns)
+            sort_by = ",".join(power_cols[:2]) if power_cols else None
+            _, rows = await self.store.query_collection(
+                UNIFIED_SPELLS_COLLECTION,
+                filters=school_filter,
+                sort_by=sort_by,
+                sort_order="desc",
+                limit=self.max_rows_per_query,
+            )
+            return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.55) for r in rows]
+
+        # Entity name lookup against 'Nombre' column only (avoids false positives on rules questions)
+        name_col = next((c for c in columns if c.lower() == "nombre"), None)
+        if not name_col:
+            return []
+
+        question_noise = {
+            "cuanto", "cuanta", "cuesta", "coste", "mana", "espiritu", "cordura",
+            "efecto", "hace", "como", "funciona", "cual", "cuales", "que", "sobre",
+            "dime", "explica", "explicame", "tiene", "puede", "puedo", "usa", "usar",
+            "hechizo", "hechizos", "spell", "spells", "conjuro", "conjuros",
+            "es", "son", "para", "por", "con", "en",
+        }
+        tokens = re.findall(r"[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9]+", query)
+        content_tokens = [
+            tok for tok in tokens
+            if _strip_accents(tok.lower()) not in question_noise
+        ]
+        # Build candidate phrases by trimming leading/trailing connector stopwords
+        trimmed = list(content_tokens)
+        connectors = {"de", "del", "la", "las", "el", "los", "un", "una", "y", "o"}
+        while trimmed and _strip_accents(trimmed[0].lower()) in connectors:
+            trimmed.pop(0)
+        while trimmed and _strip_accents(trimmed[-1].lower()) in connectors:
+            trimmed.pop()
+
+        if len(trimmed) >= 1:
+            phrase = " ".join(trimmed)
+            if len(phrase) >= 4:
+                _, exact_rows = await self.store.query_collection(
+                    UNIFIED_SPELLS_COLLECTION,
+                    filters={name_col: phrase},
+                    limit=5,
+                )
+                if exact_rows:
+                    return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.85) for r in exact_rows]
+
+        # Token-level fallback on 'Nombre' only when the query expresses explicit spell lookup intent
+        # and is not an analytical, comparative, or general mechanics question.
+        if not has_spell_word or is_analytical_or_rules_query(query):
+            return []
+
+        distinctive = [
+            tok for tok in trimmed
+            if len(tok) >= 4 and _strip_accents(tok.lower()) not in _SEARCH_STOPWORDS
+        ]
+        for tok in distinctive:
+            _, tok_rows = await self.store.query_collection(
+                UNIFIED_SPELLS_COLLECTION,
+                filters={name_col: tok},
+                limit=5,
+            )
+            if tok_rows:
+                return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.6) for r in tok_rows]
+
+        return []
 
     @staticmethod
     def _parse_json_tool_calls(raw_output: str) -> list[dict[str, Any]]:

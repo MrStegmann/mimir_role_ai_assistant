@@ -18,6 +18,7 @@ from dmai_agent.graph.rules_rag.prompts import (
     build_query_construction_prompt,
 )
 from dmai_agent.graph.rules_rag.schemas import AutonomousQuerySet, CleanTurn
+from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, extract_structured_output
 
 _IMPLICIT_REFERENCE_RE = re.compile(
@@ -78,9 +79,13 @@ async def construct_autonomous_queries(
 
     async def _invoke() -> str:
         async with timed_inference_slot(inference_gate):
-            return await llm_client.generate(
-                system_prompt=QUERY_CONSTRUCTION_SYSTEM_PROMPT,
-                user_prompt=prompt,
+            return await call_llm_generate(
+                llm_client,
+                QUERY_CONSTRUCTION_SYSTEM_PROMPT,
+                prompt,
+                temperature=0.0,
+                think=False,
+                options={"num_predict": 256},
             )
 
     try:

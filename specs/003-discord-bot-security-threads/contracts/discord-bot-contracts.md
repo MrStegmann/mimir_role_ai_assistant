@@ -1,39 +1,33 @@
-# Contracts: Bot de Discord, Seguridad, Hilos Privados y Consumo Directo de Ollama
+# Contracts: Bot de Discord, Seguridad, Hilos Privados e Integración con `api-agent`
 
 **Feature**: `003-discord-bot-security-threads`  
-**Date**: 2026-12-02  
+**Date**: 2026-12-17  
 **Spec**: [spec.md](spec.md)
 
 ## 1. Interfaz de Discord (Slash Commands y Eventos)
 
-### 1.1 Slash Command `/asistente`
+### 1.1 Slash Commands Exclusivos en `SPECIALIZED_CHANNEL_ID`
 
-- **Nombre**: `/asistente`
-- **Descripción**: `Inicia una sesión privada con el asistente de rol`
-- **Ámbito**: Servidor configurado (`GUILD_ID`), restringido funcionalmente al canal `SPECIALIZED_CHANNEL_ID`.
-- **Precondiciones**:
-  - `interaction.guild_id == settings.guild_id`
-  - `interaction.channel_id == settings.specialized_channel_id`
-  - El invocador posee `settings.player_role_id` en el servidor.
-- **Respuesta en éxito**:
-  - Crea un hilo `ChannelType.private_thread` con `invitable=False` y `auto_archive_duration=1440`.
-  - Añade únicamente a `interaction.user` al hilo.
-  - Persiste `ThreadSessionRecord` en MongoDB (`discord_threads`) vía `MONGO_URI`.
-  - Envía un mensaje de bienvenida dentro del hilo privado.
-  - Responde de forma efímera (`ephemeral=True`) al invocador confirmando la creación y enlazando al hilo.
-- **Respuesta en fallo de autorización o canal incorrecto**:
-  - Responde de forma efímera (`ephemeral=True`) sin revelar IDs internos ni crear ningún hilo.
+Todos los comandos slash están restringidos a `GUILD_ID`, `SPECIALIZED_CHANNEL_ID` y usuarios con `PLAYER_ROLE_ID`. Crean o vinculan hilos `ChannelType.private_thread` (`invitable=False`, `auto_archive_duration=1440`) exclusivos para el usuario creador:
+
+- **`/asistente`**: Inicia una sesión privada general de consultas de reglas/hechizos con `api-agent`.
+- **`/ficha` (`crear` | `ver` | `editar`)**: Crea o vincula un hilo privado exclusivo para creación guiada por nodos y gestión de la ficha de personaje del jugador en MongoDB vía `api-agent`.
+- **`/campana` (`crear` | `ver` | `actualizar`)**: Crea o vincula un hilo privado exclusivo para crear o gestionar campañas del jugador vía `api-agent`.
+- **`/guardar` / `/notas` (`agregar` | `listar` | `buscar`)**: Crea o vincula un hilo privado exclusivo para guardar y consultar notas/información de partida vía `api-agent`.
+
+- **Respuesta en fallo de autorización, canal incorrecto o acceso de tercero a entidad ajena**:
+  - Responde de forma efímera (`ephemeral=True`) sin revelar IDs internos ni crear hilos.
 
 ### 1.2 Evento `on_message` — Mensajes Directos (`discord.DMChannel`)
 
 - **Filtro inicial**: Ignorar si `message.author.bot` o si el contenido está vacío/solo espacios.
-- **Guardia de seguridad (previa a cualquier llamada a Ollama)**:
+- **Guardia de seguridad (previa a cualquier llamada a `api-agent`)**:
   - Verifica membresía en `GUILD_ID` y posesión de `PLAYER_ROLE_ID`.
-  - Si falla: responde en el DM con el aviso genérico `"Acceso denegado. No tienes permisos para usar este asistente."` y **no** realiza ninguna petición HTTP a `{OLLAMA_BASE_URL}`.
+  - Si falla: responde en el DM con `"Acceso denegado. No tienes permisos para usar este asistente."` y **no** realiza ninguna petición HTTP a `{AGENT_API_URL}`.
 - **Enrutamiento autorizado**:
   - `session_key = f"discord:dm:{message.author.id}"`
   - Verifica cooldown por usuario (`USER_COOLDOWN_SECONDS`).
-  - Adquiere el lock FIFO de `session_key`, carga el historial aislado de la sesión, activa `async with message.channel.typing():`, invoca `OllamaClient.chat(...)`, persiste el turno en caso de éxito y entrega la respuesta fragmentada con `split_discord_message()`.
+  - Adquiere el lock FIFO de `session_key`, activa `async with message.channel.typing():`, invoca `AgentClient.query(...)` (`POST {AGENT_API_URL}/agent/query`), registra el intercambio en `discord_session_history` y entrega la respuesta fragmentada con `split_discord_message()`.
 
 ### 1.3 Evento `on_message` — Hilos Privados (`discord.Thread`)
 
@@ -41,83 +35,65 @@
   - Ignorar si `message.author.bot`.
   - Verificar `message.channel.parent_id == settings.specialized_channel_id`.
   - Consultar `ThreadSessionStore.get_by_thread_id(message.channel.id)` en caché / MongoDB (`MONGO_URI`). Si el hilo no está registrado en `discord_threads`, ignorar silenciosamente.
-- **Validación de propiedad y rol activo (previa a cualquier llamada a Ollama)**:
-  - Si `message.author.id != thread_session.owner_user_id`: ignorar silenciosamente (sin responder, sin alterar el historial y sin llamar a Ollama).
-  - Re-verificar que `message.author` sigue perteneciendo a `GUILD_ID` y mantiene `PLAYER_ROLE_ID`. Si perdió el rol o salió del servidor: responder brevemente que no tiene permisos activos y **no** llamar a Ollama.
+- **Validación de propiedad y rol activo (previa a cualquier llamada a `api-agent`)**:
+  - Si `message.author.id != thread_session.owner_user_id`: ignorar silenciosamente (sin responder, sin alterar el historial y sin llamar a `api-agent`).
+  - Re-verificar que `message.author` sigue perteneciendo a `GUILD_ID` y mantiene `PLAYER_ROLE_ID`. Si perdió el rol o salió del servidor: responder brevemente que no tiene permisos activos y **no** llamar a `api-agent`.
 - **Enrutamiento autorizado**:
   - `session_key = thread_session.session_key` (`discord:thread:<thread_id>`)
-  - Actualiza `last_activity_at`, verifica cooldown por usuario, adquiere el lock FIFO de `session_key`, carga el historial aislado de ese hilo, activa `typing()`, invoca `OllamaClient.chat(...)`, persiste el turno en caso de éxito y envía la respuesta fragmentada con `split_discord_message()`.
+  - Actualiza `last_activity_at`, verifica cooldown por usuario, adquiere el lock FIFO de `session_key`, activa `typing()`, invoca `AgentClient.query(...)`, registra en `discord_session_history` y envía la respuesta fragmentada con `split_discord_message()`.
 
 ---
 
-## 2. Contrato HTTP Consumido (Ollama Local)
+## 2. Contrato HTTP Consumido (`api-agent`)
 
-El servicio `discord-bot` consume directamente la API HTTP de la instancia local de **Ollama** configurada exclusivamente mediante `OLLAMA_BASE_URL` y `OLLAMA_MODEL` en `.env`, utilizando un `httpx.AsyncClient` compartido y validación Pydantic v2 (`discord/src/dmai_discord/ollama_client.py`).
+El servicio `discord-bot` consume exclusivamente la API HTTP de **`api-agent`** configurada mediante `AGENT_API_URL` y `AGENT_API_TIMEOUT_SECONDS` en `.env`, utilizando un `httpx.AsyncClient` compartido y validación Pydantic v2 (`discord/src/dmai_discord/agent_client.py`). Queda **prohibida** la conexión directa desde `discord-bot` hacia Ollama (`/api/chat`).
 
-### Interfaz Pública de `OllamaClient`
+### Interfaz Pública de `AgentClient`
 
 ```python
-class OllamaClient:
+class AgentClient:
     def __init__(
         self,
         *,
-        base_url: str,               # Obligatorio (sin default); validado http(s):// con host
-        model: str,                  # Obligatorio (sin default); no vacío tras strip()
+        base_url: str,               # Obligatorio (AGENT_API_URL en .env, sin default)
         timeout_seconds: float = 120.0,
-        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         http_client: httpx.AsyncClient | None = None,
     ) -> None: ...
 
-    async def chat(
+    async def query(
         self,
         *,
         session_key: str,
-        user_message: str,
-        history: Sequence[OllamaChatMessage] = (),
-    ) -> OllamaChatResponse: ...
+        query: str,
+        user_id: str | None = None,
+    ) -> AgentQueryResponse: ...
 
     async def aclose(self) -> None: ...
 ```
 
-### `POST {OLLAMA_BASE_URL}/api/chat`
+### `POST {AGENT_API_URL}/agent/query`
 
-**Request JSON (`OllamaChatRequest`)**:
+**Request JSON (`AgentQueryRequest`)**:
 ```json
 {
-  "model": "<valor-de-OLLAMA_MODEL-en-.env>",
-  "stream": false,
-  "messages": [
-    {
-      "role": "system",
-      "content": "Eres DMAI, un asistente de rol amigable y claro para jugadores..."
-    },
-    {
-      "role": "user",
-      "content": "Quiero crear un elfo explorador."
-    },
-    {
-      "role": "assistant",
-      "content": "¡Perfecto! Empecemos eligiendo tus atributos y talentos iniciales..."
-    },
-    {
-      "role": "user",
-      "content": "¿Qué talentos encajan mejor con ese concepto?"
-    }
-  ]
+  "session_key": "discord:thread:1234567890",
+  "query": "¿Cómo funciona el hechizo Toque de Muerte?"
 }
 ```
 
-**Reglas de petición**:
-- `model` DEBE provenir exclusivamente de `settings.OLLAMA_MODEL` (nunca hardcodeado).
-- `stream` DEBE ser `false`.
-- `messages` incluye:
-  1. Mensaje `system` con las instrucciones base del asistente de rol.
-  2. Historial previo aislado del `session_key` actual (acotado por `SESSION_HISTORY_WINDOW`), solo roles `user` y `assistant`.
-  3. Nuevo mensaje `user` del jugador (texto recortado a `1..4000` caracteres si excede el máximo permitido).
-- Timeout HTTP gobernado por `OLLAMA_TIMEOUT_SECONDS`.
-
-**Response JSON esperada (`OllamaChatResponse` - HTTP 200, `extra="ignore"`)**:
+**Response JSON esperada (`AgentQueryResponse` - HTTP 200, `extra="ignore"`)**:
 ```json
+{
+  "session_key": "discord:thread:1234567890",
+  "response": "### Toque de Muerte\n...",
+  "intent": "rules_query",
+  "decision": "llm_generated",
+  "sources": ["hechizos_de_nigromancia.csv :: Toque de Muerte"],
+  "llm_invoked": true,
+  "persistence_available": true,
+  "next_suggested_step": null
+}
+```
 {
   "model": "<valor-de-OLLAMA_MODEL-en-.env>",
   "message": {

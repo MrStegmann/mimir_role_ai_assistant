@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord.ext import commands
 from loguru import logger
 
+from dmai_discord.agent_client import AgentClient, AgentClientError, AgentEmptyResponseError
 from dmai_discord.auth import check_player_authorization
 from dmai_discord.config import DiscordBotSettings
 from dmai_discord.history_store import SessionHistoryStore
-from dmai_discord.ollama_client import (
-    OllamaClient,
-    OllamaClientError,
-    OllamaEmptyResponseError,
-)
 from dmai_discord.rate_limiter import UserRateLimiter
 from dmai_discord.session_queue import SessionQueueManager
 from dmai_discord.splitter import split_discord_message
@@ -55,9 +51,10 @@ class DMAIDiscordBot(commands.Bot):
     def __init__(
         self,
         settings: DiscordBotSettings,
-        ollama_client: OllamaClient,
         thread_store: ThreadSessionStore,
         history_store: SessionHistoryStore,
+        agent_client: AgentClient | None = None,
+        ollama_client: Any | None = None,
         session_queue: SessionQueueManager | None = None,
         rate_limiter: UserRateLimiter | None = None,
         mongo_client: Any | None = None,
@@ -68,6 +65,7 @@ class DMAIDiscordBot(commands.Bot):
             help_command=None,
         )
         self.settings = settings
+        self.agent_client = agent_client
         self.ollama_client = ollama_client
         self.thread_store = thread_store
         self.history_store = history_store
@@ -79,7 +77,7 @@ class DMAIDiscordBot(commands.Bot):
         self._register_slash_commands()
 
     def _register_slash_commands(self) -> None:
-        """Register the /asistente application command on the bot CommandTree."""
+        """Register /asistente, /ficha, /campana, and /notas on the bot CommandTree."""
 
         @self.tree.command(
             name="asistente",
@@ -87,6 +85,27 @@ class DMAIDiscordBot(commands.Bot):
         )
         async def asistente_command(interaction: discord.Interaction) -> None:
             await self.handle_asistente_command(interaction)
+
+        @self.tree.command(
+            name="ficha",
+            description="Abre un hilo privado exclusivo para crear o gestionar tu ficha de personaje",
+        )
+        async def ficha_command(interaction: discord.Interaction) -> None:
+            await self.handle_ficha_command(interaction)
+
+        @self.tree.command(
+            name="campana",
+            description="Abre un hilo privado exclusivo para crear o gestionar tu campaña",
+        )
+        async def campana_command(interaction: discord.Interaction) -> None:
+            await self.handle_campana_command(interaction)
+
+        @self.tree.command(
+            name="notas",
+            description="Abre un hilo privado exclusivo para guardar y consultar tus notas de partida",
+        )
+        async def notas_command(interaction: discord.Interaction) -> None:
+            await self.handle_notas_command(interaction)
 
     async def setup_hook(self) -> None:
         """Initialize MongoDB thread/history indexes and sync application commands to GUILD_ID."""
@@ -118,20 +137,21 @@ class DMAIDiscordBot(commands.Bot):
         """Return the configured Guild object from cache."""
         return self.get_guild(self.settings.guild_id)
 
-    async def handle_asistente_command(self, interaction: Any) -> None:
-        """Handle /asistente execution: verify guild, channel, and player role before creating a private thread."""
+    async def _create_exclusive_private_thread(
+        self,
+        interaction: Any,
+        *,
+        purpose: Literal["assistant", "character", "campaign", "notes"],
+        prefix: str,
+        welcome_text: str,
+    ) -> None:
+        """Validate guild, SPECIALIZED_CHANNEL_ID, and PLAYER_ROLE_ID, then create an exclusive private thread."""
         if interaction.guild_id != self.settings.guild_id:
-            await interaction.response.send_message(
-                SLASH_UNAUTHORIZED_MESSAGE,
-                ephemeral=True,
-            )
+            await interaction.response.send_message(SLASH_UNAUTHORIZED_MESSAGE, ephemeral=True)
             return
 
         if interaction.channel_id != self.settings.specialized_channel_id:
-            await interaction.response.send_message(
-                SLASH_WRONG_CHANNEL_MESSAGE,
-                ephemeral=True,
-            )
+            await interaction.response.send_message(SLASH_WRONG_CHANNEL_MESSAGE, ephemeral=True)
             return
 
         guild = interaction.guild or self._resolve_authorized_guild()
@@ -141,13 +161,8 @@ class DMAIDiscordBot(commands.Bot):
             player_role_id=self.settings.player_role_id,
         )
         if not auth_result.authorized:
-            logger.info(
-                f"Rechazo de /asistente para user_id={interaction.user.id}: {auth_result.reason}"
-            )
-            await interaction.response.send_message(
-                SLASH_UNAUTHORIZED_MESSAGE,
-                ephemeral=True,
-            )
+            logger.info(f"Rechazo de /{prefix} para user_id={interaction.user.id}: {auth_result.reason}")
+            await interaction.response.send_message(SLASH_UNAUTHORIZED_MESSAGE, ephemeral=True)
             return
 
         channel = interaction.channel
@@ -161,7 +176,7 @@ class DMAIDiscordBot(commands.Bot):
         display_name = getattr(interaction.user, "display_name", None) or getattr(
             interaction.user, "name", str(interaction.user.id)
         )
-        thread_name = f"asistente-{display_name}"[:100]
+        thread_name = f"{prefix}-{display_name}"[:100]
 
         try:
             thread = await channel.create_thread(
@@ -176,29 +191,75 @@ class DMAIDiscordBot(commands.Bot):
                 owner_user_id=interaction.user.id,
                 guild_id=self.settings.guild_id,
                 channel_id=self.settings.specialized_channel_id,
-            )
-            welcome_text = THREAD_WELCOME_TEMPLATE.format(
-                mention=getattr(interaction.user, "mention", f"<@{interaction.user.id}>")
+                thread_purpose=purpose,
             )
             await thread.send(welcome_text)
 
             thread_mention = getattr(thread, "mention", f"<#{thread.id}>")
             await interaction.response.send_message(
-                f"✅ Tu sesión privada con el asistente está lista en {thread_mention}.",
+                f"✅ Tu sesión privada exclusiva está lista en {thread_mention}.",
                 ephemeral=True,
             )
             logger.info(
-                f"Hilo privado creado thread_id={thread.id} para owner_user_id={interaction.user.id}"
+                f"Hilo privado creado ({purpose}) thread_id={thread.id} para owner_user_id={interaction.user.id}"
             )
         except Exception as exc:
             logger.error(
-                f"Error creando hilo privado en /asistente para user_id={interaction.user.id}: {exc}"
+                f"Error creando hilo privado en /{prefix} para user_id={interaction.user.id}: {exc}"
             )
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     "⚠️ Ocurrió un error al crear tu hilo privado. Por favor, inténtalo de nuevo.",
                     ephemeral=True,
                 )
+
+    async def handle_asistente_command(self, interaction: Any) -> None:
+        """Handle /asistente execution in SPECIALIZED_CHANNEL_ID."""
+        mention = getattr(interaction.user, "mention", f"<@{interaction.user.id}>")
+        await self._create_exclusive_private_thread(
+            interaction,
+            purpose="assistant",
+            prefix="asistente",
+            welcome_text=THREAD_WELCOME_TEMPLATE.format(mention=mention),
+        )
+
+    async def handle_ficha_command(self, interaction: Any) -> None:
+        """Handle /ficha execution in SPECIALIZED_CHANNEL_ID for guided node-based character creation."""
+        mention = getattr(interaction.user, "mention", f"<@{interaction.user.id}>")
+        await self._create_exclusive_private_thread(
+            interaction,
+            purpose="character",
+            prefix="ficha",
+            welcome_text=(
+                f"¡Hola {mention}! Este es tu hilo privado exclusivo para crear o gestionar tu **ficha de personaje**.\n"
+                "Dime qué raza, atributos, profesión o hechizos quieres definir y te guiaré paso a paso."
+            ),
+        )
+
+    async def handle_campana_command(self, interaction: Any) -> None:
+        """Handle /campana execution in SPECIALIZED_CHANNEL_ID for campaign management."""
+        mention = getattr(interaction.user, "mention", f"<@{interaction.user.id}>")
+        await self._create_exclusive_private_thread(
+            interaction,
+            purpose="campaign",
+            prefix="campana",
+            welcome_text=(
+                f"¡Hola {mention}! Este es tu hilo privado exclusivo para gestionar tus **campañas**.\n"
+                "Puedes crear, consultar o actualizar tus campañas aquí."
+            ),
+        )
+
+    async def handle_notas_command(self, interaction: Any) -> None:
+        """Handle /notas execution in SPECIALIZED_CHANNEL_ID for saved notes."""
+        mention = getattr(interaction.user, "mention", f"<@{interaction.user.id}>")
+        await self._create_exclusive_private_thread(
+            interaction,
+            purpose="notes",
+            prefix="notas",
+            welcome_text=(
+                f"¡Hola {mention}! Este es tu hilo privado exclusivo para guardar y consultar **notas e información de partida**."
+            ),
+        )
 
     async def on_message(self, message: Any) -> None:
         """Route incoming messages from authorized DMs or registered private threads in SPECIALIZED_CHANNEL_ID."""
@@ -375,86 +436,43 @@ class DMAIDiscordBot(commands.Bot):
                 return
 
         async with self.session_queue.session_lock(session_key):
-            history = await self.history_store.get_recent_messages(
-                session_key=session_key,
-                limit=self.settings.session_history_window,
-            )
-
             try:
                 async with channel.typing():
-                    context_api_url = getattr(self.settings, "rag_context_api_url", None)
                     logger.info(
-                        f"Despachando consulta autorizada "
-                        f"(session_key={session_key}, user_id={user_id}, "
-                        f"content_len={len(query_text)}, "
-                        f"rag_context_enabled={bool(context_api_url)})"
+                        f"Despachando consulta autorizada a api-agent "
+                        f"(session_key={session_key}, user_id={user_id}, content_len={len(query_text)})"
                     )
-                    if context_api_url and hasattr(self.ollama_client, "fetch_guarded_context"):
-                        guarded = await self.ollama_client.fetch_guarded_context(
-                            context_api_url=context_api_url,
+                    if self.agent_client is not None:
+                        agent_response = await self.agent_client.query(
                             session_key=session_key,
                             query=query_text,
-                            recent_history=history[-4:],
-                            timeout_seconds=getattr(
-                                self.settings, "rag_context_timeout_seconds", 60.0
-                            ),
+                            user_id=str(user_id),
                         )
-                        if not guarded.allow_llm:
-                            cutoff_text = (guarded.cutoff_message or "").strip()
-                            if not cutoff_text:
-                                logger.warning(
-                                    f"Contexto RAG devolvió allow_llm=False sin cutoff_message "
-                                    f"(session_key={session_key}, intent={guarded.intent}, "
-                                    f"decision={guarded.decision}, reason=empty_cutoff_message). "
-                                    f"Enviando fallback determinista."
-                                )
-                                cutoff_text = EMPTY_CUTOFF_FALLBACK_MESSAGE
-                            else:
-                                logger.info(
-                                    f"Consulta cortada por guardrail RAG "
-                                    f"(session_key={session_key}, intent={guarded.intent}, "
-                                    f"decision={guarded.decision}, cutoff_len={len(cutoff_text)}, "
-                                    f"reason=allow_llm_false)"
-                                )
-                            try:
-                                await self.history_store.append_exchange(
-                                    session_key=session_key,
-                                    user_content=query_text,
-                                    assistant_content=cutoff_text,
-                                )
-                            except Exception as exc:
-                                logger.exception(
-                                    f"Error inesperado persistiendo historial de cutoff "
-                                    f"(session_key={session_key}, reason=history_append_failed): {exc}"
-                                )
-                            for chunk in split_discord_message(
-                                cutoff_text,
-                                max_len=self.settings.discord_max_message_len,
-                            ):
-                                await channel.send(chunk)
-                            return
-
-                        ollama_response = await self.ollama_client.chat(
+                        response_text = agent_response.response.strip()
+                    elif self.ollama_client is not None:
+                        history = await self.history_store.get_recent_messages(
                             session_key=session_key,
-                            user_message=guarded.user_prompt or query_text,
-                            history=(),
-                            system_prompt_override=guarded.system_prompt,
+                            limit=self.settings.session_history_window,
                         )
-                    else:
                         ollama_response = await self.ollama_client.chat(
                             session_key=session_key,
                             user_message=query_text,
                             history=history,
                         )
-            except OllamaClientError as exc:
+                        response_text = (ollama_response.message.content or "").strip()
+                    else:
+                        raise AgentEmptyResponseError("No hay cliente api-agent configurado.")
+            except AgentClientError as exc:
                 logger.warning(
-                    f"Error de cliente Ollama/RAG manejado "
-                    f"(session_key={session_key}, reason={exc.reason}, "
-                    f"status_code={exc.status_code})"
+                    f"Error de cliente api-agent manejado "
+                    f"(session_key={session_key}, reason={exc.reason}, status_code={exc.status_code})"
                 )
                 await channel.send(exc.user_message)
                 return
             except Exception as exc:
+                if hasattr(exc, "user_message"):
+                    await channel.send(getattr(exc, "user_message"))
+                    return
                 logger.exception(
                     f"Error inesperado procesando consulta en sesión {session_key}: {exc}"
                 )
@@ -463,15 +481,14 @@ class DMAIDiscordBot(commands.Bot):
                 )
                 return
 
-            response_text = (ollama_response.message.content or "").strip()
             if "Fuentes del manual:" in response_text:
                 response_text = response_text.split("Fuentes del manual:", 1)[0].rstrip()
             if not response_text:
                 logger.warning(
-                    f"Respuesta vacía tras consulta a Ollama "
+                    f"Respuesta vacía tras consulta a api-agent "
                     f"(session_key={session_key}, reason=empty_response)"
                 )
-                await channel.send(OllamaEmptyResponseError().user_message)
+                await channel.send(AgentEmptyResponseError().user_message)
                 return
 
             try:

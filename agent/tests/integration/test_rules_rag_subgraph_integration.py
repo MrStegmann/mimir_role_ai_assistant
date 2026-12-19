@@ -299,3 +299,73 @@ async def test_top_level_router_sends_out_of_domain_to_subgraph_fr003() -> None:
     assert state["llm_invoked"] is False
     assert retriever.calls == []
     assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_rules_query_with_spell_substring_not_hijacked_by_csv_tool(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    from dmai_agent.persistence.csv_catalog_store import CsvCatalogStore
+    from dmai_agent.rag.schemas import SearchResult
+    from dmai_agent.tools.csv_mongo_tool import MongoCsvTool
+
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="elemental_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Escudo de Tierra,Elemental,Rápido,Defensiva,3,2d4\n"
+            "Escudo de Relámpagos,Elemental,Rápido,Defensiva,3,1d4\n"
+            "Armadura de arrabio,Abjuración,Básico,Defensiva,4,+2\n"
+            "Golpe de Punto Vital,Chi,Truco,Ofensiva,0,1d4\n"
+        ),
+    )
+    csv_tool = MongoCsvTool(store=store)
+
+    retriever = FakeHybridRetriever(
+        results=[
+            SearchResult(
+                chunk_id="combate-escudo-1",
+                text="Al bloquear con escudo tras fallar Defensa Robusta, el escudo absorbe el daño tras restar su Red. Física.",
+                score=0.91,
+                payload=ChunkPayload(
+                    doc_id="guia_combate",
+                    tipo="regla",
+                    categoria="combate",
+                    nivel_rango="general",
+                    fuente="guia_combate.md :: Bloqueo con escudo",
+                ),
+            )
+        ]
+    )
+
+    class EmptyToolLLM(ScriptedLLMClient):
+        supports_tools = True
+
+        async def generate_with_tools(self, **kwargs) -> str:
+            return ""
+
+    llm = EmptyToolLLM(
+        RouteResponder(
+            drafts=["El escudo absorbe el daño tras restar su Red. Física y se evalúa rotura."],
+            verdicts=[True],
+        )
+    )
+    subgraph = build_rules_rag_subgraph(
+        llm_client=llm,
+        retriever=retriever,
+        csv_tool=csv_tool,
+        score_threshold=0.48,
+    )
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:shield-rule",
+            "query": "En combate, ¿qué ocurre al bloquear con escudo si fallo Defensa Robusta?",
+        }
+    )
+
+    assert result["decision"] == "llm_generated"
+    assert result["llm_invoked"] is True
+    assert "Aquí tienes los hechizos encontrados en el manual según tu consulta:" not in result["response"]
+    assert "absorbe" in result["response"].lower()

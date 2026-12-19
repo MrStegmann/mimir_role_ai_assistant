@@ -25,7 +25,10 @@ from tests.conftest import (
 
 
 def test_derive_csv_collection_name_matches_filename_and_protects_reserved() -> None:
-    assert derive_csv_collection_name("arcane_spells.csv") == "arcane_spells"
+    assert derive_csv_collection_name("arcane_spells.csv") == "spells"
+    assert derive_csv_collection_name("shadow_spells.csv") == "spells"
+    assert derive_csv_collection_name("hechizos_de_elune.csv") == "spells"
+    assert derive_csv_collection_name("elemental_spells.csv") == "spells"
     assert derive_csv_collection_name("heroics-examples.csv") == "heroics_examples"
     assert derive_csv_collection_name("Rasgos Positivos.csv") == "rasgos_positivos"
     # Reserved system collection names get a safe csv_ prefix
@@ -48,22 +51,23 @@ async def test_csv_catalog_store_import_query_update_delete(
 
     store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
     meta = await store.import_csv_file(csv_file)
-    assert meta["collection_name"] == "arcane_spells"
+    assert meta["collection_name"] == "spells"
     assert meta["row_count"] == 2
     assert "Maná" in meta["columns"]
+    assert "Escuela" in meta["columns"]
 
     # Collection exists with exact rows
     listed = await store.list_collections()
     assert len(listed) == 1
-    assert listed[0]["collection_name"] == "arcane_spells"
+    assert listed[0]["collection_name"] == "spells"
 
     # Accent-insensitive and case-insensitive search_text
-    _, rows = await store.query_collection("arcane_spells", search_text="explosion de fuego")
+    _, rows = await store.query_collection("spells", search_text="explosion de fuego")
     assert len(rows) == 1
     assert rows[0]["Nombre"] == "Explosión de fuego"
 
     # Column filter (even without accent on column name)
-    _, rows_mana = await store.query_collection("arcane_spells", filters={"mana": "5"})
+    _, rows_mana = await store.query_collection("spells", filters={"mana": "5"})
     assert len(rows_mana) == 1
     assert rows_mana[0]["Nombre"] == "Bola de fuego"
 
@@ -75,13 +79,13 @@ async def test_csv_catalog_store_import_query_update_delete(
     )
     meta2 = await store.import_csv_file(csv_file)
     assert meta2["row_count"] == 1
-    assert len(fake_mongo_client["dmai_test"]["arcane_spells"].docs) == 1
+    assert len(fake_mongo_client["dmai_test"]["spells"].docs) == 1
 
     # Delete removes data and metadata
     deleted = await store.delete_csv_collection("arcane_spells")
     assert deleted is True
     assert await store.list_collections() == []
-    assert fake_mongo_client["dmai_test"]["arcane_spells"].docs == []
+    assert fake_mongo_client["dmai_test"]["spells"].docs == []
 
 
 @pytest.mark.asyncio
@@ -301,7 +305,9 @@ async def test_rules_rag_subgraph_answers_csv_query_even_when_qdrant_returns_emp
     )
 
     assert result["decision"] == "llm_generated"
-    assert "5 de Maná" in result["response"]
+    assert "### Bola de fuego" in result["response"]
+    assert "| Coste (Maná) |" in result["response"]
+    assert "| No especificado en el manual | 5 | 2 |" in result["response"]
     assert result["sources"] == ["arcane_spells.csv :: Fila 2 (Bola de fuego)"]
     assert result["max_score"] == 1.0
 
@@ -332,16 +338,22 @@ async def test_ingest_csv_directory_imports_real_manual_csvs(
         registry=registry,
     )
     expected_csv_count = len(list(manual_dir.glob("*.csv")))
-    assert len(records) == expected_csv_count
+    # grimorio_de_hechizos_de_elune.csv is deduplicated against hechizos_de_elune.csv
+    assert len(records) == expected_csv_count - 1
     assert expected_csv_count > 0
     assert all(r.file_type == "csv" and r.status == "indexed" and r.chunk_count > 0 for r in records)
 
     collections = await csv_store.list_collections()
-    assert len(collections) == expected_csv_count
     names = {c["collection_name"] for c in collections}
-    assert "arcane_spells" in names
+    assert "spells" in names
+    assert "arcane_spells" not in names
+    assert "shadow_spells" not in names
     assert "rasgos_positivos" in names
     assert "strength_skills" in names
+
+    # Verify Elune spells were not duplicated in 'spells'
+    _, elune_rows = await csv_store.query_collection("spells", search_text="Fuego Estelar Menor")
+    assert len(elune_rows) == 1
 
 
 @pytest.mark.asyncio
@@ -381,3 +393,124 @@ async def test_mongo_csv_tool_no_top_n_fallback_on_unmatched_entity_and_scores_p
     assert tok_data["total_returned"] == 1
     assert len(tok_evidence) == 1
     assert tok_evidence[0].score < 1.0
+
+
+@pytest.mark.asyncio
+async def test_unified_spells_collection_multiple_schools_and_scoped_delete(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="arcane_spells.csv",
+        raw_text="Nombre,Tipo,Tipo de hechizo,Maná,Efecto\nBola de fuego,Conjuración,Básico,5,1d8 + Arcano\n",
+    )
+    await store.import_csv_text(
+        filename="shadow_spells.csv",
+        raw_text="Nombre,Tipo,Utilidad,Espíritu,Efecto\nToque corruptor,Sombras,Ofensiva,2,1d4 DoT\n",
+    )
+
+    listed = await store.list_collections()
+    assert len(listed) == 1
+    assert listed[0]["collection_name"] == "spells"
+    assert listed[0]["row_count"] == 2
+    assert "Maná" in listed[0]["columns"]
+    assert "Espíritu" in listed[0]["columns"]
+    assert "Escuela" in listed[0]["columns"]
+
+    # Both schools live in the same 'spells' collection
+    _, shadow_rows = await store.query_collection("spells", search_text="Toque corruptor")
+    assert len(shadow_rows) == 1
+    assert shadow_rows[0]["Escuela"] == "Sombras"
+
+    # Deleting arcane_spells only removes arcane rows, keeping shadow_spells intact
+    deleted = await store.delete_csv_collection("arcane_spells")
+    assert deleted is True
+    listed_after = await store.list_collections()
+    assert len(listed_after) == 1
+    assert listed_after[0]["row_count"] == 1
+    _, remaining = await store.query_collection("spells", search_text="Toque corruptor")
+    assert len(remaining) == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_query_with_llm_falls_back_when_no_native_tool_calls(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="shadow_spells.csv",
+        raw_text="Nombre,Tipo,Tipo de hechizo,Maná,Efecto\nPeste devoradora,Sombras,Potente,8,1d10 DoT\n",
+    )
+    tool = MongoCsvTool(store=store)
+
+    class SilentToolLLM:
+        supports_tools = True
+
+        async def generate_with_tools(self, **kwargs: Any) -> str:
+            # Simulates a model that ignores tools and returns plain text without tool_calls
+            return "Aquí tienes la ficha del hechizo."
+
+        async def generate(self, system_prompt: str, user_prompt: str, **kwargs: Any) -> str:
+            # JSON fallback also returns empty tool_calls
+            return '{"tool_calls": []}'
+
+    llm = SilentToolLLM()
+    evidence = await tool.resolve_query_with_llm(llm, "¿Cuánto maná cuesta Peste devoradora?")
+    assert len(evidence) == 1
+    assert "Peste devoradora" in evidence[0].text
+    assert evidence[0].chunk_id.startswith("mongodb_csv_shadow_spells:")
+
+    # General rules question must NOT trigger false-positive spell fallback
+    rules_evidence = await tool.resolve_query_with_llm(llm, "¿Cómo funciona la iniciativa en combate?")
+    assert rules_evidence == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Si tengo un 1 natural en la 2.ª acción de desplazamiento forzado, ¿cuánto avanzo?",
+        "Si estoy Aturdido y recibo un golpe con daño directo, ¿es crítico?",
+        "¿Qué pasa con Alteración Mental si recibo daño directo?",
+        "Si fallo Defensa Robusta bloqueando con escudo, ¿qué absorbe?",
+        "¿Qué combinación de capas de armadura está prohibida?",
+        "¿Qué ocurre con el tiempo de reutilización (CD) de un hechizo defensivo si se emplea en defensa y la tirada defensiva falla?",
+    ],
+)
+async def test_deterministic_spell_fallback_ignores_rules_queries_with_spell_substrings(
+    fake_mongo_client: FakeAsyncMongoClient,
+    query: str,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="elemental_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Golpe de Punto Vital,Chi,Truco,Ofensiva,0,1d4\n"
+            "Escudo de Tierra,Elemental,Rápido,Defensiva,3,2d4\n"
+            "Armadura de arrabio,Abjuración,Básico,Defensiva,4,+2\n"
+            "Atracción Letal,Nigromancia,Básico,Ofensiva,5,2d6\n"
+            "Comunión Elemental,Elemental,Truco,Utilidad,0,Detección\n"
+            "Defensa Arcana,Arcano,Rápido,Defensiva,2,+2\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+    assert await tool._deterministic_spell_fallback(query) == []
+
+
+@pytest.mark.asyncio
+async def test_deterministic_spell_fallback_still_allows_spell_intent_token_lookup(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="elemental_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Escudo de Tierra,Elemental,Rápido,Defensiva,3,2d4\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+    results = await tool._deterministic_spell_fallback("¿Qué hechizo de escudo existe?")
+    assert len(results) == 1
+    assert "Escudo de Tierra" in results[0].text

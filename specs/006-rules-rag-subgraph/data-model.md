@@ -1,6 +1,6 @@
 # Data Model: Flujo de Consultas al Manual — El Gran Libro de las Cosas (Subgrafo RAG de Reglas y Lore)
 
-**Feature**: `006-rules-rag-subgraph` | **Date**: 2026-12-04 | **Constitución**: v2.0.0
+**Feature**: `006-rules-rag-subgraph` | **Date**: 2026-12-17 | **Constitución**: v4.0.0
 
 Todos los contratos son **Pydantic v2** (`extra="forbid"`, `model_config=ConfigDict(...)`); configuración tipada con `pydantic-settings`. **Cero datos sensibles** (Principio V): no se guardan URIs con credenciales/hosts privados, API keys, tokens Discord/HF, secretos JWT, contraseñas, hashes ni identificadores reales de servidor/roles/canales. Idioma español. Este documento referencia `research.md` y `contracts/rules-rag-contracts.md`.
 
@@ -26,7 +26,7 @@ Estado **fresco por invocación**, **aislado por `session_key`**, sin estado glo
 | `fidelity` | `FidelityVerdict` | salida `fidelity_verify` (FR-014) |
 | `unsupported_claims` | `list[UnsupportedClaim]` | del veredicto; instrucción de corrección en reintento (FR-016) |
 | `decision` | `RulesRAGDecision` | ver §6; mapeo FR-003/017/020 |
-| `response` | `str` | texto final; mensajes fijos exactos; `<1800` ideal (no truncar reglas; SC-006); **sin secretos**; sin historial embebido |
+| `response` | `str` | texto final; tono natural en español o plantilla Markdown determinista de hechizo (FR-021); `<1800` ideal (no truncar reglas; SC-006); **sin secretos**; sin historial embebido |
 | `sources` | `list[str]` | `fuente` únicos (`payload.fuente`, orden de ranking); informativo; **no exigir cita visible**; `AgentQueryResponse.sources` |
 | `max_score` | `float \| None` | máx `score`; `None` si sin resultados |
 | `llm_invoked` | `bool` | `false` en cortes sin inferencia (dominio/umbral); `true` si se usó inferencia |
@@ -133,7 +133,11 @@ Externo `AgentQueryResponse` (sin romper): `session_key,response,intent="rules_q
 
 Knobs del subgrafo (feature spec Assumption; sin alterar contrato funcional; nombres sanitizados): 
 `RULES_RAG_HISTORY_TURNS=4` (2–4); `RULES_RAG_SCORE_THRESHOLD=0.48` (0.45–0.55 recom.; 0–1; **fallback `RAG_SCORE_THRESHOLD`**); `RULES_RAG_PER_QUERY_K=5`; `RULES_RAG_TOTAL_K=6`; `RULES_RAG_MAX_GENERATION_ATTEMPTS=2` (**cap duro 2**, no se excede; SC-004); `RULES_RAG_MAX_ANSWER_CHARS=1800`; `RULES_RAG_REWRITE_TIMEOUT_SECONDS`, `RULES_RAG_VERIFY_TIMEOUT_SECONDS`, `RULES_RAG_RETRIEVAL_TIMEOUT_SECONDS`. 
-Reutiliza: `RAG_SCORE_THRESHOLD`, `RAG_TOP_K`, `RAG_CONTEXT_MAX_CHARS`, `SESSION_HISTORY_WINDOW`, `QDRANT_URI`,`QDRANT_API`,`QDRANT_COLLECTION`, `MONGO_URI`,`MONGODB_DB`, `LLM_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct`, `LLM_MAX_NEW_TOKENS`, `LLM_GENERATION_TIMEOUT_SECONDS`, `INFERENCE_MAX_CONCURRENCY`, `INFERENCE_QUEUE_TIMEOUT_SECONDS`, `EMBEDDING_MODEL_NAME=BAAI/bge-m3`, `DISCORD_MAX_MESSAGE_LEN`. Secretos (`QDRANT_API`,`MONGO_URI`,`DISCORD_TOKEN`,`HF_TOKEN`,`JWT_SECRET`,`ADMIN_PASSWORD_HASH`,...) **solo** por entorno/`.env`, nunca en `specs/`. 
+Reutiliza: `RAG_SCORE_THRESHOLD`, `RAG_TOP_K`, `RAG_CONTEXT_MAX_CHARS`, `SESSION_HISTORY_WINDOW`, `QDRANT_URI`,`QDRANT_API`,`QDRANT_COLLECTION`, `MONGO_URI`,`MONGODB_DB`, `OLLAMA_BASE_URL`, `OLLAMA_MODEL` (modelo único `rol-qwen3:latest`, ~8.2B `Q3_K_M`, `num_ctx = 8192`, sin modelos adicionales), `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_TEMPERATURE`, `OLLAMA_THINK`, `INFERENCE_MAX_CONCURRENCY`, `INFERENCE_QUEUE_TIMEOUT_SECONDS`, `EMBEDDING_MODEL_NAME=BAAI/bge-m3`, `DISCORD_MAX_MESSAGE_LEN`. Secretos (`QDRANT_API`,`MONGO_URI`,`DISCORD_TOKEN`,`HF_TOKEN`,`JWT_SECRET`,`ADMIN_PASSWORD_HASH`,...) **solo** por entorno/`.env`, nunca en `specs/`.
+
+### 10.1 Perfiles de Inferencia por Etapa en `rules_rag`
+- `query_construction`, `fidelity_verify`, `regenerate_once`: perfil corto/estructurado (`temperature=0.0`, `think=False`, `num_predict` acotado opcional).
+- `generate_draft`: perfil conversacional/elaborado (`temperature > 0.0`, p. ej. `0.2`–`0.3` o `OLLAMA_TEMPERATURE`; `think` según perfil/`OLLAMA_THINK`; `options` opcionales `num_predict`, `repeat_penalty`, `top_k`, `top_p`, `num_ctx <= 8192` estable sin cambios por llamada). `DeterministicLLMClient` preserva la `temperature` explícita de `generate_draft` sin forzar `0.0`.
 
 ## 11. Persistencia (MongoDB por URI; sin TinyDB; Principio IV)
 

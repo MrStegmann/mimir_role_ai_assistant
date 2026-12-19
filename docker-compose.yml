@@ -37,7 +37,7 @@ services:
     container_name: dmai-api-agent
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - .env
     environment:
@@ -77,14 +77,11 @@ services:
       - .env
     environment:
       - MONGO_URI=${MONGO_URI}
-      - QDRANT_URI=${QDRANT_URI}
-      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL}
-      - OLLAMA_MODEL=${OLLAMA_MODEL}
-      - OLLAMA_TIMEOUT_SECONDS=${OLLAMA_TIMEOUT_SECONDS:-120.0}
-      - OLLAMA_TEMPERATURE=${OLLAMA_TEMPERATURE:-0.0}
-      - OLLAMA_THINK=${OLLAMA_THINK:-}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - AGENT_API_URL=${AGENT_API_URL}
+      - AGENT_API_TIMEOUT_SECONDS=${AGENT_API_TIMEOUT_SECONDS:-120.0}
+    depends_on:
+      api-agent:
+        condition: service_healthy
 
   backoffice-web:
     build:

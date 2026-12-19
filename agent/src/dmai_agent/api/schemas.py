@@ -8,7 +8,14 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from dmai_agent.graph.state import DecisionType, IntentType
-from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN, CharacterSheet
+from dmai_agent.persistence.schemas import (
+    SESSION_KEY_PATTERN,
+    Campaign,
+    CharacterSheet,
+    ConversationTurn,
+    HistorySearchResult,
+    SavedNote,
+)
 
 
 class AgentQueryRequest(BaseModel):
@@ -21,6 +28,7 @@ class AgentQueryRequest(BaseModel):
         description="Clave única de sesión: discord:thread:<id>, discord:dm:<id> o admin:<session_id>.",
     )
     query: str = Field(..., min_length=1, max_length=4000, description="Consulta del jugador.")
+    user_id: str | None = Field(default=None, max_length=64, description="Identificador opcional del jugador propietario.")
 
     @field_validator("session_key", mode="before")
     @classmethod
@@ -116,6 +124,50 @@ class CharacterSheetResponse(BaseModel):
     character_sheet: CharacterSheet
     next_suggested_step: str
     persistence_available: bool = True
+
+
+class HistorySearchRequest(BaseModel):
+    """Request payload for POST /agent/sessions/{session_key}/history/search."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=500)
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class CampaignCreateRequest(BaseModel):
+    """Request payload for POST /agent/campaigns."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    owner_user_id: str = Field(..., min_length=1, max_length=64)
+    session_key: str
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=2000)
+
+
+class CampaignUpdateRequest(BaseModel):
+    """Request payload for PATCH /agent/campaigns/{campaign_id}."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    owner_user_id: str = Field(..., min_length=1, max_length=64)
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=2000)
+    status: Literal["active", "paused", "archived"] | None = None
+
+
+class SavedNoteCreateRequest(BaseModel):
+    """Request payload for POST /agent/notes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    owner_user_id: str = Field(..., min_length=1, max_length=64)
+    session_key: str
+    campaign_id: str | None = None
+    title: str = Field(..., min_length=1, max_length=120)
+    content: str = Field(..., min_length=1, max_length=4000)
+    tags: list[str] = Field(default_factory=list)
 
 
 ComponentReasonType = Literal[

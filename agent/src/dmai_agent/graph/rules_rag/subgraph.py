@@ -28,7 +28,13 @@ from dmai_agent.graph.rules_rag.schemas import (
     MAX_CLEAN_TURN_CHARS,
     MAX_STATE_QUERY_CHARS,
     CleanTurn,
+    FidelityVerdict,
     RulesRAGResult,
+)
+from dmai_agent.graph.spell_formatter import (
+    is_analytical_or_rules_query,
+    is_spell_list_query,
+    try_format_spell_response,
 )
 from dmai_agent.graph.rules_rag.state import RulesRAGState
 from dmai_agent.llm.ollama_client import DeterministicLLMClient
@@ -202,10 +208,30 @@ class RulesRAGSubgraph:
                 timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
             )
             if csv_items:
-                existing_ids = {item.chunk_id for item in csv_items}
-                qdrant_tail = [item for item in bundle.items if item.chunk_id not in existing_ids]
-                merged_cap = max(self.total_k, len(csv_items))
-                merged_items = (list(csv_items) + qdrant_tail)[:merged_cap]
+                analytical_query = is_analytical_or_rules_query(csv_query)
+                list_query = is_spell_list_query(csv_query)
+                is_single_spell_csv = (
+                    len(csv_items) == 1
+                    and getattr(csv_items[0].payload, "tipo", None) == "hechizo"
+                    and float(csv_items[0].score) >= 0.85
+                    and not list_query
+                    and not analytical_query
+                )
+                if is_single_spell_csv:
+                    merged_items = list(csv_items)
+                    merged_cap = 1
+                else:
+                    existing_ids = {item.chunk_id for item in csv_items}
+                    qdrant_tail = [item for item in bundle.items if item.chunk_id not in existing_ids]
+                    if list_query and not analytical_query and len(csv_items) >= self.total_k:
+                        merged_cap = len(csv_items)
+                        merged_items = list(csv_items)[:merged_cap]
+                    else:
+                        # Always retain top Qdrant manual chunks alongside CSV rows for non-listing
+                        # or analytical/rules queries and low-score single-row fallbacks.
+                        kept_qdrant = qdrant_tail[: self.total_k]
+                        merged_items = list(csv_items) + kept_qdrant
+                        merged_cap = max(self.total_k, len(merged_items))
                 max_score = max((float(item.score) for item in merged_items), default=bundle.max_score)
                 bundle = bundle.model_copy(
                     update={
@@ -239,17 +265,38 @@ class RulesRAGSubgraph:
         bundle = state.get("evidence")
         items = list(bundle.items) if bundle is not None else []
         attempts = int(state.get("attempts", 0)) + 1
+        query = state.get("query", "")
+        deterministic_spell = try_format_spell_response(query, items)
+        if deterministic_spell is not None:
+            return {
+                "draft": deterministic_spell,
+                "attempts": attempts,
+                "llm_invoked": False,
+                "deterministic_spell_formatted": True,
+            }
         draft = await generate_draft(
             self.llm_client,
-            state.get("query", ""),
+            query,
             items,
             inference_gate=self.inference_gate,
             timeout_seconds=self.generation_timeout_seconds,
             max_answer_chars=self.max_answer_chars,
         )
-        return {"draft": draft, "attempts": attempts, "llm_invoked": True}
+        return {
+            "draft": draft,
+            "attempts": attempts,
+            "llm_invoked": True,
+            "deterministic_spell_formatted": False,
+        }
 
     async def _node_fidelity_verify(self, state: RulesRAGState) -> dict[str, Any]:
+        if state.get("deterministic_spell_formatted"):
+            verdict = FidelityVerdict(
+                supported=True,
+                unsupported_claims=[],
+                notes="Deterministic spell formatter",
+            )
+            return {"fidelity": verdict, "unsupported_claims": []}
         bundle = state.get("evidence")
         items = list(bundle.items) if bundle is not None else []
         verdict = await verify_fidelity(
@@ -506,6 +553,7 @@ class RulesRAGSubgraph:
             attempts=validated.get("attempts", 0),
             supported=getattr(result.get("fidelity"), "supported", None),
             unsupported_count=len(result.get("unsupported_claims", [])),
+            deterministic_spell_formatted=bool(result.get("deterministic_spell_formatted", False)),
             llm_invoked=bool(validated.get("llm_invoked", False)),
             queue_wait_ms=round(timing["queue_wait_ms"], 2),
             generation_ms=round(timing["generation_ms"], 2),

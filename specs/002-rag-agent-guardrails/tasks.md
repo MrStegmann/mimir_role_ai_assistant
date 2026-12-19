@@ -204,3 +204,26 @@ description: "Task list for Agente Conversacional con Guardrails Anti-Alucinaci�
 5. Complete Phase 5: User Story 3 (`T022`–`T025`) → Validate non-linear character creation & 1:1 MongoDB persistence across restarts.
 6. Complete Phase 6: User Story 4 (`T026`–`T030`) → Validate strict `.env` startup failure, non-blocking `/health`, and FR-014 structured logging.
 7. Complete Phase 7: Polish (`T031`–`T033`) → Run full `pytest` suites and `quickstart.md` validation.
+
+---
+
+## Phase 8: Reconciliación v4.0.0 — Tono Natural, Hechizos Deterministas, Contexto ~8k, Workflow por Nodos, Campañas y Notas
+
+- [X] T034 Actualizar `agent/src/dmai_agent/graph/prompts.py` y `agent/src/dmai_agent/config.py` para calibrar temperatura conversacional (`> 0.0`) y tono natural colaborativo en español (validando dudas del jugador e introduciendo tablas/escalas en lenguaje natural), manteniendo determinismo (`0.0`) en clasificación y hechizos (FR-019)
+- [X] T035 [P] Implementar formateador Markdown determinista para **1 hechizo** vs. **lista/tabla resumida** (indicando campos ausentes sin inventar) en `agent/src/dmai_agent/graph/rules_rag/` y `agent/src/dmai_agent/tools/csv_mongo_tool.py` (FR-020)
+- [X] T036 Implementar gestor de presupuesto de contexto ~8k, detección de continuidad vs. nuevo tema y resúmenes persistidos (`session_summaries`) en `agent/src/dmai_agent/persistence/mongo_store.py` y `agent/src/dmai_agent/graph/workflow.py` (FR-021)
+- [X] T037 [P] Implementar `HistorySearchTool` en `agent/src/dmai_agent/tools/` y endpoint `POST /agent/sessions/{session_key}/history/search` en `agent/src/dmai_agent/api/app.py` estrictamente aislado por `session_key` / `owner_user_id` (FR-022)
+- [X] T038 Evolucionar `agent/src/dmai_agent/graph/character_flow.py` a workflow por nodos ordenados y validados contra catálogos (manteniendo actualizaciones directas explícitas) (FR-023)
+- [X] T039 [P] Implementar esquemas y CRUD en MongoDB (`campaigns`, `saved_notes`) con aislamiento por `owner_user_id` y `session_key` en `agent/src/dmai_agent/persistence/schemas.py`, `mongo_store.py` y `api/app.py` (FR-024)
+- [X] T040 Añadir pruebas unitarias e integración en `agent/tests/` cubriendo formato determinista de 1 hechizo vs. lista, tono natural con diferenciación de 3 estados, búsqueda aislada de historial, presupuesto ~8k, workflow por nodos y CRUD de campañas/notas
+
+---
+
+## Phase 9: Control Dinámico de Inferencia desde Python (`rol-qwen3:latest`, `num_ctx = 8192`)
+
+**Purpose**: Controlar dinámicamente `temperature`, `think` y `options` opcionales por tipo de tarea sobre el modelo único `rol-qwen3:latest` sin añadir modelos ni forzar reasignaciones de *KV cache*, y reconciliar `DeterministicLLMClient` (FR-002, FR-025).
+
+- [X] T041 Extender `OllamaLLMClient.generate()` y `generate_with_tools()` en `agent/src/dmai_agent/llm/ollama_client.py` para aceptar `options` opcionales (`num_predict`, `repeat_penalty`, `top_k`, `top_p`, y `num_ctx <= 8192` validado), manteniendo `num_ctx` estable salvo requerimiento explícito del código
+- [X] T042 Reconciliar `DeterministicLLMClient.generate()` y `generate_with_tools()` en `agent/src/dmai_agent/llm/ollama_client.py` para aceptar y reenviar `temperature`, `think` y `options` explícitos sin sobrescribir con `0.0` cuando el llamador seleccione otro perfil
+- [X] T043 [P] Definir y aplicar perfiles de inferencia por tarea (`structured_routing`: `temperature=0.0`, `think=False`, `num_predict` acotado; `conversational_rag`: temperatura baja controlada y `options` calibradas) en `agent/src/dmai_agent/graph/workflow.py` y `agent/src/dmai_agent/tools/csv_mongo_tool.py`
+- [X] T044 Añadir pruebas unitarias en `agent/tests/unit/test_ollama_client.py` verificando `options` opcionales, validación de `num_ctx <= 8192`, `think` por llamada y preservación de `temperature`/`think`/`options` explícitos en `DeterministicLLMClient`

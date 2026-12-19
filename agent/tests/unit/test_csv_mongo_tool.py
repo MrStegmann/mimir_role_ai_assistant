@@ -463,3 +463,52 @@ async def test_resolve_query_with_llm_falls_back_when_no_native_tool_calls(
     # General rules question must NOT trigger false-positive spell fallback
     rules_evidence = await tool.resolve_query_with_llm(llm, "¿Cómo funciona la iniciativa en combate?")
     assert rules_evidence == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Si tengo un 1 natural en la 2.ª acción de desplazamiento forzado, ¿cuánto avanzo?",
+        "Si estoy Aturdido y recibo un golpe con daño directo, ¿es crítico?",
+        "¿Qué pasa con Alteración Mental si recibo daño directo?",
+        "Si fallo Defensa Robusta bloqueando con escudo, ¿qué absorbe?",
+        "¿Qué combinación de capas de armadura está prohibida?",
+    ],
+)
+async def test_deterministic_spell_fallback_ignores_rules_queries_with_spell_substrings(
+    fake_mongo_client: FakeAsyncMongoClient,
+    query: str,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="elemental_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Golpe de Punto Vital,Chi,Truco,Ofensiva,0,1d4\n"
+            "Escudo de Tierra,Elemental,Rápido,Defensiva,3,2d4\n"
+            "Armadura de arrabio,Abjuración,Básico,Defensiva,4,+2\n"
+            "Atracción Letal,Nigromancia,Básico,Ofensiva,5,2d6\n"
+            "Comunión Elemental,Elemental,Truco,Utilidad,0,Detección\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+    assert await tool._deterministic_spell_fallback(query) == []
+
+
+@pytest.mark.asyncio
+async def test_deterministic_spell_fallback_still_allows_spell_intent_token_lookup(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="elemental_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Escudo de Tierra,Elemental,Rápido,Defensiva,3,2d4\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+    results = await tool._deterministic_spell_fallback("¿Qué hechizo de escudo existe?")
+    assert len(results) == 1
+    assert "Escudo de Tierra" in results[0].text

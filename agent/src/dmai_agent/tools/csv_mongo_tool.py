@@ -542,7 +542,12 @@ class MongoCsvTool:
 
         norm_q = _strip_accents(query.lower())
         columns = list(spells_meta.get("columns") or [])
-        has_spell_word = bool(re.search(r"\b(hechizo|hechizos|spell|spells|conjuro|conjuros)\b", norm_q))
+        has_spell_word = bool(
+            re.search(
+                r"\b(hechizo|hechizos|spell|spells|conjuro|conjuros|truco|trucos|sortilegio|sortilegios)\b",
+                norm_q,
+            )
+        )
 
         if has_spell_word and (_LISTING_HINT_RE.search(norm_q) or _RANKING_HINT_RE.search(norm_q)):
             school_map = {
@@ -611,7 +616,10 @@ class MongoCsvTool:
                 if exact_rows:
                     return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.85) for r in exact_rows]
 
-        # Token-level fallback on 'Nombre' for distinctive words (>= 4 chars)
+        # Token-level fallback on 'Nombre' only when the query expresses explicit spell intent
+        if not has_spell_word:
+            return []
+
         distinctive = [
             tok for tok in trimmed
             if len(tok) >= 4 and _strip_accents(tok.lower()) not in _SEARCH_STOPWORDS

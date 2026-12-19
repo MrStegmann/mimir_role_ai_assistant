@@ -538,6 +538,7 @@ class RulesRAGSubgraph:
             attempts=validated.get("attempts", 0),
             supported=getattr(result.get("fidelity"), "supported", None),
             unsupported_count=len(result.get("unsupported_claims", [])),
+            deterministic_spell_formatted=bool(result.get("deterministic_spell_formatted", False)),
             llm_invoked=bool(validated.get("llm_invoked", False)),
             queue_wait_ms=round(timing["queue_wait_ms"], 2),
             generation_ms=round(timing["generation_ms"], 2),

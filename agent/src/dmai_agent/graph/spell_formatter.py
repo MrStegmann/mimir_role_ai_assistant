@@ -14,6 +14,11 @@ _SPELL_LIST_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SPELL_INTENT_RE = re.compile(
+    r"\b(hechizo|hechizos|spell|spells|conjuro|conjuros|truco|trucos|sortilegio|sortilegios)\b",
+    re.IGNORECASE,
+)
+
 
 def parse_csv_result_fields(doc: SearchResult) -> dict[str, str]:
     """Extract key: value pairs from a SearchResult produced by MongoCsvTool."""
@@ -130,6 +135,11 @@ def is_spell_list_query(query: str) -> bool:
     return bool(_SPELL_LIST_HINT_RE.search(query or ""))
 
 
+def has_spell_intent(query: str) -> bool:
+    """Return True if the query explicitly asks about spells or spell categories."""
+    return bool(_SPELL_INTENT_RE.search(query or ""))
+
+
 def is_structured_csv_spell(doc: SearchResult) -> bool:
     """Return True only if doc is a structured spell row from MongoCsvTool (not a Qdrant chunk)."""
     if getattr(doc.payload, "tipo", None) != "hechizo":
@@ -143,10 +153,16 @@ def is_structured_csv_spell(doc: SearchResult) -> bool:
 
 def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str | None:
     """Return deterministic Markdown if docs represent structured CSV spells; otherwise None."""
+    if not docs:
+        return None
     spell_docs = [d for d in docs if is_structured_csv_spell(d)]
     if not spell_docs:
         return None
+    all_are_csv_spells = len(spell_docs) == len(docs)
     list_hint = is_spell_list_query(query)
+    spell_intent = has_spell_intent(query)
+    if not all_are_csv_spells and not spell_intent:
+        return None
     if len(spell_docs) == 1 and not list_hint:
         return format_single_spell(spell_docs[0])
     if len(spell_docs) > 1 or list_hint:
@@ -157,6 +173,7 @@ def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str |
 __all__ = [
     "format_single_spell",
     "format_spell_list",
+    "has_spell_intent",
     "is_spell_list_query",
     "is_structured_csv_spell",
     "parse_csv_result_fields",

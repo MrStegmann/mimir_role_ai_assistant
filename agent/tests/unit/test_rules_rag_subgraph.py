@@ -527,3 +527,109 @@ async def test_single_csv_spell_not_contaminated_by_qdrant_chunks() -> None:
     assert result["response"].startswith("### Bola de fuego\n")
     assert "| Hechizo | Tipo | Categoría | Coste | Utilidad |" not in result["response"]
     assert "No especificado en el manual" not in result["response"]
+
+
+async def test_low_score_single_csv_spell_preserves_qdrant_chunks_and_uses_llm() -> None:
+    low_score_spell = SearchResult(
+        chunk_id="mongodb_csv_spells:0",
+        text=(
+            "Nombre: Escudo de Tierra | Tipo: Elemental | Tipo de hechizo: Rápido | "
+            "Utilidad: Defensiva | Espíritu: 3 | Efecto: Escudo"
+        ),
+        score=0.6,
+        payload=ChunkPayload(
+            doc_id="elemental_spells",
+            tipo="hechizo",
+            categoria="elemental",
+            nivel_rango="Rápido",
+            fuente="elemental_spells.csv :: Escudo de Tierra",
+        ),
+    )
+    qdrant_rule = make_result(
+        "cd-defensivo",
+        0.95,
+        text="Si se emplea un hechizo defensivo y la tirada defensiva falla, su CD se duplica.",
+    )
+
+    class FakeCsvTool:
+        async def resolve_query_with_llm(self, *_args: object, **_kwargs: object) -> list[SearchResult]:
+            return [low_score_spell]
+
+    responder = Responder(
+        drafts=["Si la tirada defensiva falla, el CD del hechizo defensivo se duplica."],
+        verdicts=[True],
+    )
+    llm = TemperatureAwareLLM(responder)
+    subgraph = build_rules_rag_subgraph(
+        llm_client=llm,
+        retriever=FakeHybridRetriever(results=[qdrant_rule]),
+        csv_tool=FakeCsvTool(),  # type: ignore[arg-type]
+    )
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:cd-def",
+            "query": (
+                "¿Qué ocurre con el tiempo de reutilización (CD) de un hechizo defensivo "
+                "si se emplea en defensa y la tirada defensiva falla?"
+            ),
+        }
+    )
+
+    assert result["llm_invoked"] is True
+    assert result["evidence_count"] == 2
+    assert "guia_combate.md :: cd-defensivo" in result["sources"]
+    assert "CD" in result["response"]
+
+
+async def test_multi_row_csv_preserves_qdrant_chunks_for_analytical_query() -> None:
+    ten_spells = [
+        SearchResult(
+            chunk_id=f"mongodb_csv_spells:{i}",
+            text=f"Nombre: Luz {i} | Tipo: Luz Sagrada | Tipo de hechizo: Básico | Maná: 2 | Efecto: Cura",
+            score=1.0,
+            payload=ChunkPayload(
+                doc_id="holy_spells",
+                tipo="hechizo",
+                categoria="luz_sagrada",
+                nivel_rango="Básico",
+                fuente=f"holy_spells.csv :: Luz {i}",
+            ),
+        )
+        for i in range(10)
+    ]
+    qdrant_rule = make_result(
+        "luz-imposicion",
+        0.6,
+        text="Imposición de Manos cura el total de vida a cambio de agotar al lanzador.",
+    )
+
+    class FakeCsvTool:
+        async def resolve_query_with_llm(self, *_args: object, **_kwargs: object) -> list[SearchResult]:
+            return ten_spells
+
+    responder = Responder(
+        drafts=["Imposición de Manos se distingue porque cura el total de vida agotando al lanzador."],
+        verdicts=[True],
+    )
+    llm = TemperatureAwareLLM(responder)
+    subgraph = build_rules_rag_subgraph(
+        llm_client=llm,
+        retriever=FakeHybridRetriever(results=[qdrant_rule]),
+        csv_tool=FakeCsvTool(),  # type: ignore[arg-type]
+    )
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:luz-comp",
+            "query": (
+                "En el catálogo de Luz Sagrada, ¿qué característica distingue a "
+                "Imposición de Manos respecto a una curación convencional?"
+            ),
+        }
+    )
+
+    assert result["llm_invoked"] is True
+    assert result["evidence_count"] == 11
+    assert "guia_combate.md :: luz-imposicion" in result["sources"]
+    assert "Aquí tienes los hechizos encontrados" not in result["response"]

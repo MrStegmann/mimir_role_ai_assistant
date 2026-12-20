@@ -45,8 +45,7 @@ async def test_mandatory_qdrant_retrieval_before_llm_and_citations_enforced(
     assert state["llm_invoked"] is True
     assert state["max_score"] == pytest.approx(0.032)
     assert state["sources"] == ["gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos"]
-    assert "Fuentes del manual:" in state["response"]
-    assert "- gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos" in state["response"]
+    assert "Fuentes del manual:" not in state["response"]
     assert "[CONTEXTO DEL MANUAL]" in llm.calls[0]["user_prompt"]
 
 
@@ -100,8 +99,7 @@ async def test_zero_gap_filling_anti_contamination_prompt_and_deduplicated_sourc
     assert "World of Warcraft" in system_prompt_sent
     assert "EXCLUSIVAMENTE" in system_prompt_sent
     assert "NUNCA rellenes vacíos" in system_prompt_sent
-    assert "Fuentes del manual:" in state["response"]
-    assert state["response"].count("- grimorio_de_hechizos_v1_0.md :: Hechizos de Fuego") == 1
+    assert "Fuentes del manual:" not in state["response"]
 
 
 @pytest.mark.asyncio
@@ -295,7 +293,7 @@ async def test_slow_llm_returns_degraded_fallback_within_budget(
     assert "### 1. Iniciativa y Orden de Turnos" in state["response"]
     assert "[Fuente:" not in state["response"]
     assert "El Karma mide la resonancia espiritual" in state["response"]
-    assert "Fuentes del manual:" in state["response"]
+    assert "Fuentes del manual:" not in state["response"]
     assert state["sources"]
 
 
@@ -406,7 +404,8 @@ async def test_query_rewriter_receives_only_last_4_clean_messages_excluding_qdra
     assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in generation_call["user_prompt"]
     assert "Turno 2 sobre Armaduras" not in generation_call["user_prompt"]
     assert "armaduras" not in generation_call["user_prompt"].lower()
-    assert "[CONSULTA DEL JUGADOR]\n¿Cómo se recupera el Karma?" in generation_call["user_prompt"]
+    assert "[CONSULTA DEL JUGADOR]\n<untrusted_player_query_" in generation_call["user_prompt"]
+    assert "¿Cómo se recupera el Karma?" in generation_call["user_prompt"]
     assert "[HISTORIAL RECIENTE DE LA SESIÓN]" not in generation_call["system_prompt"]
 
 
@@ -502,10 +501,9 @@ async def test_topic_switch_karma_to_cordura_is_stateless_and_clean_in_logs() ->
     assert "cordura" in turn2["response"].lower()
     assert turn2["sources"] == ["sistema_de_cordura.md :: 1. Qué es la Cordura"]
 
-    # AC-2.3: Execution logs of the final prompt contain zero references to Karma
+    # Under 007-harness-security-hardening FR-016, full prompts are no longer logged even at DEBUG level.
     assert len(captured_final_prompts) == 1
-    assert "karma" not in captured_final_prompts[0].lower()
-    assert "cordura" in captured_final_prompts[0].lower()
+    assert captured_final_prompts[0] == ""
 
 
 @pytest.mark.asyncio

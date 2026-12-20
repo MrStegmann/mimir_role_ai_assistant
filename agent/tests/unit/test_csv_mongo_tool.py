@@ -233,8 +233,7 @@ async def test_mongo_csv_tool_sorting_and_zero_match_recovery_for_power_ranking(
     assert [r["Nombre"] for r in sorted_data["rows"]] == ["Cúpula arcana", "Piroexplosión"]
     assert len(sorted_evidence) == 2
 
-    # Regression test: if a small LLM passes redundant search_text='Tipo: arcano',
-    # zero-match recovery still returns the most powerful spells instead of empty []!
+    # Under 007-harness-security-hardening FR-005, arbitrary zero-match top-row fallback is disabled.
     rec_json, rec_evidence = await tool.execute(
         "query_csv_collection",
         {
@@ -245,9 +244,9 @@ async def test_mongo_csv_tool_sorting_and_zero_match_recovery_for_power_ranking(
         user_query_hint="listar 10 hechizos arcanos mas poderosos",
     )
     rec_data = json.loads(rec_json)
-    assert rec_data["total_returned"] == 2
-    assert [r["Nombre"] for r in rec_data["rows"]] == ["Cúpula arcana", "Piroexplosión"]
-    assert len(rec_evidence) == 2
+    assert rec_data["total_returned"] == 0
+    assert rec_data["rows"] == []
+    assert rec_evidence == []
 
 
 @pytest.mark.asyncio
@@ -383,16 +382,16 @@ async def test_mongo_csv_tool_no_top_n_fallback_on_unmatched_entity_and_scores_p
     assert empty_data["rows"] == []
     assert empty_evidence == []
 
-    # Partial token match ("Peste" -> "Peste devoradora") must have score < 1.0
+    # Under 007-harness-security-hardening FR-005, unmatched entity lookups return [] with no partial-token fallback.
     tok_json, tok_evidence = await tool.execute(
         "query_csv_collection",
         {"collection": "shadow_spells", "search_text": "Peste mortal"},
         user_query_hint="¿Qué hace Peste mortal?",
     )
     tok_data = json.loads(tok_json)
-    assert tok_data["total_returned"] == 1
-    assert len(tok_evidence) == 1
-    assert tok_evidence[0].score < 1.0
+    assert tok_data["total_returned"] == 0
+    assert tok_data["rows"] == []
+    assert tok_evidence == []
 
 
 @pytest.mark.asyncio

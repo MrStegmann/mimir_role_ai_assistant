@@ -15,7 +15,15 @@ from dmai_agent.persistence.admin_store import AdminStore
 from tests.conftest import FakeAsyncMongoClient
 
 
-def _make_settings(tmp_path: Path, *, password_hash: str = "", expire_minutes: int = 480) -> Settings:
+_TEST_BCRYPT_HASH = "$2b$12$" + ("a" * 53)
+
+
+def _make_settings(
+    tmp_path: Path,
+    *,
+    password_hash: str = _TEST_BCRYPT_HASH,
+    expire_minutes: int = 480,
+) -> Settings:
     return Settings(
         qdrant_uri="http://localhost:6333",
         qdrant_collection="dmai_manual",
@@ -31,6 +39,7 @@ def _make_settings(tmp_path: Path, *, password_hash: str = "", expire_minutes: i
         mongo_uri="mongodb://localhost:27017",
         mongodb_db="dmai_characters",
         session_history_window=10,
+        agent_service_token="unit-test-service-token-at-least-32-chars",
         admin_username="admin",
         admin_password_hash=password_hash,
         jwt_secret="unit-test-super-secret-key-at-least-32-chars",

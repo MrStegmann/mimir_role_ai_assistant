@@ -38,11 +38,12 @@ To populate your own instance:
 
 ## Architecture
 
-- **`agent/` (`dmai-agent`)**: FastAPI + LangGraph service (`Validation -> Rules RAG Subgraph / Character Flow / Tools -> Generation / Hard Cutoff`) featuring:
-  - **Rules/Lore RAG Subgraph** (`dmai_agent.graph.rules_rag`): domain filter that delegates ambiguous or unclassified queries to the evidence gate (reducing out-of-domain false positives), autonomous query rewriting, hybrid retrieval on Qdrant, evidence gate (`RULES_RAG_SCORE_THRESHOLD`), and manual faithfulness verification.
-  - **Deterministic Catalog & Session Management**: guided character sheet flow (`character_flow`), deterministic lookup and formatting of spells and CSV catalogs in MongoDB (`csv_catalog_store`, `csv_mongo_tool`, `spell_formatter`) to prevent contamination in the rules subgraph, isolated session history search (`history_search_tool`), campaigns, and session notes.
-  - **Concurrency & Observability**: `InferenceGate` (FIFO queue and configurable timeout), `WriteSerializer` (`asyncio.Lock`), health checks (`GET /health` and `GET /health/live`), `/agent/*` and `/admin/*` endpoints, and structured JSON logging with `loguru`.
-- **`discord/` (`dmai-discord`)**: `discord.py` v2.4+ bot connected to **`api-agent`** via `AGENT_API_URL` (`AgentClient`) and to **MongoDB**. Includes slash commands for non-invitable private threads (`/asistente`, `/ficha`, `/campana`, `/notas`), session-isolated history (`discord_session_history`), guild/role/channel guard (`GUILD_ID`, `PLAYER_ROLE_ID`, `SPECIALIZED_CHANNEL_ID`), per-session FIFO queue, `UserRateLimiter`, and smart splitting of responses over `2000` characters.
+- **`agent/` (`dmai-agent`)**: FastAPI + LangGraph service (`Validation -> Rules RAG Subgraph / Character Flow / Tools -> Output Guard -> Generation / Hard Cutoff`) featuring:
+  - **Rules/Lore RAG Subgraph** (`dmai_agent.graph.rules_rag`): domain filter that delegates ambiguous or unclassified queries to the evidence gate (reducing out-of-domain false positives), autonomous query rewriting with post-rewrite validation, hybrid retrieval on Qdrant, strict evidence gate (`RULES_RAG_SCORE_THRESHOLD`, never downgraded by legacy `RAG_SCORE_THRESHOLD`), and manual faithfulness verification.
+  - **Security & Guardrails (`dmai_agent.security`)**: per-request nonce-based untrusted data isolation (`prompt_isolation`) to mitigate indirect prompt injection, hybrid deterministic output verification (`output_guard`) that blocks secret/credential/system-prompt leaks and redacts incidental PII or internal source headers, service-to-service authentication (`X-Agent-Service-Token`) with owner enforcement on `/agent/*`, and fail-closed startup validation for weak or placeholder secrets.
+  - **Deterministic Catalog & Session Management**: guided character sheet flow (`character_flow`) preserving pending human confirmations (such as reset cancellation), deterministic lookup and formatting of spells and CSV catalogs in MongoDB (`csv_catalog_store`, `csv_mongo_tool`, `spell_formatter`) with column allowlists and no arbitrary fallbacks, isolated session history search (`history_search_tool`), campaigns, and session notes.
+  - **Concurrency & Observability**: `InferenceGate` (FIFO queue and configurable timeout), `WriteSerializer` (`asyncio.Lock`), health checks (`GET /health` and `GET /health/live`), `/agent/*` and `/admin/*` endpoints (with per-origin login rate limiting and atomic document operations), and structured JSON logging with `loguru`.
+- **`discord/` (`dmai-discord`)**: `discord.py` v2.4+ bot connected to **`api-agent`** via `AGENT_API_URL` (`AgentClient` with `X-Agent-Service-Token`) and to **MongoDB**. Includes slash commands for non-invitable private threads (`/asistente`, `/ficha`, `/campana`, `/notas`), session-isolated history (`discord_session_history`), guild/role/channel guard (`GUILD_ID`, `PLAYER_ROLE_ID`, `SPECIALIZED_CHANNEL_ID`), per-session FIFO queue, `UserRateLimiter`, and smart splitting of responses over `2000` characters.
 - **`backoffice/` (`backoffice-web`)**: React 18 + TypeScript + Vite + Tailwind CSS SPA with JWT authentication (`/admin/auth/*`), RAG corpus management (`docs/manual`), and a test chat with *chunk* and *score* inspection.
 
 ## Main Environment Variables (`.env`)
@@ -81,8 +82,9 @@ See [`.env.example`](.env.example) for the complete template and all fine-tuning
 | `SPECIALIZED_CHANNEL_ID` | `discord-bot` | *(required)* | Parent channel ID for private threads |
 | `AGENT_API_URL` | `discord-bot` | *(required, no default)* | Base URL of `api-agent` (e.g., `http://localhost:8000` or `http://api-agent:8000`) |
 | `AGENT_API_TIMEOUT_SECONDS` | `discord-bot` | `120.0` | HTTP timeout per request to `api-agent` (s) |
+| `AGENT_SERVICE_TOKEN` | `api-agent`, `discord-bot` | *(required)* | Shared service token sent in `X-Agent-Service-Token` for `/agent/*` (>= 32 chars) |
 | `USER_COOLDOWN_SECONDS` | `discord-bot` | `5` | Minimum interval per Discord user in seconds (<= 0 disables) |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` | `api-agent` | `admin` / *(bcrypt hash)* | Backoffice Web admin credentials |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` | `api-agent` | `admin` / *(bcrypt hash)* | Backoffice Web admin credentials (fail-closed validation at startup) |
 | `JWT_SECRET` | `api-agent` | *(required)* | Secret used to sign Backoffice JWT tokens (>= 32 chars) |
 
 ## Main Endpoints & Observability
@@ -90,15 +92,15 @@ See [`.env.example`](.env.example) for the complete template and all fine-tuning
 - **Health & Readiness**:
   - `GET /health/live`: Immediate liveness probe (`200 OK`, `{"status": "alive"}`). Used by Docker Compose so startup is not blocked while the local model warms up.
   - `GET /health`: Public readiness check run in parallel with per-component timeout (`HEALTH_COMPONENT_TIMEOUT_SECONDS`): `model` (Ollama `GET /api/tags`), `storage` (MongoDB `documents` collection), `database` (MongoDB ping and user/session collections), and `vector` (Qdrant `QDRANT_COLLECTION`). Returns `200 OK` if all 4 are healthy or `503 Service Unavailable` if any fail, without exposing URIs or credentials.
-- **Agent (`/agent/*`)**:
+- **Agent (`/agent/*`, requires `X-Agent-Service-Token`)**:
   - `POST /agent/query` and `POST /agent/context`: Executes the RAG/character-sheet graph and prepares context with guardrails.
   - `GET /agent/sessions/{session_key}/character` and `POST /agent/sessions/{session_key}/history/search`: Queries the active character sheet and searches isolated session history.
-  - `POST|GET|PATCH /agent/campaigns` and `POST|GET /agent/notes`: Manages and queries campaigns and session notes.
+  - `POST|GET|PATCH /agent/campaigns` and `POST|GET /agent/notes`: Manages and queries owner-scoped campaigns and session notes.
 - **Backoffice (`/admin/*`)**:
-  - `POST /admin/auth/login`, `POST /admin/auth/logout`, `GET /admin/auth/me`: Cookie-based JWT authentication.
-  - `GET /admin/documents`, `POST /admin/documents/upload`, `GET|PUT|DELETE /admin/documents/{doc_id}`: Manual document management and indexing.
+  - `POST /admin/auth/login`, `POST /admin/auth/logout`, `GET /admin/auth/me`: Cookie-based JWT authentication with login rate limiting (5 failed attempts per origin within 15 minutes -> `429 Too Many Requests`).
+  - `GET /admin/documents`, `POST /admin/documents/upload`, `GET|PUT|DELETE /admin/documents/{doc_id}`: Atomic manual document management, strict path validation, indexing, and permanent deletion with audit logging.
   - `GET|POST /admin/chat`, `PATCH|DELETE /admin/chat/{session_id}`, `GET /admin/chat/{session_id}/messages`, `POST /admin/chat/{session_id}/chat`: Admin test chat sessions.
-- **Structured Tracing (`event="agent_query"`)**: Every query emits a JSON log entry to `stderr` with `source` (`discord` | `admin`), `session_key`, `latency_ms`, `retrieval_scores`, `guardrail_triggered`, `decision`, and `queue_wait_ms`, without logging prompt/response text, credentials, or URIs.
+- **Structured Tracing (`event="agent_query"`)**: Every query emits a JSON log entry to `stderr` with `source` (`discord` | `admin`), `session_key`, `latency_ms`, `retrieval_scores`, `guardrail_triggered`, `decision`, `queue_wait_ms`, and failure taxonomy (`failure_type`: `structural` | `content` | `security`, layer, and reason), without logging prompt/response text, credentials, or URIs.
 
 ## Running Services Individually & Testing
 
@@ -122,7 +124,7 @@ uv run python -m dmai_agent.rag.ingest --query "How does character creation work
 # Start the FastAPI server (port 8000)
 uv run uvicorn dmai_agent.api.app:app --host 0.0.0.0 --port 8000 --reload
 
-# Run backend tests
+# Run backend tests (includes offline harness security suite)
 uv run pytest -q
 ```
 

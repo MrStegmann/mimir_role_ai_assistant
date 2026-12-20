@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from loguru import logger
@@ -334,9 +335,30 @@ def create_app(
         CORSMiddleware,
         allow_origins=cfg.backoffice_cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "X-Agent-Service-Token",
+            "X-Request-ID",
+        ],
     )
+
+    def verify_agent_service_token(request: Request) -> None:
+        runtime: AgentRuntime = request.app.state.runtime
+        expected = str(getattr(runtime.settings, "agent_service_token", "") or "")
+        provided = request.headers.get("X-Agent-Service-Token", "")
+        if not expected or not provided or not hmac.compare_digest(provided, expected):
+            logger.bind(
+                event="harness_guardrail",
+                failure_type="security",
+                layer="input",
+                reason="unauthorized_service",
+            ).warning("Petición /agent/* rechazada por credencial de servicio inválida o ausente.")
+            raise HTTPException(
+                status_code=401,
+                detail="Credencial de servicio ausente o inválida.",
+            )
 
     application.include_router(admin_auth_router)
     application.include_router(admin_documents_router)
@@ -377,7 +399,11 @@ def create_app(
             content=report.model_dump(mode="json"),
         )
 
-    @application.post("/agent/query", response_model=AgentQueryResponse)
+    @application.post(
+        "/agent/query",
+        response_model=AgentQueryResponse,
+        dependencies=[Depends(verify_agent_service_token)],
+    )
     async def post_agent_query(
         payload: AgentQueryRequest,
         request: Request,
@@ -406,7 +432,11 @@ def create_app(
             next_suggested_step=next_step,
         )
 
-    @application.post("/agent/context", response_model=GuardedContextResponse)
+    @application.post(
+        "/agent/context",
+        response_model=GuardedContextResponse,
+        dependencies=[Depends(verify_agent_service_token)],
+    )
     async def post_agent_context(
         payload: GuardedContextRequest,
         request: Request,
@@ -445,6 +475,7 @@ def create_app(
     @application.get(
         "/agent/sessions/{session_key}/character",
         response_model=CharacterSheetResponse,
+        dependencies=[Depends(verify_agent_service_token)],
     )
     async def get_session_character(
         session_key: str,
@@ -481,6 +512,7 @@ def create_app(
     @application.post(
         "/agent/sessions/{session_key}/history/search",
         response_model=HistorySearchResult,
+        dependencies=[Depends(verify_agent_service_token)],
     )
     async def search_session_history(
         session_key: str,
@@ -501,7 +533,11 @@ def create_app(
             limit=payload.limit,
         )
 
-    @application.post("/agent/campaigns", response_model=Campaign)
+    @application.post(
+        "/agent/campaigns",
+        response_model=Campaign,
+        dependencies=[Depends(verify_agent_service_token)],
+    )
     async def create_campaign(
         payload: CampaignCreateRequest,
         request: Request,
@@ -516,7 +552,11 @@ def create_app(
         )
         return await runtime.persistence.create_campaign(campaign)
 
-    @application.get("/agent/campaigns", response_model=list[Campaign])
+    @application.get(
+        "/agent/campaigns",
+        response_model=list[Campaign],
+        dependencies=[Depends(verify_agent_service_token)],
+    )
     async def list_campaigns(
         owner_user_id: str,
         request: Request,
@@ -529,7 +569,11 @@ def create_app(
             session_key=session_key,
         )
 
-    @application.patch("/agent/campaigns/{campaign_id}", response_model=Campaign)
+    @application.patch(
+        "/agent/campaigns/{campaign_id}",
+        response_model=Campaign,
+        dependencies=[Depends(verify_agent_service_token)],
+    )
     async def update_campaign(
         campaign_id: str,
         payload: CampaignUpdateRequest,
@@ -546,12 +590,25 @@ def create_app(
                 status=payload.status,
             )
         except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
+            logger.bind(
+                event="harness_guardrail",
+                failure_type="security",
+                layer="input",
+                reason="owner_mismatch",
+            ).warning("Intento de modificación de campaña ajena rechazado.")
+            raise HTTPException(
+                status_code=403,
+                detail="No tienes permisos para acceder a este recurso.",
+            ) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="Campaña no encontrada.")
         return updated
 
-    @application.post("/agent/notes", response_model=SavedNote)
+    @application.post(
+        "/agent/notes",
+        response_model=SavedNote,
+        dependencies=[Depends(verify_agent_service_token)],
+    )
     async def create_note(
         payload: SavedNoteCreateRequest,
         request: Request,
@@ -568,7 +625,11 @@ def create_app(
         )
         return await runtime.persistence.create_note(note)
 
-    @application.get("/agent/notes", response_model=list[SavedNote])
+    @application.get(
+        "/agent/notes",
+        response_model=list[SavedNote],
+        dependencies=[Depends(verify_agent_service_token)],
+    )
     async def list_notes(
         owner_user_id: str,
         request: Request,

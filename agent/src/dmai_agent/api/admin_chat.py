@@ -131,6 +131,9 @@ async def post_session_chat(
         generation_timeout_ratio=state.get("generation_timeout_ratio"),
         queue_timeout_ratio=state.get("queue_timeout_ratio"),
         timeout_risk=state.get("timeout_risk") or "ok",
+        failure_type=state.get("failure_type"),
+        guardrail_layer=state.get("guardrail_layer"),
+        guardrail_reason=state.get("guardrail_reason"),
     )
 
     exchange = await runtime.admin_store.append_exchange(

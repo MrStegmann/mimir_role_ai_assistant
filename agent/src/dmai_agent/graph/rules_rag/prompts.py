@@ -6,6 +6,7 @@ from typing import Sequence
 
 from dmai_agent.graph.rules_rag.schemas import CleanTurn, UnsupportedClaim
 from dmai_agent.rag.schemas import SearchResult
+from dmai_agent.security.prompt_isolation import generate_request_nonce, wrap_untrusted_data
 
 DOMAIN_FILTER_IS_DETERMINISTIC = True
 
@@ -49,6 +50,7 @@ def build_query_construction_prompt(
     history: Sequence[CleanTurn] | None = None,
 ) -> str:
     """Build the query-construction user prompt with optional clean history."""
+    nonce = generate_request_nonce()
     cleaned_history = [
         turn for turn in (history or []) if turn.role in ("user", "assistant") and turn.content.strip()
     ]
@@ -58,21 +60,33 @@ def build_query_construction_prompt(
             f"{'Jugador' if turn.role == 'user' else 'Asistente'}: {turn.content.strip()}"
             for turn in cleaned_history
         ]
-        sections.append("[HISTORIAL LIMPIO RECIENTE]\n" + "\n".join(lines))
-    sections.append(f"[CONSULTA ACTUAL]\n{query.strip()}")
+        sections.append(
+            "[HISTORIAL LIMPIO RECIENTE]\n"
+            + wrap_untrusted_data("clean_history", "\n".join(lines), nonce=nonce)
+        )
+    sections.append(
+        "[CONSULTA ACTUAL]\n"
+        + wrap_untrusted_data("player_query", query.strip(), nonce=nonce)
+    )
     return "\n\n".join(sections)
 
 
 def build_generation_user_prompt(query: str, evidence: Sequence[SearchResult]) -> str:
     """Build the generation prompt containing only the current query and retrieved evidence."""
+    nonce = generate_request_nonce()
     blocks: list[str] = ["[EVIDENCIA DEL MANUAL]"]
     for index, item in enumerate(evidence, start=1):
+        label = "csv_row" if str(getattr(item, "chunk_id", "")).startswith("mongodb_csv_") else "manual_evidence"
+        isolated = wrap_untrusted_data(label, item.text.strip(), nonce=nonce)
         blocks.append(
             f"--- Fragmento {index} (Fuente: {item.payload.fuente} | Tipo: {item.payload.tipo} | "
             f"Categoría: {item.payload.categoria} | Nivel/Rango: {item.payload.nivel_rango}) ---\n"
-            f"{item.text.strip()}"
+            f"{isolated}"
         )
-    blocks.append(f"[CONSULTA DEL JUGADOR]\n{query.strip()}")
+    blocks.append(
+        "[CONSULTA DEL JUGADOR]\n"
+        + wrap_untrusted_data("player_query", query.strip(), nonce=nonce)
+    )
     return "\n\n".join(blocks)
 
 
@@ -82,13 +96,14 @@ def build_regeneration_user_prompt(
     unsupported_claims: Sequence[UnsupportedClaim],
 ) -> str:
     """Build the single-retry prompt with mandatory corrections (same evidence, no history)."""
+    nonce = generate_request_nonce()
     claims = "\n".join(
         f"- {claim.claim} (motivo: {claim.reason})" for claim in unsupported_claims
     )
     return (
         f"{build_generation_user_prompt(query, evidence)}\n\n"
         "[CORRECCIONES OBLIGATORIAS — AFIRMACIONES NO RESPALDADAS]\n"
-        f"{claims or '- Ninguna'}\n"
+        f"{wrap_untrusted_data('draft', claims or '- Ninguna', nonce=nonce)}\n"
         "Corrige o elimina cada afirmación. No añadas datos ausentes en la evidencia."
     )
 
@@ -99,13 +114,23 @@ def build_fidelity_user_prompt(
     draft: str,
 ) -> str:
     """Build the fidelity audit prompt (query, evidence, draft; no history)."""
+    nonce = generate_request_nonce()
     evidence_text = "\n\n".join(
-        f"[{item.chunk_id}] {item.payload.fuente}\n{item.text.strip()}" for item in evidence
+        f"[{item.chunk_id}] {item.payload.fuente}\n"
+        + wrap_untrusted_data(
+            "csv_row" if str(getattr(item, "chunk_id", "")).startswith("mongodb_csv_") else "manual_evidence",
+            item.text.strip(),
+            nonce=nonce,
+        )
+        for item in evidence
     )
     return (
-        f"[CONSULTA]\n{query.strip()}\n\n"
-        f"[EVIDENCIA]\n{evidence_text}\n\n"
-        f"[BORRADOR A AUDITAR]\n{draft.strip()}"
+        "[CONSULTA]\n"
+        + wrap_untrusted_data("player_query", query.strip(), nonce=nonce)
+        + "\n\n[EVIDENCIA]\n"
+        + evidence_text
+        + "\n\n[BORRADOR A AUDITAR]\n"
+        + wrap_untrusted_data("draft", draft.strip(), nonce=nonce)
     )
 
 

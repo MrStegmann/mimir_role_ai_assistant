@@ -22,8 +22,20 @@ from dmai_agent.graph.rules_rag.messages import (
     OUT_OF_DOMAIN_MESSAGE,
     TEMPORARY_UNAVAILABLE_MESSAGE,
 )
+from dmai_agent.graph.rules_rag.prompts import (
+    FIDELITY_SYSTEM_PROMPT,
+    GENERATION_SYSTEM_PROMPT,
+    QUERY_CONSTRUCTION_SYSTEM_PROMPT,
+    STRICT_REGENERATION_SYSTEM_PROMPT,
+)
+from dmai_agent.security.output_guard import verify_output
 from dmai_agent.graph.rules_rag.query_rewriting import construct_autonomous_queries
-from dmai_agent.graph.rules_rag.retrieval import evidence_gate, retrieve_and_merge
+from dmai_agent.graph.rules_rag.retrieval import (
+    evidence_gate,
+    retrieve_and_merge,
+    validate_and_merge_evidence,
+)
+from dmai_agent.observability.query_log import build_harness_event
 from dmai_agent.graph.rules_rag.schemas import (
     MAX_CLEAN_TURN_CHARS,
     MAX_STATE_QUERY_CHARS,
@@ -183,12 +195,43 @@ class RulesRAGSubgraph:
             inference_gate=self.inference_gate,
             timeout_seconds=self.rewrite_timeout_seconds,
         )
+        # Re-validate every rewritten query through domain/safety checks before retrieval.
+        validated_queries: list[str] = []
+        blocked_reason: str | None = None
+        for q in queries:
+            verdict = self.domain_filter.classify(q, has_history=False)
+            if verdict.accepted:
+                validated_queries.append(q)
+            else:
+                blocked_reason = verdict.reason_code or "rewritten_query_blocked"
+        if not validated_queries and queries:
+            evt = build_harness_event(
+                event="harness_guardrail",
+                failure_type="security",
+                layer="input",
+                reason="rewritten_query_blocked",
+                session_key=state.get("session_key"),
+            )
+            logger.bind(**evt).warning("rules_rag blocked rewritten query failing domain/safety check")
+            return {
+                "autonomous_queries": [],
+                "used_history_for_rewrite": used_history,
+                "decision": "out_of_domain_cutoff",
+                "response": OUT_OF_DOMAIN_MESSAGE,
+                "evidence_count": 0,
+            }
         return {
-            "autonomous_queries": queries,
+            "autonomous_queries": validated_queries or queries,
             "used_history_for_rewrite": used_history,
         }
 
     async def _node_retrieve_merge(self, state: RulesRAGState) -> dict[str, Any]:
+        if state.get("decision") == "out_of_domain_cutoff":
+            return {
+                "retrieved_per_query": [],
+                "evidence": None,
+                "max_score": None,
+            }
         queries = list(state.get("autonomous_queries", []))
         bundle, per_query = await retrieve_and_merge(
             self.retriever,
@@ -198,6 +241,30 @@ class RulesRAGSubgraph:
             total_k=self.total_k,
             timeout_seconds=self.retrieval_timeout_seconds,
         )
+        # Re-validate Qdrant bundle invariants
+        qdrant_valid, qdrant_dropped, qdrant_dedup = validate_and_merge_evidence(
+            bundle.items,
+            threshold=self.score_threshold,
+            total_k=self.total_k,
+        )
+        if qdrant_dropped > 0:
+            evt = build_harness_event(
+                event="harness_guardrail",
+                failure_type="content",
+                layer="runtime",
+                reason="evidence_below_threshold",
+                dropped_count=qdrant_dropped,
+                session_key=state.get("session_key"),
+            )
+            logger.bind(**evt).info("rules_rag dropped invalid qdrant evidence")
+        bundle = bundle.model_copy(
+            update={
+                "items": qdrant_valid,
+                "max_score": max((float(item.score) for item in qdrant_valid), default=None),
+                "dedup_removed": bundle.dedup_removed + qdrant_dedup,
+            }
+        )
+
         if self.csv_tool is not None:
             raw_user_query = str(state.get("query", "")).strip()
             csv_query = raw_user_query or (queries[0] if queries else "").strip()
@@ -218,26 +285,40 @@ class RulesRAGSubgraph:
                     and not analytical_query
                 )
                 if is_single_spell_csv:
-                    merged_items = list(csv_items)
+                    candidate_items = list(csv_items)
                     merged_cap = 1
                 else:
                     existing_ids = {item.chunk_id for item in csv_items}
                     qdrant_tail = [item for item in bundle.items if item.chunk_id not in existing_ids]
                     if list_query and not analytical_query and len(csv_items) >= self.total_k:
-                        merged_cap = len(csv_items)
-                        merged_items = list(csv_items)[:merged_cap]
+                        merged_cap = self.total_k
+                        candidate_items = list(csv_items)
                     else:
-                        # Always retain top Qdrant manual chunks alongside CSV rows for non-listing
-                        # or analytical/rules queries and low-score single-row fallbacks.
-                        kept_qdrant = qdrant_tail[: self.total_k]
-                        merged_items = list(csv_items) + kept_qdrant
-                        merged_cap = max(self.total_k, len(merged_items))
-                max_score = max((float(item.score) for item in merged_items), default=bundle.max_score)
+                        candidate_items = list(csv_items) + qdrant_tail
+                        merged_cap = self.total_k
+
+                merged_items, dropped, dedup_removed = validate_and_merge_evidence(
+                    candidate_items,
+                    threshold=self.score_threshold,
+                    total_k=merged_cap,
+                )
+                if dropped > 0:
+                    evt = build_harness_event(
+                        event="harness_guardrail",
+                        failure_type="content",
+                        layer="runtime",
+                        reason="evidence_below_threshold",
+                        dropped_count=dropped,
+                        session_key=state.get("session_key"),
+                    )
+                    logger.bind(**evt).info("rules_rag dropped merged CSV evidence below threshold")
+                max_score = max((float(item.score) for item in merged_items), default=None)
                 bundle = bundle.model_copy(
                     update={
                         "items": merged_items,
                         "total_k": merged_cap,
                         "max_score": max_score,
+                        "dedup_removed": bundle.dedup_removed + dedup_removed,
                     }
                 )
         return {
@@ -247,6 +328,14 @@ class RulesRAGSubgraph:
         }
 
     async def _node_evidence_gate(self, state: RulesRAGState) -> dict[str, Any]:
+        if state.get("decision") == "out_of_domain_cutoff":
+            return {
+                "has_sufficient_evidence": False,
+                "decision": "out_of_domain_cutoff",
+                "response": state.get("response") or OUT_OF_DOMAIN_MESSAGE,
+                "llm_invoked": False,
+                "sources": [],
+            }
         bundle = state.get("evidence")
         sufficient = bool(bundle is not None and evidence_gate(bundle))
         update: dict[str, Any] = {"has_sufficient_evidence": sufficient}
@@ -393,10 +482,16 @@ class RulesRAGSubgraph:
     # --------------------------------------------------------------- helpers
     @staticmethod
     def _sources_safe_response(draft: str) -> str:
-        text = (draft or "").strip()
-        if "Fuentes del manual:" in text:
-            text = text.split("Fuentes del manual:", 1)[0].rstrip()
-        return text
+        result = verify_output(
+            draft or "",
+            system_prompts=(
+                GENERATION_SYSTEM_PROMPT,
+                STRICT_REGENERATION_SYSTEM_PROMPT,
+                QUERY_CONSTRUCTION_SYSTEM_PROMPT,
+                FIDELITY_SYSTEM_PROMPT,
+            ),
+        )
+        return result.final_text.strip()
 
     def _result_payload(
         self,
@@ -524,6 +619,26 @@ class RulesRAGSubgraph:
             end_inference_timing(timing_token)
 
         validated = self._validated_result(result)
+        guard_result = verify_output(
+            validated.get("response", ""),
+            system_prompts=(
+                GENERATION_SYSTEM_PROMPT,
+                STRICT_REGENERATION_SYSTEM_PROMPT,
+                QUERY_CONSTRUCTION_SYSTEM_PROMPT,
+                FIDELITY_SYSTEM_PROMPT,
+            ),
+        )
+        if guard_result.action != "allow":
+            validated["response"] = guard_result.final_text
+            reasons = guard_result.blocked_reasons or guard_result.redacted_reasons
+            evt = build_harness_event(
+                event="harness_guardrail",
+                failure_type=guard_result.failure_type or "security",
+                layer="output_verifier",
+                reason=",".join(reasons) if reasons else "output_sanitized",
+                session_key=session_key,
+            )
+            logger.bind(**evt).warning("rules_rag output verifier intervened")
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
         bundle = result.get("evidence")
         logger.bind(

@@ -366,6 +366,9 @@ class ChatDebugMetadata(BaseModel):
     generation_timeout_ratio: float | None = None
     queue_timeout_ratio: float | None = None
     timeout_risk: Literal["ok", "warning", "critical"] = "ok"
+    failure_type: Literal["security", "content", "structural"] | None = None
+    guardrail_layer: Literal["input", "tool_guard", "output_verifier", "runtime"] | None = None
+    guardrail_reason: str | None = None
 
 
 class AdminChatMessage(BaseModel):

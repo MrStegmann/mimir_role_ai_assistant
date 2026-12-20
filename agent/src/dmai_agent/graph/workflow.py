@@ -35,10 +35,12 @@ from dmai_agent.graph.state import AgentGraphState
 from dmai_agent.llm.ollama_client import LLMClient, call_llm_generate
 from dmai_agent.observability.query_log import (
     GUARDRAIL_DECISIONS,
+    build_harness_event,
     build_query_record,
     evaluate_timeout_proximity,
 )
 from dmai_agent.persistence.schemas import ConversationTurn, compute_next_suggested_step
+from dmai_agent.security.output_guard import verify_output
 
 SYSTEM_BUSY_MESSAGE = "El sistema está ocupado, inténtalo de nuevo en unos momentos."
 DEFAULT_LLM_GENERATION_TIMEOUT_SECONDS = 90.0
@@ -346,9 +348,8 @@ class AgentWorkflow:
             rewritten = self._clean_rewritten_query(raw_rewritten, fallback=raw_query)
             logger.bind(
                 session_key=state.get("session_key", "admin:default"),
-                raw_query=raw_query,
-                rewritten_query=rewritten,
                 history_messages_used=len(clean_history),
+                rewritten_length=len(rewritten),
             ).debug("query_rewritten")
             return {"rewritten_query": rewritten}
         except (InferenceBusyError, asyncio.TimeoutError, Exception) as exc:
@@ -666,8 +667,8 @@ class AgentWorkflow:
         )
         logger.bind(
             session_key=session_key,
-            rewritten_query=effective_query,
-            final_user_prompt=user_prompt,
+            prompt_chars=len(user_prompt),
+            doc_count=len(prompt_docs),
         ).debug("llm_final_prompt")
 
         queue_start = time.perf_counter()
@@ -939,8 +940,8 @@ class AgentWorkflow:
                 )
                 logger.bind(
                     session_key=session_key,
-                    rewritten_query=effective_query,
-                    final_user_prompt=user_prompt,
+                    prompt_chars=len(user_prompt),
+                    doc_count=len(prompt_docs),
                 ).debug("llm_final_prompt")
                 result = {
                     "session_key": session_key,
@@ -960,6 +961,27 @@ class AgentWorkflow:
                         compute_next_suggested_step(current_sheet) if current_sheet is not None else None
                     ),
                 }
+
+        if result.get("cutoff_message"):
+            guard = verify_output(
+                str(result["cutoff_message"]),
+                system_prompts=(ANTI_CONTAMINATION_SYSTEM_PROMPT, GREETING_SYSTEM_PROMPT, QUERY_REWRITER_SYSTEM_PROMPT),
+            )
+            if guard.action != "allow":
+                result["cutoff_message"] = guard.final_text
+                reasons = guard.blocked_reasons or guard.redacted_reasons
+                result["failure_type"] = guard.failure_type
+                result["guardrail_layer"] = "output_verifier"
+                result["guardrail_reason"] = ",".join(reasons) if reasons else "output_sanitized"
+                logger.bind(
+                    **build_harness_event(
+                        event="harness_guardrail",
+                        failure_type=guard.failure_type or "security",
+                        layer="output_verifier",
+                        reason=result["guardrail_reason"],
+                        session_key=session_key,
+                    )
+                ).warning("prepare_context output verifier intervened")
 
         self._log_turn(
             session_key=session_key,
@@ -1015,7 +1037,16 @@ class AgentWorkflow:
         start_perf = time.perf_counter()
         if self.rules_rag_subgraph is not None:
             intent, _mixed = self.prefilter.classify_with_flags(query)
-            if intent not in ("greeting", "character_creation"):
+            pending_reset = False
+            if self.persistence is not None and intent not in ("greeting", "character_creation"):
+                _h, _s, loaded_pending, ok = await self.persistence.load_session_context(
+                    session_key,
+                    window=self.session_history_window,
+                )
+                if ok:
+                    pending_reset = bool(loaded_pending)
+            # Always evaluate pending human confirmation (e.g., "cancelar") before delegating to rules_rag.
+            if not pending_reset and intent not in ("greeting", "character_creation"):
                 return await self._ainvoke_rules_rag(
                     session_key=session_key, query=query, intent=intent
                 )
@@ -1027,6 +1058,26 @@ class AgentWorkflow:
 
         persistence_available = bool(result.get("persistence_available", True))
         response_text = result.get("response", "")
+        guard = verify_output(
+            response_text,
+            system_prompts=(ANTI_CONTAMINATION_SYSTEM_PROMPT, GREETING_SYSTEM_PROMPT, QUERY_REWRITER_SYSTEM_PROMPT),
+        )
+        if guard.action != "allow":
+            response_text = guard.final_text
+            result["response"] = response_text
+            reasons = guard.blocked_reasons or guard.redacted_reasons
+            result["failure_type"] = guard.failure_type
+            result["guardrail_layer"] = "output_verifier"
+            result["guardrail_reason"] = ",".join(reasons) if reasons else "output_sanitized"
+            logger.bind(
+                **build_harness_event(
+                    event="harness_guardrail",
+                    failure_type=guard.failure_type or "security",
+                    layer="output_verifier",
+                    reason=result["guardrail_reason"],
+                    session_key=session_key,
+                )
+            ).warning("workflow output verifier intervened")
         character_sheet = result.get("character_sheet")
         pending_reset = bool(result.get("pending_reset_confirmation", False))
         sources = list(result.get("sources", []))
@@ -1096,6 +1147,7 @@ class AgentWorkflow:
         self, session_key: str, query: str, intent: str = "rules_query"
     ) -> AgentGraphState:
         """Delegate rules/lore turns to the isolated rules_rag subgraph (FR-019)."""
+        start_perf = time.perf_counter()
         history: list[Any] = []
         persistence_available = True
         if self.persistence is not None:
@@ -1116,6 +1168,29 @@ class AgentWorkflow:
         )
 
         response_text = str(subgraph_result.get("response", "")).strip()
+        guard = verify_output(
+            response_text,
+            system_prompts=(ANTI_CONTAMINATION_SYSTEM_PROMPT, GREETING_SYSTEM_PROMPT, QUERY_REWRITER_SYSTEM_PROMPT),
+        )
+        failure_type = None
+        guardrail_layer = None
+        guardrail_reason = None
+        if guard.action != "allow":
+            response_text = guard.final_text
+            reasons = guard.blocked_reasons or guard.redacted_reasons
+            failure_type = guard.failure_type
+            guardrail_layer = "output_verifier"
+            guardrail_reason = ",".join(reasons) if reasons else "output_sanitized"
+            logger.bind(
+                **build_harness_event(
+                    event="harness_guardrail",
+                    failure_type=failure_type or "security",
+                    layer="output_verifier",
+                    reason=guardrail_reason,
+                    session_key=session_key,
+                )
+            ).warning("delegated rules_rag output verifier intervened")
+
         sources = list(subgraph_result.get("sources", []))
         if self.persistence is not None:
             saved_ok = await self.persistence.save_turn(
@@ -1129,14 +1204,29 @@ class AgentWorkflow:
         if not persistence_available and PERSISTENCE_UNAVAILABLE_SUFFIX not in response_text:
             response_text = f"{response_text}{PERSISTENCE_UNAVAILABLE_SUFFIX}"
 
+        decision = str(subgraph_result.get("decision", "temporary_unavailable"))
+        latency_ms = round((time.perf_counter() - start_perf) * 1000.0, 2)
+        max_score = subgraph_result.get("max_score")
+        retrieval_scores = [round(float(max_score), 6)] if max_score is not None else []
+        gen_budget_s = self._resolve_generation_budget_seconds()
+        queue_budget_s = self._resolve_queue_budget_seconds()
+        proximity = evaluate_timeout_proximity(
+            decision=decision,
+            generation_ms=None,
+            queue_wait_ms=None,
+            generation_timeout_seconds=gen_budget_s,
+            queue_timeout_seconds=queue_budget_s,
+        )
+        guardrail_triggered = decision in GUARDRAIL_DECISIONS or guard.action != "allow"
+
         return {
             "session_key": session_key,
             "query": query,
             "intent": intent,
-            "decision": subgraph_result.get("decision", "temporary_unavailable"),
+            "decision": decision,
             "response": response_text,
             "sources": sources,
-            "max_score": subgraph_result.get("max_score"),
+            "max_score": max_score,
             "llm_invoked": bool(subgraph_result.get("llm_invoked", False)),
             "persistence_available": persistence_available,
             "character_sheet": None,
@@ -1144,4 +1234,17 @@ class AgentWorkflow:
             "attempts": int(subgraph_result.get("attempts", 0)),
             "autonomous_queries": list(subgraph_result.get("autonomous_queries", [])),
             "error_code": subgraph_result.get("error_code"),
+            "latency_ms": latency_ms,
+            "queue_wait_ms": None,
+            "generation_ms": None,
+            "retrieval_scores": retrieval_scores,
+            "guardrail_triggered": guardrail_triggered,
+            "generation_timeout_budget_ms": proximity["generation_timeout_budget_ms"],
+            "queue_timeout_budget_ms": proximity["queue_timeout_budget_ms"],
+            "generation_timeout_ratio": proximity["generation_timeout_ratio"],
+            "queue_timeout_ratio": proximity["queue_timeout_ratio"],
+            "timeout_risk": proximity["timeout_risk"],
+            "failure_type": failure_type,
+            "guardrail_layer": guardrail_layer,
+            "guardrail_reason": guardrail_reason,
         }

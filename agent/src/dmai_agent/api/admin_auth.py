@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -20,12 +23,54 @@ if TYPE_CHECKING:
 ADMIN_COOKIE_NAME = "dmai_admin_session"
 
 
+class LoginRateLimiter:
+    """In-memory sliding-window rate limiter for admin login attempts per origin."""
+
+    def __init__(self, max_attempts: int = 5, window_seconds: float = 900.0) -> None:
+        self.max_attempts = int(max_attempts)
+        self.window_seconds = float(window_seconds)
+        self._attempts: dict[str, deque[float]] = {}
+
+    def _prune(self, origin: str, now: float) -> deque[float]:
+        bucket = self._attempts.setdefault(origin, deque())
+        cutoff = now - self.window_seconds
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        return bucket
+
+    def check_allowed(self, origin: str, *, now: float | None = None) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds)."""
+        ts = time.monotonic() if now is None else float(now)
+        bucket = self._prune(origin, ts)
+        if len(bucket) >= self.max_attempts:
+            oldest = bucket[0]
+            retry_after = max(1, math.ceil((oldest + self.window_seconds) - ts))
+            return False, retry_after
+        return True, 0
+
+    def record_failure(self, origin: str, *, now: float | None = None) -> tuple[bool, int]:
+        """Record a failed attempt; return (is_locked, retry_after_seconds)."""
+        ts = time.monotonic() if now is None else float(now)
+        bucket = self._prune(origin, ts)
+        bucket.append(ts)
+        if len(bucket) >= self.max_attempts:
+            oldest = bucket[0]
+            retry_after = max(1, math.ceil((oldest + self.window_seconds) - ts))
+            return True, retry_after
+        return False, 0
+
+    def reset(self, origin: str) -> None:
+        """Clear recorded failed attempts after a successful login."""
+        self._attempts.pop(origin, None)
+
+
 class AdminAuthService:
     """Stateless JWT + bcrypt single-admin authentication service."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, rate_limiter: LoginRateLimiter | None = None) -> None:
         self._settings = settings
         self._password_hasher = PasswordHash((BcryptHasher(),))
+        self.rate_limiter = rate_limiter or LoginRateLimiter(max_attempts=5, window_seconds=900.0)
 
     def hash_password(self, plain_password: str) -> str:
         """Hash a plaintext password with bcrypt."""
@@ -137,17 +182,29 @@ async def admin_login(
 ) -> AuthStatusResponse:
     """Authenticate single admin user and set HttpOnly JWT session cookie."""
     runtime = request.app.state.runtime
+    origin = (request.client.host if request.client and request.client.host else "unknown").strip().lower()
+    limiter: LoginRateLimiter = runtime.admin_auth.rate_limiter
+    allowed, retry_after = limiter.check_allowed(origin)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Demasiados intentos fallidos. Inténtalo de nuevo más tarde.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     result = await runtime.admin_auth.authenticate(
         username=payload.username,
         password=payload.password,
         admin_store=runtime.admin_store,
     )
     if result is None:
+        limiter.record_failure(origin)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Credenciales inválidas.",
         )
 
+    limiter.reset(origin)
     token, username, expires_at = result
     response.set_cookie(
         key=ADMIN_COOKIE_NAME,

@@ -252,17 +252,24 @@ class Settings(BaseSettings):
         description="Nivel de registro estructurado del servicio.",
     )
 
+    # Service-to-service authentication for /agent/* endpoints
+    agent_service_token: str = Field(
+        ...,
+        validation_alias=AliasChoices("AGENT_SERVICE_TOKEN", "agent_service_token"),
+        description="Token compartido de servicio para autenticar discord-bot ante /agent/* (>= 32 caracteres).",
+    )
+
     # Backoffice Admin Authentication & CORS
     admin_username: str = Field(
         default="admin",
         validation_alias=AliasChoices("ADMIN_USERNAME", "admin_username"),
     )
     admin_password_hash: str = Field(
-        default="",
+        ...,
         validation_alias=AliasChoices("ADMIN_PASSWORD_HASH", "admin_password_hash"),
     )
     jwt_secret: str = Field(
-        default="replace_with_random_secret_at_least_32_characters",
+        ...,
         validation_alias=AliasChoices("JWT_SECRET", "jwt_secret"),
     )
     jwt_expire_minutes: int = Field(
@@ -323,12 +330,57 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_bcrypt_hash(cls, value: Any) -> str:
         if not isinstance(value, str):
-            return ""
+            raise ValueError("ADMIN_PASSWORD_HASH debe ser un hash bcrypt válido.")
         cleaned = value.strip()
         if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
             cleaned = cleaned[1:-1].strip()
         if cleaned.startswith("$$2"):
             cleaned = cleaned.replace("$$", "$")
+        if (
+            not cleaned
+            or not cleaned.startswith(("$2a$", "$2b$", "$2y$"))
+            or len(cleaned) < 59
+        ):
+            raise ValueError(
+                "ADMIN_PASSWORD_HASH es obligatorio y debe tener formato bcrypt válido ($2a$/$2b$/$2y$)."
+            )
+        return cleaned
+
+    @field_validator("jwt_secret", mode="before")
+    @classmethod
+    def _validate_jwt_secret(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("JWT_SECRET es obligatorio y debe ser una cadena.")
+        cleaned = value.strip()
+        placeholders = {
+            "replace_with_random_secret_at_least_32_characters",
+            "changeme",
+            "secret",
+            "default",
+            "your_jwt_secret_here",
+        }
+        if len(cleaned) < 32 or cleaned.lower() in placeholders or "replace_with_" in cleaned.lower():
+            raise ValueError(
+                "JWT_SECRET es obligatorio, debe tener al menos 32 caracteres y no puede ser un valor de ejemplo."
+            )
+        return cleaned
+
+    @field_validator("agent_service_token", mode="before")
+    @classmethod
+    def _validate_agent_service_token(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("AGENT_SERVICE_TOKEN es obligatorio y debe ser una cadena.")
+        cleaned = value.strip()
+        placeholders = {
+            "replace_with_random_service_token_at_least_32_characters",
+            "changeme",
+            "secret",
+            "default",
+        }
+        if len(cleaned) < 32 or cleaned.lower() in placeholders or "replace_with_" in cleaned.lower():
+            raise ValueError(
+                "AGENT_SERVICE_TOKEN es obligatorio, debe tener al menos 32 caracteres y no puede ser un valor de ejemplo."
+            )
         return cleaned
 
     @field_validator("log_level", mode="before")
@@ -380,20 +432,12 @@ class Settings(BaseSettings):
 
     @property
     def effective_rules_rag_score_threshold(self) -> float:
-        """Strict threshold for rules_rag: RULES_* > explicit RAG_* > 0.48.
+        """Strict threshold for rules_rag: RULES_RAG_SCORE_THRESHOLD when set, else 0.48.
 
-        ``rag_score_threshold`` keeps a legacy default (0.015) for non-rules paths.
-        For rules_rag that implicit default must not shadow the documented rules
-        default, so a non-None ``rag_score_threshold`` is only used when it was
-        explicitly supplied (environment, ``.env`` or constructor).
+        Never silently inherits the legacy RAG_SCORE_THRESHOLD default (0.015).
         """
         if self.rules_rag_score_threshold is not None:
             return float(self.rules_rag_score_threshold)
-        if (
-            self.rag_score_threshold is not None
-            and "rag_score_threshold" in self.model_fields_set
-        ):
-            return float(self.rag_score_threshold)
         return 0.48
 
     @property

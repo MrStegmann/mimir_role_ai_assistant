@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
+from loguru import logger
 
 from dmai_agent.api.admin_auth import get_current_admin
 from dmai_agent.api.schemas import (
@@ -117,6 +120,57 @@ async def _sync_csv_document(
     return record
 
 
+def _resolve_contained_path(manual_dir: Path, filename: str) -> Path:
+    """Resolve filename strictly inside manual_dir, blocking path traversal and symlink escapes."""
+    base_dir = manual_dir.resolve()
+    candidate = (base_dir / filename).resolve()
+    if not candidate.is_relative_to(base_dir) or candidate == base_dir:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ruta de archivo no permitida.",
+        )
+    return candidate
+
+
+def _write_atomic_text(target_path: Path, content: str) -> Path:
+    """Write content to a temp file in the same directory and return its path for atomic os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target_path.parent), prefix=".tmp_dmai_")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
+
+
+def _emit_document_audit(
+    *,
+    action: Literal["create", "update", "delete"],
+    admin_username: str,
+    doc_id: str,
+    filename: str,
+    file_type: Literal["md", "txt", "csv"],
+    outcome: Literal["success", "failed"],
+    reason: str | None = None,
+) -> None:
+    """Emit structured admin_document_audit record without raw exception messages."""
+    logger.bind(
+        event="admin_document_audit",
+        action=action,
+        admin_username=admin_username,
+        doc_id=doc_id,
+        filename=filename,
+        file_type=file_type,
+        outcome=outcome,
+        reason=reason,
+    ).info("admin_document_audit")
+
+
 def _to_summary(record: DocumentRecord, manual_dir: Path) -> DocumentSummary:
     file_path = manual_dir / record.filename
     size_bytes = file_path.stat().st_size if file_path.exists() and file_path.is_file() else None
@@ -172,6 +226,7 @@ async def list_documents(request: Request) -> list[DocumentSummary]:
 async def upload_document(
     request: Request,
     file: UploadFile = File(...),
+    admin_username: str = Depends(get_current_admin),
 ) -> DocumentSummary:
     """Upload a new .md, .txt, or .csv file (<= 5 MB), reject duplicates (409), and index into Qdrant."""
     runtime = request.app.state.runtime
@@ -183,7 +238,7 @@ async def upload_document(
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
+            detail="Nombre de archivo inválido.",
         ) from exc
 
     raw_bytes = await file.read(MAX_DOCUMENT_BYTES + 1)
@@ -206,7 +261,7 @@ async def upload_document(
         )
 
     manual_dir.mkdir(parents=True, exist_ok=True)
-    target_path = manual_dir / filename
+    target_path = _resolve_contained_path(manual_dir, filename)
     existing_record = await runtime.corpus_sync.registry.get_record(doc_id)
     if target_path.exists() or existing_record is not None:
         raise HTTPException(
@@ -214,9 +269,10 @@ async def upload_document(
             detail=f"El documento '{filename}' ({doc_id}) ya existe. Edítelo desde el listado.",
         )
 
-    target_path.write_text(decoded_text, encoding="utf-8")
+    tmp_path = _write_atomic_text(target_path, decoded_text)
     if file_type == "csv":
         try:
+            os.replace(tmp_path, target_path)
             record = await _sync_csv_document(
                 runtime,
                 doc_id=doc_id,
@@ -224,20 +280,47 @@ async def upload_document(
                 file_path=target_path,
             )
         except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
             target_path.unlink(missing_ok=True)
+            _emit_document_audit(
+                action="create",
+                admin_username=admin_username,
+                doc_id=doc_id,
+                filename=filename,
+                file_type=file_type,
+                outcome="failed",
+                reason="csv_sync_failed",
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Archivo CSV guardado, pero falló la carga en MongoDB: {exc}",
+                detail="No se pudo completar la carga del archivo CSV.",
             ) from exc
+        _emit_document_audit(
+            action="create",
+            admin_username=admin_username,
+            doc_id=doc_id,
+            filename=filename,
+            file_type=file_type,
+            outcome="success",
+        )
         return _to_summary(record, manual_dir)
 
     try:
-        chunks = _chunk_file(target_path, file_type, runtime.settings.chunk_max_chars)
+        chunks = _chunk_file(tmp_path, file_type, runtime.settings.chunk_max_chars)
     except Exception as exc:
-        target_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
+        _emit_document_audit(
+            action="create",
+            admin_username=admin_username,
+            doc_id=doc_id,
+            filename=filename,
+            file_type=file_type,
+            outcome="failed",
+            reason="chunking_failed",
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"No se pudo procesar el archivo: {exc}",
+            detail="No se pudo procesar el contenido del archivo.",
         ) from exc
 
     try:
@@ -247,12 +330,31 @@ async def upload_document(
             file_type=file_type,
             chunks=chunks,
         )
+        os.replace(tmp_path, target_path)
     except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        _emit_document_audit(
+            action="create",
+            admin_username=admin_username,
+            doc_id=doc_id,
+            filename=filename,
+            file_type=file_type,
+            outcome="failed",
+            reason="indexing_failed",
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Archivo guardado, pero falló la indexación en Qdrant: {exc}",
+            detail="No se pudo indexar el documento en este momento.",
         ) from exc
 
+    _emit_document_audit(
+        action="create",
+        admin_username=admin_username,
+        doc_id=doc_id,
+        filename=filename,
+        file_type=file_type,
+        outcome="success",
+    )
     return _to_summary(record, manual_dir)
 
 
@@ -268,7 +370,7 @@ async def get_document_detail(doc_id: str, request: Request) -> DocumentDetailRe
             detail=f"Documento '{doc_id}' no encontrado.",
         )
 
-    file_path = manual_dir / record.filename
+    file_path = _resolve_contained_path(manual_dir, record.filename)
     if not file_path.exists() or not file_path.is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -285,6 +387,7 @@ async def update_document(
     doc_id: str,
     payload: DocumentUpdateRequest,
     request: Request,
+    admin_username: str = Depends(get_current_admin),
 ) -> DocumentSummary:
     """Save edited document content and atomically reindex in Qdrant without duplicate vectors."""
     runtime = request.app.state.runtime
@@ -303,11 +406,13 @@ async def update_document(
         )
 
     manual_dir.mkdir(parents=True, exist_ok=True)
-    file_path = manual_dir / record.filename
-    file_path.write_text(payload.content, encoding="utf-8")
+    file_path = _resolve_contained_path(manual_dir, record.filename)
+    tmp_path = _write_atomic_text(file_path, payload.content)
+    previous_content = file_path.read_text(encoding="utf-8") if file_path.exists() and file_path.is_file() else None
 
     if record.file_type == "csv":
         try:
+            os.replace(tmp_path, file_path)
             updated = await _sync_csv_document(
                 runtime,
                 doc_id=record.doc_id,
@@ -315,32 +420,76 @@ async def update_document(
                 file_path=file_path,
             )
         except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            if previous_content is not None:
+                rollback_tmp = _write_atomic_text(file_path, previous_content)
+                os.replace(rollback_tmp, file_path)
+            _emit_document_audit(
+                action="update",
+                admin_username=admin_username,
+                doc_id=record.doc_id,
+                filename=record.filename,
+                file_type=record.file_type,
+                outcome="failed",
+                reason="csv_sync_failed",
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Error al actualizar '{record.filename}' en MongoDB: {exc}",
+                detail="No se pudo actualizar el archivo CSV en este momento.",
             ) from exc
+        _emit_document_audit(
+            action="update",
+            admin_username=admin_username,
+            doc_id=record.doc_id,
+            filename=record.filename,
+            file_type=record.file_type,
+            outcome="success",
+        )
         return _to_summary(updated, manual_dir)
 
     try:
-        chunks = _chunk_file(file_path, record.file_type, runtime.settings.chunk_max_chars)
+        chunks = _chunk_file(tmp_path, record.file_type, runtime.settings.chunk_max_chars)
         updated = await runtime.corpus_sync.reindex_document(
             doc_id=record.doc_id,
             filename=record.filename,
             file_type=record.file_type,
             chunks=chunks,
         )
+        os.replace(tmp_path, file_path)
     except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        _emit_document_audit(
+            action="update",
+            admin_username=admin_username,
+            doc_id=record.doc_id,
+            filename=record.filename,
+            file_type=record.file_type,
+            outcome="failed",
+            reason="indexing_failed",
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Error al reindexar '{record.filename}' en Qdrant: {exc}",
+            detail="No se pudo reindexar el documento en este momento.",
         ) from exc
 
+    _emit_document_audit(
+        action="update",
+        admin_username=admin_username,
+        doc_id=record.doc_id,
+        filename=record.filename,
+        file_type=record.file_type,
+        outcome="success",
+    )
     return _to_summary(updated, manual_dir)
 
 
 @router.delete("/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_document(doc_id: str, request: Request) -> Response:
-    """Delete physical file, MongoDB record, and Qdrant points for doc_id."""
+async def delete_document(
+    doc_id: str,
+    request: Request,
+    admin_username: str = Depends(get_current_admin),
+) -> Response:
+    """Permanently delete physical file, MongoDB record, and Qdrant points for doc_id with audit logging."""
     runtime = request.app.state.runtime
     manual_dir: Path = runtime.settings.manual_dir
     record = await runtime.corpus_sync.registry.get_record(doc_id)
@@ -350,11 +499,34 @@ async def delete_document(doc_id: str, request: Request) -> Response:
             detail=f"Documento '{doc_id}' no encontrado.",
         )
 
-    await runtime.corpus_sync.delete_document(doc_id)
-    if record.file_type == "csv" and getattr(runtime, "csv_store", None) is not None:
-        await runtime.csv_store.delete_csv_collection(doc_id)
-    file_path = manual_dir / record.filename
-    if file_path.exists() and file_path.is_file():
-        file_path.unlink()
+    file_path = _resolve_contained_path(manual_dir, record.filename)
+    try:
+        await runtime.corpus_sync.delete_document(doc_id)
+        if record.file_type == "csv" and getattr(runtime, "csv_store", None) is not None:
+            await runtime.csv_store.delete_csv_collection(doc_id)
+        if file_path.exists() and file_path.is_file():
+            file_path.unlink()
+    except Exception as exc:
+        _emit_document_audit(
+            action="delete",
+            admin_username=admin_username,
+            doc_id=record.doc_id,
+            filename=record.filename,
+            file_type=record.file_type,
+            outcome="failed",
+            reason="delete_failed",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="No se pudo eliminar el documento en este momento.",
+        ) from exc
 
+    _emit_document_audit(
+        action="delete",
+        admin_username=admin_username,
+        doc_id=record.doc_id,
+        filename=record.filename,
+        file_type=record.file_type,
+        outcome="success",
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

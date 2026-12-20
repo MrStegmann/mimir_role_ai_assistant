@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import uuid
 from typing import Any
 
 from loguru import logger
@@ -12,6 +13,7 @@ from loguru import logger
 from dmai_agent.concurrency.inference_gate import InferenceGate, timed_inference_slot
 from dmai_agent.graph.spell_formatter import is_analytical_or_rules_query
 from dmai_agent.llm.ollama_client import call_llm_generate, call_llm_generate_with_tools
+from dmai_agent.observability.query_log import build_harness_event
 from dmai_agent.persistence.csv_catalog_store import (
     UNIFIED_SPELLS_COLLECTION,
     CsvCatalogStore,
@@ -221,11 +223,36 @@ class MongoCsvTool:
     async def execute(
         self,
         tool_name: str,
-        arguments: dict[str, Any] | None = None,
+        arguments: Any = None,
         *,
+        tool_call_id: str | None = None,
         user_query_hint: str = "",
     ) -> tuple[str, list[SearchResult]]:
         """Execute a tool call and return (json_result_for_llm, verified_search_results)."""
+        resolved_call_id = (tool_call_id or "").strip() or uuid.uuid4().hex
+        if arguments is not None and not isinstance(arguments, dict):
+            evt = build_harness_event(
+                event="tool_execution",
+                failure_type="structural",
+                layer="tool_guard",
+                reason="invalid_tool_args",
+                tool_call_id=resolved_call_id,
+                tool_name=tool_name,
+            )
+            logger.bind(**evt).warning("MongoCsvTool rejected malformed non-dict arguments")
+            return (
+                json.dumps(
+                    {
+                        "error": "invalid_arguments",
+                        "tool_call_id": resolved_call_id,
+                        "tool_name": tool_name,
+                        "details": "Los argumentos deben ser un objeto JSON válido.",
+                        "rows": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                [],
+            )
         args = arguments if isinstance(arguments, dict) else {}
 
         if tool_name == "list_csv_collections":
@@ -251,12 +278,50 @@ class MongoCsvTool:
 
             raw_filters = args.get("filters")
             filters: dict[str, str] | None = None
+            if raw_filters is not None and not isinstance(raw_filters, dict):
+                evt = build_harness_event(
+                    event="tool_execution",
+                    failure_type="structural",
+                    layer="tool_guard",
+                    reason="invalid_tool_args",
+                    tool_call_id=resolved_call_id,
+                    tool_name=tool_name,
+                )
+                logger.bind(**evt).warning("MongoCsvTool rejected malformed filters parameter")
+                return (
+                    json.dumps(
+                        {
+                            "error": "invalid_arguments",
+                            "tool_call_id": resolved_call_id,
+                            "tool_name": tool_name,
+                            "details": "El parámetro 'filters' debe ser un diccionario.",
+                            "rows": [],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    [],
+                )
             if isinstance(raw_filters, dict):
-                cleaned_f = {
-                    str(k).strip(): str(v).strip()
-                    for k, v in raw_filters.items()
-                    if str(k).strip() and v is not None and str(v).strip()
-                }
+                cleaned_f: dict[str, str] = {}
+                rejected_keys: list[str] = []
+                for k, v in raw_filters.items():
+                    key = str(k or "").strip()
+                    if not key or key.startswith("_") or key.startswith("$"):
+                        rejected_keys.append(key or "<empty>")
+                        continue
+                    if v is not None and str(v).strip():
+                        cleaned_f[key] = str(v).strip()
+                if rejected_keys:
+                    evt = build_harness_event(
+                        event="tool_execution",
+                        failure_type="security",
+                        layer="tool_guard",
+                        reason="disallowed_filter_column",
+                        tool_call_id=resolved_call_id,
+                        tool_name=tool_name,
+                        rejected_keys=rejected_keys,
+                    )
+                    logger.bind(**evt).warning("MongoCsvTool dropped disallowed reserved filter keys")
                 if cleaned_f:
                     filters = cleaned_f
 
@@ -334,20 +399,16 @@ class MongoCsvTool:
                     evidence,
                 )
 
-            meta, rows = await self.store.query_collection(
-                collection,
-                search_text=search_text,
-                filters=filters,
-                sort_by=sort_by,
-                sort_order=sort_order,
-                limit=limit,
-            )
+            meta = await self.store.resolve_collection_metadata(collection)
             if meta is None:
                 available = [c.get("collection_name") for c in await self.store.list_collections()]
                 return (
                     json.dumps(
                         {
-                            "error": f"Colección '{collection}' no encontrada.",
+                            "error": "collection_not_found",
+                            "tool_call_id": resolved_call_id,
+                            "tool_name": tool_name,
+                            "details": f"Colección '{collection}' no encontrada.",
                             "available_collections": available,
                             "rows": [],
                         },
@@ -356,57 +417,38 @@ class MongoCsvTool:
                     [],
                 )
 
+            if filters:
+                allowed_filters, rejected_cols = self.store.validate_filter_columns(
+                    list(meta.get("columns") or []),
+                    filters,
+                )
+                if rejected_cols:
+                    evt = build_harness_event(
+                        event="tool_execution",
+                        failure_type="security",
+                        layer="tool_guard",
+                        reason="disallowed_filter_column",
+                        tool_call_id=resolved_call_id,
+                        tool_name=tool_name,
+                        rejected_keys=rejected_cols,
+                    )
+                    logger.bind(**evt).warning("MongoCsvTool rejected unknown/disallowed filter columns")
+                filters = allowed_filters or None
+
+            meta, rows = await self.store.query_collection(
+                collection,
+                search_text=search_text,
+                filters=filters,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                limit=limit,
+            )
+
             fallback_note: str | None = None
             row_score: float = 1.0
             if not rows and (search_text or filters):
-                columns = list(meta.get("columns") or [])
-                # 1. Strip accidental "Columna: valor" prefix and try meaningful non-stopword tokens
-                cleaned_search = _COL_PREFIX_RE.sub("", search_text or "").strip()
-                tokens = [
-                    tok
-                    for tok in re.findall(r"[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9]+", cleaned_search)
-                    if len(tok) >= 3 and _strip_accents(tok.lower()) not in _SEARCH_STOPWORDS
-                ]
-                for tok in tokens:
-                    _, candidate_rows = await self.store.query_collection(
-                        str(meta["collection_name"]),
-                        search_text=tok,
-                        sort_by=sort_by,
-                        sort_order=sort_order,
-                        limit=limit,
-                    )
-                    if candidate_rows:
-                        rows = candidate_rows
-                        row_score = 0.45
-                        fallback_note = f"Sin coincidencia literal para '{search_text}'; resultados recuperados por término '{tok}'."
-                        break
-
-                # 2. Only fall back to top rows for explicit listing/ranking queries (never for unmatched entity lookups)
-                combined_hint = f"{user_query_hint} {search_text or ''}"
-                is_listing_or_ranking = bool(
-                    sort_by
-                    or _RANKING_HINT_RE.search(_strip_accents(combined_hint))
-                    or _LISTING_HINT_RE.search(_strip_accents(user_query_hint))
-                )
-                if not rows and is_listing_or_ranking:
-                    auto_sort = sort_by
-                    if not auto_sort and _RANKING_HINT_RE.search(_strip_accents(combined_hint)):
-                        power_cols = pick_power_sort_columns(columns)
-                        if power_cols:
-                            auto_sort = ",".join(power_cols[:2])
-                    _, rows = await self.store.query_collection(
-                        str(meta["collection_name"]),
-                        sort_by=auto_sort,
-                        sort_order="desc" if auto_sort else sort_order,
-                        limit=limit,
-                    )
-                    if rows:
-                        row_score = 0.35
-                        fallback_note = (
-                            f"Filtro '{search_text or filters}' no coincidió literalmente; "
-                            f"se devolvieron las {len(rows)} filas principales de '{meta.get('collection_name')}'"
-                            + (f" ordenadas por {auto_sort} (desc)." if auto_sort else ".")
-                        )
+                # Do NOT fall back to arbitrary top rows when a specific entity or filter has no literal match.
+                fallback_note = f"Sin coincidencia literal para '{search_text or filters}'."
 
             evidence = [build_csv_row_search_result(meta=meta, row=row, score=row_score) for row in rows]
             clean_rows = [{k: v for k, v in row.items() if not k.startswith("_")} for row in rows]
@@ -421,7 +463,16 @@ class MongoCsvTool:
             return json.dumps(payload_out, ensure_ascii=False), evidence
 
         return (
-            json.dumps({"error": f"Herramienta desconocida: '{tool_name}'."}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "error": "unknown_tool",
+                    "tool_call_id": resolved_call_id,
+                    "tool_name": tool_name,
+                    "details": f"Herramienta desconocida: '{tool_name}'.",
+                    "rows": [],
+                },
+                ensure_ascii=False,
+            ),
             [],
         )
 
@@ -458,17 +509,25 @@ class MongoCsvTool:
         collected_evidence: list[SearchResult] = []
         seen_ids: set[str] = set()
 
-        async def _tool_executor(name: str, arguments: dict[str, Any]) -> str:
+        async def _tool_executor(
+            name: str,
+            arguments: dict[str, Any],
+            *,
+            tool_call_id: str | None = None,
+        ) -> str:
+            resolved_id = (tool_call_id or "").strip() or uuid.uuid4().hex
             result_json, items = await self.execute(
                 name,
                 arguments,
+                tool_call_id=resolved_id,
                 user_query_hint=cleaned_query,
             )
             logger.bind(
+                event="tool_execution",
                 tool_name=name,
-                tool_args=arguments,
+                tool_call_id=resolved_id,
                 rows_returned=len(items),
-            ).info("MongoCsvTool ejecutó {} -> {} filas recuperadas", name, len(items))
+            ).info("MongoCsvTool executed")
             for item in items:
                 if item.chunk_id not in seen_ids:
                     seen_ids.add(item.chunk_id)

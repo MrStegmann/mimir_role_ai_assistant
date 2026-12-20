@@ -6,6 +6,7 @@ from typing import Mapping, Sequence
 
 from dmai_agent.persistence.schemas import CharacterSheet, ConversationTurn, compute_next_suggested_step
 from dmai_agent.rag.schemas import SearchResult
+from dmai_agent.security.prompt_isolation import generate_request_nonce, wrap_untrusted_data
 
 OUT_OF_DOMAIN_MESSAGE = (
     "Solo puedo responder preguntas sobre las reglas del manual almacenado y sobre tu sesión o ficha de personaje."
@@ -88,10 +89,17 @@ def build_query_rewriter_prompt(
         role_label = "Jugador" if turn.role == "user" else "Asistente"
         clean_lines.append(f"{role_label}: {cleaned}")
 
+    nonce = generate_request_nonce()
     sections: list[str] = []
     if clean_lines:
-        sections.append("[HISTORIAL RECIENTE LIMPIO]\n" + "\n".join(clean_lines))
-    sections.append(f"[CONSULTA ACTUAL]\n{query.strip()}")
+        sections.append(
+            "[HISTORIAL RECIENTE LIMPIO]\n"
+            + wrap_untrusted_data("clean_history", "\n".join(clean_lines), nonce=nonce)
+        )
+    sections.append(
+        "[CONSULTA ACTUAL]\n"
+        + wrap_untrusted_data("player_query", query.strip(), nonce=nonce)
+    )
     return "\n\n".join(sections)
 
 
@@ -101,7 +109,8 @@ def build_greeting_user_prompt(
 ) -> str:
     """Build stateless user prompt for a pure natural greeting delegated to Ollama without Qdrant."""
     _ = history  # Intentionally unused: final Ollama payloads must remain stateless.
-    return f"[SALUDO DEL JUGADOR]\n{query.strip()}"
+    nonce = generate_request_nonce()
+    return "[SALUDO DEL JUGADOR]\n" + wrap_untrusted_data("player_query", query.strip(), nonce=nonce)
 
 
 def build_user_context_prompt(
@@ -114,13 +123,16 @@ def build_user_context_prompt(
     document_catalog: Sequence[Mapping[str, str]] | None = None,
 ) -> str:
     """Assemble the user prompt with [CONTEXTO DEL MANUAL], optional authorized MongoDB context, and query."""
+    nonce = generate_request_nonce()
     sections: list[str] = []
 
     if valid_docs:
         manual_lines = ["[CONTEXTO DEL MANUAL]"]
         for idx, doc in enumerate(valid_docs, start=1):
+            label = "csv_row" if str(getattr(doc, "chunk_id", "")).startswith("mongodb_csv_") else "manual_evidence"
+            isolated = wrap_untrusted_data(label, doc.text, nonce=nonce)
             manual_lines.append(
-                f"--- Fragmento {idx} (Fuente: {doc.payload.fuente} | Tipo: {doc.payload.tipo} | Categoría: {doc.payload.categoria} | Nivel/Rango: {doc.payload.nivel_rango}) ---\n{doc.text}"
+                f"--- Fragmento {idx} (Fuente: {doc.payload.fuente} | Tipo: {doc.payload.tipo} | Categoría: {doc.payload.categoria} | Nivel/Rango: {doc.payload.nivel_rango}) ---\n{isolated}"
             )
         sections.append("\n\n".join(manual_lines))
     else:
@@ -160,5 +172,8 @@ def build_user_context_prompt(
 
     _ = history  # Intentionally unused: final RAG generation is strictly stateless with respect to chat history.
 
-    sections.append(f"[CONSULTA DEL JUGADOR]\n{query.strip()}")
+    sections.append(
+        "[CONSULTA DEL JUGADOR]\n"
+        + wrap_untrusted_data("player_query", query.strip(), nonce=nonce)
+    )
     return "\n\n".join(sections)

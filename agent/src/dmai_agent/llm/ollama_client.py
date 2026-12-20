@@ -5,11 +5,14 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import uuid
 from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
 from loguru import logger
+
+from dmai_agent.observability.query_log import build_harness_event
 
 TRUNCATION_NOTICE = (
     "\n\n*(Nota: la respuesta alcanzó el límite de longitud del modelo y podría estar incompleta.)*"
@@ -334,21 +337,63 @@ class OllamaLLMClient:
                     fn = call.get("function") if isinstance(call, dict) else None
                     if not isinstance(fn, dict):
                         continue
+                    raw_id = call.get("id") if isinstance(call, dict) else None
+                    tool_call_id = (
+                        str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else uuid.uuid4().hex
+                    )
                     tool_name = str(fn.get("name") or "").strip()
                     raw_args = fn.get("arguments")
+                    invalid_args = False
                     if isinstance(raw_args, str):
                         try:
-                            parsed_args = json.loads(raw_args)
+                            loaded = json.loads(raw_args)
                         except ValueError:
-                            parsed_args = {}
+                            invalid_args = True
+                            parsed_args: Any = None
+                        else:
+                            if not isinstance(loaded, dict):
+                                invalid_args = True
+                                parsed_args = None
+                            else:
+                                parsed_args = loaded
+                    elif raw_args is None:
+                        parsed_args = {}
                     elif isinstance(raw_args, dict):
                         parsed_args = raw_args
                     else:
-                        parsed_args = {}
-                    tool_result = await tool_executor(tool_name, parsed_args)
+                        invalid_args = True
+                        parsed_args = None
+
+                    if invalid_args:
+                        evt = build_harness_event(
+                            event="tool_execution",
+                            failure_type="structural",
+                            layer="tool_guard",
+                            reason="invalid_tool_args",
+                            tool_call_id=tool_call_id,
+                            tool_name=tool_name,
+                        )
+                        logger.bind(**evt).warning("Tool call rejected due to malformed arguments")
+                        tool_result = json.dumps(
+                            {
+                                "error": "invalid_arguments",
+                                "tool_call_id": tool_call_id,
+                                "tool_name": tool_name,
+                                "details": "Argumentos de herramienta malformados o no son un objeto JSON.",
+                                "rows": [],
+                            },
+                            ensure_ascii=False,
+                        )
+                    elif _accepts_kwarg(tool_executor_obj := tool_executor, "__call__", "tool_call_id") or (
+                        "tool_call_id" in (inspect.signature(tool_executor_obj).parameters if callable(tool_executor_obj) else {})
+                    ):
+                        tool_result = await tool_executor(tool_name, parsed_args, tool_call_id=tool_call_id)  # type: ignore[call-arg]
+                    else:
+                        tool_result = await tool_executor(tool_name, parsed_args)
                     messages.append(
                         {
                             "role": "tool",
+                            "tool_call_id": tool_call_id,
                             "tool_name": tool_name,
                             "content": str(tool_result),
                         }

@@ -119,9 +119,43 @@ async def retrieve_and_merge(
     return bundle, per_query
 
 
+def validate_and_merge_evidence(
+    items: Sequence[Any],
+    *,
+    threshold: float,
+    total_k: int,
+) -> tuple[list[SearchResult], int, int]:
+    """Validate score range [threshold, 1.0] & payload, deduplicate by chunk_id, sort desc, and cap.
+
+    Returns (ordered_items, dropped_count, dedup_removed_count).
+    """
+    valid: list[SearchResult] = []
+    dropped = 0
+    for item in items or []:
+        if _valid_result(item, threshold):
+            valid.append(item)
+        else:
+            dropped += 1
+
+    merged: dict[str, SearchResult] = {}
+    dedup_removed = 0
+    for item in valid:
+        previous = merged.get(item.chunk_id)
+        if previous is None:
+            merged[item.chunk_id] = item
+        else:
+            dedup_removed += 1
+            if float(item.score) > float(previous.score):
+                merged[item.chunk_id] = item
+
+    cap = max(1, int(total_k))
+    ordered = sorted(merged.values(), key=lambda item: float(item.score), reverse=True)[:cap]
+    return ordered, dropped, dedup_removed
+
+
 def evidence_gate(bundle: EvidenceBundle) -> bool:
     """Tool-First gate: at least one fragment explicitly above the strict threshold."""
     return bool(bundle.items) and all(float(item.score) >= bundle.threshold for item in bundle.items)
 
 
-__all__ = ["evidence_gate", "retrieve_and_merge"]
+__all__ = ["evidence_gate", "retrieve_and_merge", "validate_and_merge_evidence"]

@@ -97,34 +97,61 @@ def _detect_cost(fields: dict[str, str]) -> tuple[str, str]:
     return "Maná / Espíritu / Cordura", _MISSING
 
 
+def _escape_md_cell(value: str | None) -> str:
+    """Escape pipes and newlines so dynamic catalog values never break Markdown tables."""
+    if value is None:
+        return _MISSING
+    cleaned = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+    return cleaned if cleaned else _MISSING
+
+
+def _escape_md_inline(value: str | None) -> str:
+    """Normalize inline Markdown values and neutralize stray empty markers."""
+    if value is None:
+        return _MISSING
+    cleaned = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    return cleaned if cleaned else _MISSING
+
+
+def _escape_md_block(value: str | None) -> str:
+    """Normalize block text while preserving intentional content and stripping empty backtick pairs."""
+    if value is None:
+        return _MISSING
+    cleaned = str(value).replace("`", "'").strip()
+    return cleaned if cleaned else _MISSING
+
+
 def format_single_spell(doc: SearchResult) -> str:
     """Format a single spell SearchResult into the exact deterministic Markdown template."""
     fields = parse_csv_result_fields(doc)
-    nombre = fields.get("Nombre") or fields.get("Hechizo") or _MISSING
-    tipo = fields.get("Tipo") or _MISSING
-    categoria = fields.get("Tipo de hechizo") or fields.get("Categoría") or _MISSING
-    utilidad = fields.get("Utilidad") or _MISSING
-    ranuras = fields.get("Ranuras de hechizo") or fields.get("Ranuras") or _MISSING
+    nombre = _escape_md_inline(fields.get("Nombre") or fields.get("Hechizo"))
+    tipo = _escape_md_inline(fields.get("Tipo"))
+    categoria = _escape_md_inline(fields.get("Tipo de hechizo") or fields.get("Categoría"))
+    utilidad = _escape_md_inline(fields.get("Utilidad"))
+    ranuras = _escape_md_cell(fields.get("Ranuras de hechizo") or fields.get("Ranuras"))
     cost_label, cost_value = _detect_cost(fields)
-    acciones = fields.get("Acciones") or _MISSING
-    aoo = _bool_es(fields.get("Ataque Oportunidad") or fields.get("Ataque de Oportunidad"))
-    canalizable = _bool_es(fields.get("Canalizable"))
-    duracion = _duration_es(fields.get("Turnos") or fields.get("Duración"))
-    enfriamiento = _cooldown_es(fields.get("Enfriamiento"))
-    efecto = fields.get("Efecto") or fields.get("Efecto Principal") or _MISSING
-    descripcion = fields.get("Descripción") or fields.get("Descripcion") or _MISSING
+    cost_label_esc = _escape_md_cell(cost_label)
+    cost_value_esc = _escape_md_cell(cost_value)
+    acciones = _escape_md_cell(fields.get("Acciones"))
+    aoo = _escape_md_cell(_bool_es(fields.get("Ataque Oportunidad") or fields.get("Ataque de Oportunidad")))
+    canalizable = _escape_md_cell(_bool_es(fields.get("Canalizable")))
+    duracion = _escape_md_cell(_duration_es(fields.get("Turnos") or fields.get("Duración")))
+    enfriamiento = _escape_md_cell(_cooldown_es(fields.get("Enfriamiento")))
+    efecto = _escape_md_block(fields.get("Efecto") or fields.get("Efecto Principal"))
+    descripcion = _escape_md_inline(fields.get("Descripción") or fields.get("Descripcion"))
 
-    return (
+    rendered = (
         f"### {nombre}\n\n"
         f"> **Tipo:** {tipo} · **Categoría:** {categoria} · **Utilidad:** {utilidad}\n\n"
-        f"| Ranuras | Coste ({cost_label}) | Acciones | Ataque de Oportunidad | Canalizable | Duración | Enfriamiento |\n"
+        f"| Ranuras | Coste ({cost_label_esc}) | Acciones | Ataque de Oportunidad | Canalizable | Duración | Enfriamiento |\n"
         f"| :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n"
-        f"| {ranuras} | {cost_value} | {acciones} | {aoo} | {canalizable} | {duracion} | {enfriamiento} |\n\n"
+        f"| {ranuras} | {cost_value_esc} | {acciones} | {aoo} | {canalizable} | {duracion} | {enfriamiento} |\n\n"
         f"**Efecto Principal:**\n"
         f"`{efecto}`\n\n"
         f"**Descripción y Reglas:**\n"
         f"{descripcion}"
     )
+    return rendered
 
 
 def format_spell_list(docs: Sequence[SearchResult]) -> str:
@@ -136,12 +163,12 @@ def format_spell_list(docs: Sequence[SearchResult]) -> str:
     ]
     for doc in docs:
         fields = parse_csv_result_fields(doc)
-        nombre = fields.get("Nombre") or fields.get("Hechizo") or _MISSING
-        tipo = fields.get("Tipo") or _MISSING
-        categoria = fields.get("Tipo de hechizo") or fields.get("Categoría") or _MISSING
+        nombre = _escape_md_cell(fields.get("Nombre") or fields.get("Hechizo"))
+        tipo = _escape_md_cell(fields.get("Tipo"))
+        categoria = _escape_md_cell(fields.get("Tipo de hechizo") or fields.get("Categoría"))
         cost_label, cost_value = _detect_cost(fields)
-        coste = f"{cost_value} ({cost_label})" if cost_value != _MISSING else _MISSING
-        utilidad = fields.get("Utilidad") or _MISSING
+        coste = _escape_md_cell(f"{cost_value} ({cost_label})" if cost_value != _MISSING else _MISSING)
+        utilidad = _escape_md_cell(fields.get("Utilidad"))
         lines.append(f"| {nombre} | {tipo} | {categoria} | {coste} | {utilidad} |")
 
     lines.append(

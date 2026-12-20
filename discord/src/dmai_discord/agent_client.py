@@ -84,6 +84,16 @@ class AgentQueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=MAX_QUERY_CHARS)
     user_id: str | None = Field(default=None, max_length=64)
 
+    @field_validator("user_id", mode="before")
+    @classmethod
+    def _normalize_user_id(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned or cleaned.lower() == "none":
+            return None
+        return cleaned
+
     @field_validator("query", mode="before")
     @classmethod
     def _clean_query(cls, value: object) -> str:
@@ -116,6 +126,7 @@ class AgentClient:
         *,
         base_url: str,
         timeout_seconds: float = 120.0,
+        service_token: str = "",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         cleaned = (base_url or "").strip()
@@ -124,10 +135,16 @@ class AgentClient:
             raise ValueError("AGENT_API_URL debe ser una URL válida con esquema http:// o https:// y host.")
         self.base_url = cleaned.rstrip("/")
         self.timeout_seconds = float(timeout_seconds)
+        self.service_token = (service_token or "").strip()
         self._owns_client = http_client is None
         self._http_client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(self.timeout_seconds, connect=5.0)
         )
+
+    def _auth_headers(self) -> dict[str, str]:
+        if self.service_token:
+            return {"X-Agent-Service-Token": self.service_token}
+        return {}
 
     async def aclose(self) -> None:
         if self._owns_client:
@@ -145,6 +162,7 @@ class AgentClient:
             resp = await self._http_client.post(
                 f"{self.base_url}/agent/query",
                 json=req.model_dump(mode="json", exclude_none=True),
+                headers=self._auth_headers(),
                 timeout=self.timeout_seconds,
             )
         except httpx.TimeoutException as exc:
@@ -182,6 +200,7 @@ class AgentClient:
                 "title": title,
                 "description": description,
             },
+            headers=self._auth_headers(),
             timeout=self.timeout_seconds,
         )
         if resp.status_code >= 400:
@@ -192,6 +211,7 @@ class AgentClient:
         resp = await self._http_client.get(
             f"{self.base_url}/agent/campaigns",
             params={"owner_user_id": owner_user_id},
+            headers=self._auth_headers(),
             timeout=self.timeout_seconds,
         )
         if resp.status_code >= 400:
@@ -216,6 +236,7 @@ class AgentClient:
                 "content": content,
                 "tags": tags or [],
             },
+            headers=self._auth_headers(),
             timeout=self.timeout_seconds,
         )
         if resp.status_code >= 400:
@@ -229,6 +250,7 @@ class AgentClient:
         resp = await self._http_client.get(
             f"{self.base_url}/agent/notes",
             params=params,
+            headers=self._auth_headers(),
             timeout=self.timeout_seconds,
         )
         if resp.status_code >= 400:

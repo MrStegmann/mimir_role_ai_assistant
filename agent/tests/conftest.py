@@ -5,10 +5,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
+
+# Synthesized test-only defaults so importing dmai_agent.api.app succeeds offline under fail-closed Settings.
+os.environ.setdefault("AGENT_SERVICE_TOKEN", "s" * 40)
+os.environ.setdefault("JWT_SECRET", "j" * 40)
+os.environ.setdefault("ADMIN_PASSWORD_HASH", "$2b$12$" + ("a" * 53))
 
 import pytest
 from pymongo.errors import DuplicateKeyError

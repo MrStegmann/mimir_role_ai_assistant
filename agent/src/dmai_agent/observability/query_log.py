@@ -11,6 +11,44 @@ TIMEOUT_WARNING_RATIO = 0.70
 TIMEOUT_CRITICAL_RATIO = 0.85
 
 TimeoutRiskLevel = Literal["ok", "warning", "critical"]
+FailureType = Literal["structural", "content", "security"]
+HarnessLayer = Literal["input", "tool_guard", "output_verifier", "runtime"]
+
+
+def build_harness_event(
+    *,
+    event: str = "harness_guardrail",
+    layer: HarnessLayer,
+    reason: str,
+    failure_type: FailureType | None = None,
+    tool_call_id: str | None = None,
+    latency_ms: float | None = None,
+    queue_wait_ms: float | None = None,
+    generation_ms: float | None = None,
+    retrieval_scores: Sequence[float] | None = None,
+    timeout_risk: TimeoutRiskLevel = "ok",
+    session_key: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a metadata-only HarnessEvent dict without raw queries, prompts, secrets, or PII."""
+    record: dict[str, Any] = {
+        "event": str(event),
+        "failure_type": failure_type,
+        "layer": layer,
+        "reason": str(reason),
+        "tool_call_id": str(tool_call_id) if tool_call_id else None,
+        "latency_ms": round(float(latency_ms), 2) if latency_ms is not None else None,
+        "queue_wait_ms": round(float(queue_wait_ms), 2) if queue_wait_ms is not None else None,
+        "generation_ms": round(float(generation_ms), 2) if generation_ms is not None else None,
+        "retrieval_scores": [round(float(s), 6) for s in (retrieval_scores or [])],
+        "timeout_risk": timeout_risk,
+    }
+    if session_key is not None:
+        record["session_key"] = str(session_key)
+    for key, value in extra.items():
+        if key not in record:
+            record[key] = value
+    return record
 
 
 def derive_query_source(session_key: str) -> Literal["discord", "admin"]:

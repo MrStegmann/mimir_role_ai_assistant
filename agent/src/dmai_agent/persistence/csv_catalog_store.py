@@ -547,6 +547,31 @@ class CsvCatalogStore:
         return not type(col).__name__.startswith("Fake")
 
     @staticmethod
+    def validate_filter_columns(
+        columns: list[str],
+        filters: dict[str, str] | None,
+    ) -> tuple[dict[str, str], list[str]]:
+        """Strictly allowlist filter keys against collection columns; reject unknown or _/$-prefixed keys."""
+        if not filters or not isinstance(filters, dict):
+            return {}, []
+        col_lookup = {_strip_accents(c.lower()): c for c in (columns or [])}
+        allowed: dict[str, str] = {}
+        rejected: list[str] = []
+        for raw_col, raw_val in filters.items():
+            key = str(raw_col or "").strip()
+            if not key or key.startswith("_") or key.startswith("$"):
+                rejected.append(key or "<empty>")
+                continue
+            target_col = col_lookup.get(_strip_accents(key.lower()))
+            if target_col is None:
+                rejected.append(key)
+                continue
+            if raw_val is None or not str(raw_val).strip():
+                continue
+            allowed[target_col] = str(raw_val).strip()
+        return allowed, rejected
+
+    @staticmethod
     def _build_mongo_filter(
         *,
         columns: list[str],
@@ -555,14 +580,10 @@ class CsvCatalogStore:
     ) -> dict[str, Any]:
         clauses: list[dict[str, Any]] = []
 
-        if filters:
-            col_lookup = {_strip_accents(c.lower()): c for c in columns}
-            for raw_col, raw_val in filters.items():
-                if not raw_col or raw_val is None or not str(raw_val).strip():
-                    continue
-                target_col = col_lookup.get(_strip_accents(raw_col.strip().lower()), raw_col.strip())
-                pattern = build_accent_insensitive_regex(str(raw_val))
-                clauses.append({target_col: {"$regex": pattern, "$options": "i"}})
+        allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
+        for target_col, val in allowed_filters.items():
+            pattern = build_accent_insensitive_regex(val)
+            clauses.append({target_col: {"$regex": pattern, "$options": "i"}})
 
         if search_text and search_text.strip():
             pattern = build_accent_insensitive_regex(search_text)
@@ -585,16 +606,11 @@ class CsvCatalogStore:
         search_text: str | None,
         filters: dict[str, str] | None,
     ) -> list[dict[str, Any]]:
-        col_lookup = {_strip_accents(c.lower()): c for c in columns}
-        compiled_filters: list[tuple[str, re.Pattern[str]]] = []
-        if filters:
-            for raw_col, raw_val in filters.items():
-                if not raw_col or raw_val is None or not str(raw_val).strip():
-                    continue
-                target_col = col_lookup.get(_strip_accents(raw_col.strip().lower()), raw_col.strip())
-                compiled_filters.append(
-                    (target_col, re.compile(build_accent_insensitive_regex(str(raw_val)), re.IGNORECASE))
-                )
+        allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
+        compiled_filters: list[tuple[str, re.Pattern[str]]] = [
+            (target_col, re.compile(build_accent_insensitive_regex(val), re.IGNORECASE))
+            for target_col, val in allowed_filters.items()
+        ]
 
         search_re = (
             re.compile(build_accent_insensitive_regex(search_text), re.IGNORECASE)

@@ -195,6 +195,7 @@ class MongoPersistenceService:
         window: int = 10,
     ) -> bool:
         """Persist conversation turn (truncated to window*2) and upsert 1:1 active CharacterSheet if provided."""
+        session_key = self._validate_session_key(session_key)
         try:
             async with self.write_serializer.write():
                 now = datetime.now(timezone.utc)
@@ -268,6 +269,7 @@ class MongoPersistenceService:
 
     async def archive_and_reset_character(self, session_key: str) -> CharacterSheet | None:
         """Archive current active CharacterSheet for session_key and create a fresh active sheet."""
+        session_key = self._validate_session_key(session_key)
         try:
             async with self.write_serializer.write():
                 now = datetime.now(timezone.utc)

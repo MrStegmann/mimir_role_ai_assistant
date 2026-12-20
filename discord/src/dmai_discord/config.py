@@ -57,6 +57,11 @@ class DiscordBotSettings(BaseSettings):
         validation_alias=AliasChoices("AGENT_API_TIMEOUT_SECONDS", "agent_api_timeout_seconds"),
         description="Timeout HTTP por consulta hacia api-agent (> 0.0).",
     )
+    AGENT_SERVICE_TOKEN: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("AGENT_SERVICE_TOKEN", "agent_service_token"),
+        description="Token compartido de servicio enviado en X-Agent-Service-Token hacia api-agent.",
+    )
     OLLAMA_BASE_URL: str | None = Field(
         default=None,
         validation_alias=AliasChoices("OLLAMA_BASE_URL", "ollama_base_url"),
@@ -244,6 +249,10 @@ class DiscordBotSettings(BaseSettings):
     @property
     def agent_api_timeout_seconds(self) -> float:
         return self.AGENT_API_TIMEOUT_SECONDS
+
+    @property
+    def agent_service_token(self) -> SecretStr:
+        return self.AGENT_SERVICE_TOKEN
 
     @property
     def ollama_base_url(self) -> str | None:

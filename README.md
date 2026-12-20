@@ -1,169 +1,187 @@
-# DMAI — Asistente de Rol para Discord con RAG Tool-First y Backoffice
+# Mimir - Roleplay AI Assistant
 
-Asistente conversacional de rol para jugadores en Discord con recuperación híbrida obligatoria sobre **Qdrant** (`BAAI/bge-m3`), generación local mediante **Ollama** (`OLLAMA_BASE_URL` / `OLLAMA_MODEL`), persistencia unificada en **MongoDB**, **Backoffice Web** administrativo, control de concurrencia, rate limiting y observabilidad operativa.
+[English](README.md) | [Español](README.es.md)
+
+Conversational roleplay AI assistant for Discord players featuring mandatory hybrid retrieval on **Qdrant** (`BAAI/bge-m3`), local generation via **Ollama** (`OLLAMA_BASE_URL` / `OLLAMA_MODEL`), unified persistence in **MongoDB**, an administrative **Backoffice Web**, concurrency control, rate limiting, and operational observability.
 
 ```mermaid
 flowchart LR
-    U[Jugador en Discord] --> B[discord-bot<br/>discord.py]
-    A[Administrador] --> W[backoffice-web<br/>React + Vite]
+    U[Discord Player] --> B[discord-bot<br/>discord.py]
+    A[Administrator] --> W[backoffice-web<br/>React + Vite]
     B -->|AGENT_API_URL| API[api-agent<br/>FastAPI + LangGraph]
     W -->|/admin/*| API
-    API --> RAG[Subgrafo Rules/Lore RAG]
-    API --> TOOLS[Ficha / CSV / Historial]
+    API --> RAG[Rules/Lore RAG Subgraph]
+    API --> TOOLS[Character Sheet / CSV / History]
     RAG --> Q[(Qdrant)]
-    RAG --> O[Ollama local]
+    RAG --> O[Local Ollama]
     TOOLS --> M[(MongoDB)]
     B --> M
     API --> M
 ```
 
-## Arquitectura
-
-- **`agent/` (`dmai-agent`)**: Servicio FastAPI + LangGraph (`Validación → Subgrafo Rules RAG / Flujo de Ficha / Herramientas → Generación / Corte fijo`) con:
-  - **Subgrafo Rules/Lore RAG** (`dmai_agent.graph.rules_rag`): filtro de dominio con delegación de consultas ambiguas o no clasificadas a la compuerta de evidencia (reduciendo falsos positivos fuera de dominio), reescritura autónoma de consultas, recuperación híbrida en Qdrant, compuerta de evidencia (`RULES_RAG_SCORE_THRESHOLD`) y verificación de fidelidad al manual.
-  - **Catálogo determinista y gestión de partida**: flujo guiado de ficha de personaje (`character_flow`), consulta y formateo determinista de hechizos y catálogos CSV en MongoDB (`csv_catalog_store`, `csv_mongo_tool`, `spell_formatter`) para evitar contaminación en el subgrafo de reglas, búsqueda aislada en historial (`history_search_tool`), campañas y notas de partida.
-  - **Concurrencia y observabilidad**: `InferenceGate` (cola FIFO y timeout configurable), `WriteSerializer` (`asyncio.Lock`), comprobación de salud (`GET /health` y `GET /health/live`), endpoints `/agent/*` y `/admin/*`, y trazabilidad estructurada en JSON con `loguru`.
-- **`discord/` (`dmai-discord`)**: Bot en `discord.py` v2.4+ conectado a **`api-agent`** mediante `AGENT_API_URL` (`AgentClient`) y a **MongoDB**. Incluye comandos slash para hilos privados no invitables (`/asistente`, `/ficha`, `/campana`, `/notas`), historial aislado por sesión (`discord_session_history`), guardia por servidor, rol y canal (`GUILD_ID`, `PLAYER_ROLE_ID`, `SPECIALIZED_CHANNEL_ID`), cola FIFO por sesión, `UserRateLimiter` y división inteligente de respuestas `> 2000` caracteres.
-- **`backoffice/` (`backoffice-web`)**: SPA en React 18 + TypeScript + Vite + Tailwind CSS con autenticación JWT (`/admin/auth/*`), gestión del corpus RAG (`docs/manual`) y chat de pruebas con inspección de *chunks* y *scores*.
-
-## Variables de Entorno Principales (`.env`)
-
-Consulta [`.env.example`](.env.example) para la plantilla completa y todos los parámetros de ajuste fino (`RULES_RAG_*`, `RAG_*`, `OLLAMA_*`).
-
-| Variable | Servicio | Defecto | Descripción |
-|---|---|---|---|
-| `QDRANT_URI` | `api-agent` | *(requerido)* | URI del cluster o instancia de Qdrant |
-| `QDRANT_API` | `api-agent` | *(opcional)* | API Key de Qdrant |
-| `QDRANT_COLLECTION` | `api-agent` | `dmai_manual` | Nombre de la colección vectorial |
-| `MONGO_URI` | `api-agent`, `discord-bot` | *(requerido)* | URI de conexión a MongoDB |
-| `MONGODB_DB` | `api-agent`, `discord-bot` | `dmai_characters` | Base de datos MongoDB |
-| `OLLAMA_BASE_URL` | `api-agent` | *(requerido, sin default)* | URL base HTTP/HTTPS de la instancia local de Ollama |
-| `OLLAMA_MODEL` | `api-agent` | *(requerido, sin default)* | Nombre exacto del modelo disponible en Ollama (`ollama list`) |
-| `OLLAMA_TIMEOUT_SECONDS` | `api-agent` | `120.0` | Timeout HTTP máximo por petición hacia Ollama (`> 0`) |
-| `OLLAMA_TEMPERATURE` | `api-agent` | `0.0` | Temperatura de generación para RAG (`0.0` - `1.0`) |
-| `OLLAMA_CONVERSATIONAL_TEMPERATURE` | `api-agent` | `0.25` | Temperatura conversacional en español (`0.0` - `1.0`) |
-| `OLLAMA_THINK` | `api-agent` | *(vacío)* | Modo *thinking* en Ollama (`true` / `false`; vacío usa el defecto del modelo) |
-| `LLM_GENERATION_TIMEOUT_SECONDS` | `api-agent` | `120` | Presupuesto máximo de generación LLM en el agente (s) |
-| `RULES_RAG_SCORE_THRESHOLD` | `api-agent` | `0.48` | Umbral estricto de evidencia del subgrafo Rules/Lore RAG |
-| `RULES_RAG_REWRITE_TIMEOUT_SECONDS` | `api-agent` | `20.0` | Timeout de la reescritura autónoma de consultas (s) |
-| `RULES_RAG_VERIFY_TIMEOUT_SECONDS` | `api-agent` | `45.0` | Timeout de la verificación de fidelidad al manual (s) |
-| `RULES_RAG_RETRIEVAL_TIMEOUT_SECONDS` | `api-agent` | `15.0` | Timeout de recuperación híbrida en Qdrant (s) |
-| `RULES_RAG_PER_QUERY_K` / `RULES_RAG_TOTAL_K` | `api-agent` | `5` / `6` | Chunks recuperados por consulta y total fusionado |
-| `RULES_RAG_MAX_GENERATION_ATTEMPTS` | `api-agent` | `2` | Reintentos máximos de generación dentro del subgrafo |
-| `RULES_RAG_MAX_ANSWER_CHARS` | `api-agent` | `1800` | Longitud objetivo máxima de la respuesta final |
-| `INFERENCE_MAX_CONCURRENCY` | `api-agent` | `1` | Número máximo de inferencias simultáneas (≥ 1) |
-| `INFERENCE_QUEUE_TIMEOUT_SECONDS` | `api-agent` | `60` | Tiempo máximo de espera en cola antes de responder `system_busy` (s) |
-| `HEALTH_COMPONENT_TIMEOUT_SECONDS` | `api-agent` | `2` | Timeout individual por componente en `GET /health` (s) |
-| `LOG_LEVEL` | `api-agent` | `INFO` | Nivel de registro estructurado (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `SESSION_HISTORY_WINDOW` | `api-agent`, `discord-bot` | `10` | Número máximo de mensajes recientes aislados por sesión (`1..100`) |
-| `DISCORD_TOKEN` | `discord-bot` | *(requerido)* | Token del bot en Discord Developer Portal |
-| `GUILD_ID` | `discord-bot` | *(requerido)* | ID del servidor de Discord autorizado |
-| `PLAYER_ROLE_ID` | `discord-bot` | *(requerido)* | ID del rol de jugador autorizado |
-| `SPECIALIZED_CHANNEL_ID` | `discord-bot` | *(requerido)* | ID del canal padre para hilos privados |
-| `AGENT_API_URL` | `discord-bot` | *(requerido, sin default)* | URL base de `api-agent` (ej. `http://localhost:8000` o `http://api-agent:8000`) |
-| `AGENT_API_TIMEOUT_SECONDS` | `discord-bot` | `120.0` | Timeout HTTP por consulta hacia `api-agent` (s) |
-| `USER_COOLDOWN_SECONDS` | `discord-bot` | `5` | Intervalo mínimo por usuario en Discord en segundos (≤ 0 desactiva) |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` | `api-agent` | `admin` / *(hash bcrypt)* | Credenciales de acceso al Backoffice Web |
-| `JWT_SECRET` | `api-agent` | *(requerido)* | Secreto para firma de tokens JWT del Backoffice (≥ 32 caracteres) |
-
-## Endpoints Principales y Observabilidad
-
-- **Salud y disponibilidad**:
-  - `GET /health/live`: Liveness probe inmediato (`200 OK`, `{"status": "alive"}`). Usado por Docker Compose para no bloquear el arranque mientras el modelo local se calienta.
-  - `GET /health`: Readiness público en paralelo con timeout por componente (`HEALTH_COMPONENT_TIMEOUT_SECONDS`): `model` (Ollama `GET /api/tags`), `storage` (colección `documents` en MongoDB), `database` (ping y colecciones de usuarios/sesiones en MongoDB) y `vector` (colección `QDRANT_COLLECTION` en Qdrant). Devuelve `200 OK` si los 4 están sanos o `503 Service Unavailable` si falla alguno, sin exponer URIs ni credenciales.
-- **Agente (`/agent/*`)**:
-  - `POST /agent/query` y `POST /agent/context`: Ejecución del grafo RAG/ficha y preparación de contexto con guardrails.
-  - `GET /agent/sessions/{session_key}/character` y `POST /agent/sessions/{session_key}/history/search`: Consulta de ficha activa y búsqueda aislada en el historial de la sesión.
-  - `POST|GET|PATCH /agent/campaigns` y `POST|GET /agent/notes`: Gestión y consulta de campañas y notas de partida.
-- **Backoffice (`/admin/*`)**:
-  - `POST /admin/auth/login`, `POST /admin/auth/logout`, `GET /admin/auth/me`: Autenticación con JWT en cookie.
-  - `GET /admin/documents`, `POST /admin/documents/upload`, `GET|PUT|DELETE /admin/documents/{doc_id}`: Gestión e indexación de documentos del manual.
-  - `GET|POST /admin/chat`, `PATCH|DELETE /admin/chat/{session_id}`, `GET /admin/chat/{session_id}/messages`, `POST /admin/chat/{session_id}/chat`: Sesiones y chat de pruebas administrativo.
-- **Trazabilidad estructurada (`event="agent_query"`)**: Cada consulta emite un registro JSON en `stderr` con `source` (`discord` | `admin`), `session_key`, `latency_ms`, `retrieval_scores`, `guardrail_triggered`, `decision` y `queue_wait_ms`, sin incluir texto de preguntas/respuestas ni credenciales/URIs.
-
-## Ejecución por Separado y Pruebas
+## Confidentiality & Knowledge Base Manuals
 
 > [!IMPORTANT]
-> Antes de iniciar los servicios, crea `.env` en la raíz a partir de [`.env.example`](.env.example) y asegúrate de tener accesibles **Qdrant**, **MongoDB** y tu instancia local de **Ollama**.
+> The roleplay manuals, guides, and CSV catalogs indexed into **Qdrant** (and MongoDB) are **not included in this repository due to confidentiality**.
 
-### 1. Backend API y Agente RAG (`agent/`)
+The `docs/manual/` directory is intentionally excluded via `.gitignore` to protect proprietary game rules, lore, and reference materials. Because of this, cloning the repository gives you the full application stack without the private corpus.
+
+To populate your own instance:
+
+1. Place your authorized Markdown (`.md`) and CSV (`.csv`) files locally inside `docs/manual/` (never commit them to version control).
+2. Ingest them into Qdrant and MongoDB using the CLI ingestion module:
+   ```powershell
+   cd agent
+   uv run python -m dmai_agent.rag.ingest --manual-dir ../docs/manual
+   ```
+3. Alternatively, upload and manage documents from the **Backoffice Web** once the services are running (`POST /admin/documents/upload`).
+
+## Architecture
+
+- **`agent/` (`dmai-agent`)**: FastAPI + LangGraph service (`Validation -> Rules RAG Subgraph / Character Flow / Tools -> Generation / Hard Cutoff`) featuring:
+  - **Rules/Lore RAG Subgraph** (`dmai_agent.graph.rules_rag`): domain filter that delegates ambiguous or unclassified queries to the evidence gate (reducing out-of-domain false positives), autonomous query rewriting, hybrid retrieval on Qdrant, evidence gate (`RULES_RAG_SCORE_THRESHOLD`), and manual faithfulness verification.
+  - **Deterministic Catalog & Session Management**: guided character sheet flow (`character_flow`), deterministic lookup and formatting of spells and CSV catalogs in MongoDB (`csv_catalog_store`, `csv_mongo_tool`, `spell_formatter`) to prevent contamination in the rules subgraph, isolated session history search (`history_search_tool`), campaigns, and session notes.
+  - **Concurrency & Observability**: `InferenceGate` (FIFO queue and configurable timeout), `WriteSerializer` (`asyncio.Lock`), health checks (`GET /health` and `GET /health/live`), `/agent/*` and `/admin/*` endpoints, and structured JSON logging with `loguru`.
+- **`discord/` (`dmai-discord`)**: `discord.py` v2.4+ bot connected to **`api-agent`** via `AGENT_API_URL` (`AgentClient`) and to **MongoDB**. Includes slash commands for non-invitable private threads (`/asistente`, `/ficha`, `/campana`, `/notas`), session-isolated history (`discord_session_history`), guild/role/channel guard (`GUILD_ID`, `PLAYER_ROLE_ID`, `SPECIALIZED_CHANNEL_ID`), per-session FIFO queue, `UserRateLimiter`, and smart splitting of responses over `2000` characters.
+- **`backoffice/` (`backoffice-web`)**: React 18 + TypeScript + Vite + Tailwind CSS SPA with JWT authentication (`/admin/auth/*`), RAG corpus management (`docs/manual`), and a test chat with *chunk* and *score* inspection.
+
+## Main Environment Variables (`.env`)
+
+See [`.env.example`](.env.example) for the complete template and all fine-tuning parameters (`RULES_RAG_*`, `RAG_*`, `OLLAMA_*`).
+
+| Variable | Service | Default | Description |
+|---|---|---|---|
+| `QDRANT_URI` | `api-agent` | *(required)* | URI of the Qdrant cluster or instance |
+| `QDRANT_API` | `api-agent` | *(optional)* | Qdrant API Key |
+| `QDRANT_COLLECTION` | `api-agent` | `dmai_manual` | Vector collection name |
+| `MONGO_URI` | `api-agent`, `discord-bot` | *(required)* | MongoDB connection URI |
+| `MONGODB_DB` | `api-agent`, `discord-bot` | `dmai_characters` | MongoDB database name |
+| `OLLAMA_BASE_URL` | `api-agent` | *(required, no default)* | Base HTTP/HTTPS URL of the local Ollama instance |
+| `OLLAMA_MODEL` | `api-agent` | *(required, no default)* | Exact model name available in Ollama (`ollama list`) |
+| `OLLAMA_TIMEOUT_SECONDS` | `api-agent` | `120.0` | Maximum HTTP timeout per Ollama request (`> 0`) |
+| `OLLAMA_TEMPERATURE` | `api-agent` | `0.0` | Generation temperature for RAG (`0.0` - `1.0`) |
+| `OLLAMA_CONVERSATIONAL_TEMPERATURE` | `api-agent` | `0.25` | Conversational temperature in Spanish (`0.0` - `1.0`) |
+| `OLLAMA_THINK` | `api-agent` | *(empty)* | *Thinking* mode in Ollama (`true` / `false`; empty uses model default) |
+| `LLM_GENERATION_TIMEOUT_SECONDS` | `api-agent` | `120` | Maximum LLM generation budget in the agent (s) |
+| `RULES_RAG_SCORE_THRESHOLD` | `api-agent` | `0.48` | Strict evidence threshold for the Rules/Lore RAG subgraph |
+| `RULES_RAG_REWRITE_TIMEOUT_SECONDS` | `api-agent` | `20.0` | Autonomous query rewrite timeout (s) |
+| `RULES_RAG_VERIFY_TIMEOUT_SECONDS` | `api-agent` | `45.0` | Manual faithfulness verification timeout (s) |
+| `RULES_RAG_RETRIEVAL_TIMEOUT_SECONDS` | `api-agent` | `15.0` | Hybrid retrieval timeout on Qdrant (s) |
+| `RULES_RAG_PER_QUERY_K` / `RULES_RAG_TOTAL_K` | `api-agent` | `5` / `6` | Chunks retrieved per query and total merged |
+| `RULES_RAG_MAX_GENERATION_ATTEMPTS` | `api-agent` | `2` | Maximum generation retries inside the subgraph |
+| `RULES_RAG_MAX_ANSWER_CHARS` | `api-agent` | `1800` | Target maximum length of the final answer |
+| `INFERENCE_MAX_CONCURRENCY` | `api-agent` | `1` | Maximum concurrent inferences (>= 1) |
+| `INFERENCE_QUEUE_TIMEOUT_SECONDS` | `api-agent` | `60` | Maximum queue wait before returning `system_busy` (s) |
+| `HEALTH_COMPONENT_TIMEOUT_SECONDS` | `api-agent` | `2` | Per-component timeout in `GET /health` (s) |
+| `LOG_LEVEL` | `api-agent` | `INFO` | Structured log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `SESSION_HISTORY_WINDOW` | `api-agent`, `discord-bot` | `10` | Maximum recent messages isolated per session (`1..100`) |
+| `DISCORD_TOKEN` | `discord-bot` | *(required)* | Bot token from the Discord Developer Portal |
+| `GUILD_ID` | `discord-bot` | *(required)* | Authorized Discord server (guild) ID |
+| `PLAYER_ROLE_ID` | `discord-bot` | *(required)* | Authorized player role ID |
+| `SPECIALIZED_CHANNEL_ID` | `discord-bot` | *(required)* | Parent channel ID for private threads |
+| `AGENT_API_URL` | `discord-bot` | *(required, no default)* | Base URL of `api-agent` (e.g., `http://localhost:8000` or `http://api-agent:8000`) |
+| `AGENT_API_TIMEOUT_SECONDS` | `discord-bot` | `120.0` | HTTP timeout per request to `api-agent` (s) |
+| `USER_COOLDOWN_SECONDS` | `discord-bot` | `5` | Minimum interval per Discord user in seconds (<= 0 disables) |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD_HASH` | `api-agent` | `admin` / *(bcrypt hash)* | Backoffice Web admin credentials |
+| `JWT_SECRET` | `api-agent` | *(required)* | Secret used to sign Backoffice JWT tokens (>= 32 chars) |
+
+## Main Endpoints & Observability
+
+- **Health & Readiness**:
+  - `GET /health/live`: Immediate liveness probe (`200 OK`, `{"status": "alive"}`). Used by Docker Compose so startup is not blocked while the local model warms up.
+  - `GET /health`: Public readiness check run in parallel with per-component timeout (`HEALTH_COMPONENT_TIMEOUT_SECONDS`): `model` (Ollama `GET /api/tags`), `storage` (MongoDB `documents` collection), `database` (MongoDB ping and user/session collections), and `vector` (Qdrant `QDRANT_COLLECTION`). Returns `200 OK` if all 4 are healthy or `503 Service Unavailable` if any fail, without exposing URIs or credentials.
+- **Agent (`/agent/*`)**:
+  - `POST /agent/query` and `POST /agent/context`: Executes the RAG/character-sheet graph and prepares context with guardrails.
+  - `GET /agent/sessions/{session_key}/character` and `POST /agent/sessions/{session_key}/history/search`: Queries the active character sheet and searches isolated session history.
+  - `POST|GET|PATCH /agent/campaigns` and `POST|GET /agent/notes`: Manages and queries campaigns and session notes.
+- **Backoffice (`/admin/*`)**:
+  - `POST /admin/auth/login`, `POST /admin/auth/logout`, `GET /admin/auth/me`: Cookie-based JWT authentication.
+  - `GET /admin/documents`, `POST /admin/documents/upload`, `GET|PUT|DELETE /admin/documents/{doc_id}`: Manual document management and indexing.
+  - `GET|POST /admin/chat`, `PATCH|DELETE /admin/chat/{session_id}`, `GET /admin/chat/{session_id}/messages`, `POST /admin/chat/{session_id}/chat`: Admin test chat sessions.
+- **Structured Tracing (`event="agent_query"`)**: Every query emits a JSON log entry to `stderr` with `source` (`discord` | `admin`), `session_key`, `latency_ms`, `retrieval_scores`, `guardrail_triggered`, `decision`, and `queue_wait_ms`, without logging prompt/response text, credentials, or URIs.
+
+## Running Services Individually & Testing
+
+> [!IMPORTANT]
+> Before starting the services, create `.env` at the project root from [`.env.example`](.env.example) and ensure **Qdrant**, **MongoDB**, and your local **Ollama** instance are reachable.
+
+### 1. Backend API & RAG Agent (`agent/`)
 
 ```powershell
 cd agent
 
-# Instalar / sincronizar dependencias
+# Install / sync dependencies
 uv sync
 
-# (Opcional) Ingestar el corpus de docs/manual en Qdrant y MongoDB
+# (Optional) Ingest your local corpus from docs/manual into Qdrant and MongoDB
 uv run python -m dmai_agent.rag.ingest --manual-dir ../docs/manual
 
-# (Opcional) Probar búsqueda híbrida desde CLI
-uv run python -m dmai_agent.rag.ingest --query "¿Cómo funciona la creación de personaje?"
+# (Optional) Test hybrid search from the CLI
+uv run python -m dmai_agent.rag.ingest --query "How does character creation work?"
 
-# Iniciar el servidor FastAPI (puerto 8000)
+# Start the FastAPI server (port 8000)
 uv run uvicorn dmai_agent.api.app:app --host 0.0.0.0 --port 8000 --reload
 
-# Ejecutar pruebas del backend
+# Run backend tests
 uv run pytest -q
 ```
 
-### 2. Bot de Discord (`discord/`)
+### 2. Discord Bot (`discord/`)
 
 > [!NOTE]
-> El bot delega las consultas a **`api-agent`** (`AGENT_API_URL`) y persiste hilos e historial en **MongoDB**. Asegúrate de tener `api-agent` en ejecución (por ejemplo en `http://localhost:8000`) y revisa [docs/deployment/discord-setup.md](docs/deployment/discord-setup.md) para configurar *intents* y permisos del canal especializado.
+> The bot delegates queries to **`api-agent`** (`AGENT_API_URL`) and persists threads and history in **MongoDB**. Make sure `api-agent` is running (for example at `http://localhost:8000`) and configure the bot *intents* and permissions for the specialized channel in the Discord Developer Portal.
 
 ```powershell
 cd discord
 
-# Instalar / sincronizar dependencias (incluye pytest para pruebas)
+# Install / sync dependencies (includes pytest for testing)
 uv sync --group dev
 
-# Iniciar el bot de Discord
+# Start the Discord bot
 uv run python -m dmai_discord.main
 
-# Ejecutar pruebas del bot
+# Run bot tests
 uv run pytest -q
 ```
 
 ### 3. Backoffice Web (`backoffice/`)
 
 > [!NOTE]
-> En modo desarrollo, Vite redirige automáticamente las peticiones `/admin` hacia `http://localhost:8000`.
+> In development mode, Vite automatically proxies `/admin` requests to `http://localhost:8000`.
 
 ```powershell
 cd backoffice
 
-# Instalar dependencias
+# Install dependencies
 npm install
 
-# Iniciar servidor de desarrollo (http://localhost:5173)
+# Start the development server (http://localhost:5173)
 npm run dev
 
-# Compilar para producción y previsualizar
+# Build for production and preview
 npm run build
 npm run preview
 
-# Ejecutar pruebas del frontend
+# Run frontend tests
 npm test
 ```
 
-## Ejecución con Docker Compose
+## Running with Docker Compose
 
 > [!NOTE]
-> En [`docker-compose.yml`](docker-compose.yml), los servicios `qdrant` y `mongodb` están comentados para conectarse a instancias externas configuradas en `.env`. Además, `api-agent` se publica únicamente en `127.0.0.1:8000` y `backoffice-web` en el puerto `3000`.
+> In [`docker-compose.yml`](docker-compose.yml), the `qdrant` and `mongodb` services are commented out so the stack connects to external instances configured in `.env`. Additionally, `api-agent` is bound to `127.0.0.1:8000` only and `backoffice-web` is exposed on port `3000`.
 
 ```powershell
-# Levantar todos los servicios
+# Start all services
 docker compose up -d --build
 
-# O levantar cada pieza por separado
+# Or start each service individually
 docker compose up -d --build api-agent
 docker compose up -d --build discord-bot
 docker compose up -d --build backoffice-web
 ```
 
-## Documentación Adicional
+## Additional Documentation
 
-- [Configuración de Discord y permisos del bot](docs/deployment/discord-setup.md)
-- [Configuración detallada del agente](docs/CONFIGURACION_AGENTE.md)
-- [Análisis de fallos RAG](docs/REPORTE_ANALISIS_FALLOS_RAG.md)
+- [Detailed Agent Configuration](docs/CONFIGURACION_AGENTE.md) *(Spanish)*
+- [RAG Failure Analysis Report](docs/REPORTE_ANALISIS_FALLOS_RAG.md) *(Spanish)*

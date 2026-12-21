@@ -465,7 +465,7 @@ class DMAIDiscordBot(commands.Bot):
             except AgentClientError as exc:
                 logger.warning(
                     f"Error de cliente api-agent manejado "
-                    f"(session_key={session_key}, reason={exc.reason}, status_code={exc.status_code})"
+                    f"(session_key={session_key}, reason={exc.reason}, status_code={exc.status_code}, detail={exc})"
                 )
                 await channel.send(exc.user_message)
                 return

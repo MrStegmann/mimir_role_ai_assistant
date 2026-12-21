@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
+from loguru import logger
 
 from dmai_discord.agent_client import (
     AgentClient,
@@ -82,3 +84,45 @@ async def test_agent_client_error_mapping() -> None:
         client = AgentClient(base_url="http://api-agent:8000", http_client=hc)
         with pytest.raises(AgentServiceError):
             await client.query(session_key="discord:dm:1", query="hola")
+
+
+@pytest.mark.asyncio
+async def test_agent_client_connection_error_logs_sanitized_endpoint() -> None:
+    captured: list[str] = []
+    sink_id = logger.add(lambda message: captured.append(str(message)), level="WARNING")
+    try:
+        def conn_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused", request=request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(conn_handler)) as hc:
+            client = AgentClient(
+                base_url="http://user:secret@api-agent:8000",
+                service_token="super-secret-token-value",
+                http_client=hc,
+            )
+            with pytest.raises(AgentConnectionError) as exc_info:
+                await client.query(session_key="discord:dm:1", query="consulta privada")
+    finally:
+        logger.remove(sink_id)
+
+    err_text = str(exc_info.value)
+    assert "ConnectError" in err_text
+    assert "http://api-agent:8000/agent/query" in err_text
+    assert "secret" not in err_text
+    assert "super-secret-token-value" not in err_text
+    assert "consulta privada" not in err_text
+
+    log_output = "\n".join(captured)
+    assert "http://api-agent:8000/agent/query" in log_output
+    assert "ConnectError" in log_output
+    assert "connection refused" in log_output
+    assert "secret" not in log_output
+    assert "super-secret-token-value" not in log_output
+    assert "consulta privada" not in log_output
+
+
+def test_docker_compose_decouples_discord_bot_agent_api_url() -> None:
+    compose_path = Path(__file__).resolve().parents[3] / "docker-compose.yml"
+    compose_text = compose_path.read_text(encoding="utf-8")
+    assert "AGENT_API_URL=${DOCKER_AGENT_API_URL:-http://api-agent:8000}" in compose_text
+    assert "AGENT_API_URL=${AGENT_API_URL:-http://api-agent:8000}" not in compose_text

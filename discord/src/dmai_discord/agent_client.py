@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MAX_QUERY_CHARS = 4000
@@ -146,6 +147,14 @@ class AgentClient:
             return {"X-Agent-Service-Token": self.service_token}
         return {}
 
+    def _sanitized_endpoint(self, path: str) -> str:
+        parsed = urlparse(self.base_url)
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port is not None else ""
+        return f"{parsed.scheme}://{host}{port}{path}"
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._http_client.aclose()
@@ -158,6 +167,7 @@ class AgentClient:
         user_id: str | None = None,
     ) -> AgentQueryResponse:
         req = AgentQueryRequest(session_key=session_key, query=query, user_id=user_id)
+        endpoint = self._sanitized_endpoint("/agent/query")
         try:
             resp = await self._http_client.post(
                 f"{self.base_url}/agent/query",
@@ -166,9 +176,19 @@ class AgentClient:
                 timeout=self.timeout_seconds,
             )
         except httpx.TimeoutException as exc:
-            raise AgentTimeoutError(str(exc)) from exc
+            error_type = type(exc).__name__
+            logger.warning(
+                f"Timeout conectando con api-agent "
+                f"(endpoint={endpoint}, error_type={error_type}, detail={exc})"
+            )
+            raise AgentTimeoutError(f"{error_type} en {endpoint}: {exc}") from exc
         except httpx.RequestError as exc:
-            raise AgentConnectionError(str(exc)) from exc
+            error_type = type(exc).__name__
+            logger.warning(
+                f"Error de conexión con api-agent "
+                f"(endpoint={endpoint}, error_type={error_type}, detail={exc})"
+            )
+            raise AgentConnectionError(f"{error_type} conectando con {endpoint}: {exc}") from exc
 
         if resp.status_code >= 400:
             raise AgentServiceError(

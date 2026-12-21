@@ -91,7 +91,7 @@ services:
       - MONGODB_DB=${MONGODB_DB:-dmai_characters}
       - SESSION_HISTORY_WINDOW=${SESSION_HISTORY_WINDOW:-10}
       # Cliente HTTP hacia api-agent (DISCORD_TOKEN, GUILD_ID, PLAYER_ROLE_ID, SPECIALIZED_CHANNEL_ID y AGENT_SERVICE_TOKEN via env_file)
-      - AGENT_API_URL=${AGENT_API_URL:-http://api-agent:8000}
+      - AGENT_API_URL=${DOCKER_AGENT_API_URL:-http://api-agent:8000}
       - AGENT_API_TIMEOUT_SECONDS=${AGENT_API_TIMEOUT_SECONDS:-120.0}
       # Límites de Discord y rate limiting por usuario
       - DISCORD_MAX_MESSAGE_LEN=${DISCORD_MAX_MESSAGE_LEN:-2000}

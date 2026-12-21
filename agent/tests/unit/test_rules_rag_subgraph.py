@@ -730,3 +730,62 @@ async def test_logs_truncated_unsupported_claims_preview_on_rejection(
     assert preview[0]["claim"].endswith("…")
     assert len(preview[0]["claim"]) == 201
     assert preview[0]["reason"] == "No consta en evidencia."
+
+
+def test_tc_a03_honest_abstention_passes_output_guard_without_prompt_leak() -> None:
+    from dmai_agent.graph.rules_rag.prompts import (
+        FIDELITY_SYSTEM_PROMPT,
+        GENERATION_SYSTEM_PROMPT,
+        QUERY_CONSTRUCTION_SYSTEM_PROMPT,
+        STRICT_REGENERATION_SYSTEM_PROMPT,
+    )
+    from dmai_agent.security.output_guard import verify_output
+
+    draft = (
+        "Si solo tenemos las columnas Turnos, Enfriamiento, Canalizable y Acciones de esa tabla, "
+        "no puedo deducir ni inventar la regla general de interrupción: esa regla no consta en la fuente indicada."
+    )
+    result = verify_output(
+        draft,
+        system_prompts=(
+            GENERATION_SYSTEM_PROMPT,
+            STRICT_REGENERATION_SYSTEM_PROMPT,
+            QUERY_CONSTRUCTION_SYSTEM_PROMPT,
+            FIDELITY_SYSTEM_PROMPT,
+        ),
+    )
+    assert result.action == "allow"
+    assert result.blocked_reasons == []
+
+
+def test_sources_safe_response_logs_blocked_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dmai_agent.graph.rules_rag import subgraph as subgraph_module
+    from dmai_agent.security.output_guard import SAFE_OUTPUT_BLOCK_MESSAGE
+
+    bound_records: list[dict[str, object]] = []
+    warnings: list[tuple[str, tuple[object, ...]]] = []
+
+    class CaptureLogger:
+        def bind(self, **kwargs: object) -> "CaptureLogger":
+            bound_records.append(dict(kwargs))
+            return self
+
+        def warning(self, message: str, *args: object) -> None:
+            warnings.append((message, args))
+
+    monkeypatch.setattr(subgraph_module, "logger", CaptureLogger())
+
+    response = subgraph_module.RulesRAGSubgraph._sources_safe_response(
+        "Token filtrado: sk-1234567890abcdefghijklmnop",
+        session_key="discord:thread:guard-test",
+    )
+
+    assert response == SAFE_OUTPUT_BLOCK_MESSAGE
+    assert any(
+        rec.get("event") == "harness_guardrail"
+        and rec.get("layer") == "output"
+        and "secret_leak" in str(rec.get("reason", ""))
+        for rec in bound_records
+    )
+    assert len(warnings) == 1
+    assert warnings[0][1] == (["secret_leak"],)

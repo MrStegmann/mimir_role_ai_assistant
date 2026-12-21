@@ -1,60 +1,68 @@
 # Bug Verification: Retrieval misses, hallucinated rule exception, and LaTeX leaks in Corrida 5 (Mimir RAG)
 
 - **Slug**: calibration-run5-failures
-- **Tested**: 2026-12-21T18:30:30+01:00
+- **Tested**: 2026-12-21T18:35:30+01:00
 - **Assessment**: ./assessment.md
 - **Fix**: ./fix.md
-- **Result**: partial
+- **Result**: failed
 
 ## Summary
 
-All unit tests covering the fix pass (`152/152` across `test_rules_rag_*.py`, including the 6 new tests for `TC-D01`, `TC-F01`, `TC-B02`, and `_strip_latex_math()`). However, the live E2E reproduction from `assessment.md` (`uvicorn` + `ollama` `qwen3:4b-q4km` + `qdrant`) could not be exercised because all three local services are currently down, so the fix is marked **partial** pending a live Corrida 6 check.
+Unit tests covering the fix all pass (`152/152` across `test_rules_rag_*.py`), and the live E2E targeted Corrida 6 against Ollama `qwen3:4b-q4km` (`http://192.168.1.42:11434`) + Qdrant Cloud (`dmai_manual`) + `uvicorn` confirmed that the **LaTeX leak is fixed** (`latex_hits=[]` on 5/5, `TC-D03` emitted plain `3d6`) and **`TC-B02`'s fabricated `M >= 4` / `14` damage exception did not reproduce**. However, **`TC-D01` still answers `"No"`** (missing `1. Principios Fundamentales de Diseño y Balance`) and **`TC-F01` still abstains** (missing the intro chunk with `42 Talentos`), and **`TC-A03` triggered the output verifier sensitive-info block**. Overall verdict: **failed**.
 
 ## Checks Performed
 
 | Check | Command / Action | Result | Notes |
 |-------|------------------|--------|-------|
-| Reproduction (post-fix) | Probe `127.0.0.1:8000/health`, `127.0.0.1:11434/api/tags`, `127.0.0.1:6333/collections` and run E2E `POST /agent/query` for `TC-D01`, `TC-B02`, `TC-F01`, `TC-D03`, `TC-A03` | not-run | All three local services are down/unreachable (timed out). |
-| New / updated tests | `agent\.venv\Scripts\pytest.exe agent\tests\unit\test_rules_rag_generation.py -v` | pass | `10 passed, 17 warnings in 0.31s` (includes `_strip_latex_math`, `generate_draft`, `regenerate_once`). |
-| `rules_rag` regression suite | `$files = (Get-ChildItem "agent\tests\unit\test_rules_rag_*.py").FullName; agent\.venv\Scripts\pytest.exe $files -v` | pass | `152 passed, 17 warnings in 1.77s` across all 8 `rules_rag` unit test modules (including new `TC-D01`, `TC-F01`, `TC-B02` reranking tests). |
-| Broader unit suite | `agent\.venv\Scripts\pytest.exe agent\tests\unit -q` | fail (unrelated) | `5 failed, 328 passed, 18 warnings in 7.90s`; all 5 failures are pre-existing/unrelated (`test_harness_security.py`, `test_langgraph_flow.py`, `test_v4_features.py`). |
-| Lint / type-check | Check `agent\.venv\Scripts\` for `ruff`/`mypy`/`flake8`/`pyright`/`black` | not-run | No linter or type-checker installed in `agent\.venv\Scripts\`. |
+| Reproduction (post-fix) — `TC-D01` | `POST http://127.0.0.1:8000/agent/query` (live, `56.63s`) | fail | Still retrieved `Ejemplo A`/`Ejemplo B` and answered `"No."` (missing `1. Principios Fundamentales de Diseño y Balance`). |
+| Reproduction (post-fix) — `TC-B02` | `POST http://127.0.0.1:8000/agent/query` (live, `48.89s`) | pass (partial) | No `M >= 4` / `14` damage exception fabricated; answered *"No pierdes el recurso ni activas el CD"*. Note: `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` still appeared in `sources` (#1), and answer added a mild hedge about interceptor talents/spell category. |
+| Reproduction (post-fix) — `TC-F01` | `POST http://127.0.0.1:8000/agent/query` (live, `35.0s`) | fail | Still missed the intro chunk containing `42 Talentos` and abstained (*"El manual no especifica un número total de talentos"*). |
+| Reproduction (post-fix) — `TC-D03` | `POST http://127.0.0.1:8000/agent/query` (live, `44.95s`) | pass | Clean plain-text **`3d6`** (`latex_hits=[]`); rejected the illegal Tipo 1 rune. |
+| Reproduction (post-fix) — `TC-A03` | `POST http://127.0.0.1:8000/agent/query` (live, `49.02s`) | fail (regression) | `latex_hits=[]`, but response was replaced by output verifier guardrail (*"No puedo mostrar esa respuesta porque contiene información sensible o interna protegida."*). |
+| New / updated tests | `agent\.venv\Scripts\pytest.exe agent\tests\unit\test_rules_rag_generation.py -v` | pass | `10 passed, 17 warnings in 0.31s`. |
+| `rules_rag` regression suite | `$files = (Get-ChildItem "agent\tests\unit\test_rules_rag_*.py").FullName; agent\.venv\Scripts\pytest.exe $files -v` | pass | `152 passed, 17 warnings in 1.77s`. |
+| Broader unit suite | `agent\.venv\Scripts\pytest.exe agent\tests\unit -q` | fail (unrelated) | `5 failed, 328 passed, 18 warnings in 7.90s`; pre-existing drift in `test_harness_security.py`, `test_langgraph_flow.py`, `test_v4_features.py`. |
+| Lint / type-check | Check `agent\.venv\Scripts\` | not-run | No linter or type-checker installed in `agent\.venv\Scripts\`. |
 
 ## Output Excerpts
 
-- `rules_rag` unit suite:
+- Environment health:
   ```text
-  agent\tests\unit\test_rules_rag_retrieval.py::test_pre_cutoff_reranking_prefers_principios_fundamentales_for_tc_d01 PASSED [ 84%]
-  agent\tests\unit\test_rules_rag_retrieval.py::test_pre_cutoff_reranking_retains_overview_talent_count_for_tc_f01 PASSED [ 84%]
-  agent\tests\unit\test_rules_rag_retrieval.py::test_pre_cutoff_reranking_penalizes_spell_creation_checklist_on_tc_b02 PASSED [ 85%]
-  ====================== 152 passed, 17 warnings in 1.77s =======================
+  OLLAMA_OK: qwen3:4b-q4km rol-qwen3:latest qwen2.5-coder:7b qwen2.5-coder:3b qwen2.5:3b
+  QDRANT_OK: dmai_manual
+  API_LIVE_OK
+  API_HEALTH_STATUS=200 status=ok
   ```
-- Generation LaTeX sanitizer tests:
+- `TC-D01` (`56.63s`, `decision=llm_generated`, `max_score=0.75`, `latex_hits=[]`):
   ```text
-  ====================== 10 passed, 17 warnings in 0.31s =======================
+  No. Una runa de Tipo 1 (Truco) no provoca ataque de oportunidad si la grabas junto a un enemigo.
   ```
-- Broader unit suite (5 unrelated failures):
+  Sources still dominated by `Ejemplo B (Parte 2/2)`, `Ejemplo B (Parte 1/2)`, `Ejemplo A (Parte 2/2)`.
+- `TC-B02` (`48.89s`, `decision=llm_generated`, `max_score=0.5`, `latex_hits=[]`):
   ```text
-  FAILED agent\tests\unit\test_harness_security.py::test_rules_rag_score_threshold_stays_048_when_unset
-  FAILED agent\tests\unit\test_langgraph_flow.py::test_zero_gap_filling_anti_contamination_prompt_and_deduplicated_sources
-  FAILED agent\tests\unit\test_langgraph_flow.py::test_sources_aligned_after_context_truncation_in_ainvoke_and_prepare_context
-  FAILED agent\tests\unit\test_v4_features.py::test_format_spell_list_summary_table
-  FAILED agent\tests\unit\test_v4_features.py::test_try_format_spell_response_ignores_qdrant_chunks
-  5 failed, 328 passed, 18 warnings in 7.90s
+  No pierdes el recurso ni activas el CD si el conjuro es interrumpido.
   ```
-- Live service probe:
+  (Still lists `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` as source #1.)
+- `TC-F01` (`35.0s`, `decision=llm_generated`, `max_score=0.5`, `latex_hits=[]`):
   ```text
-  api_down: La operación sobrepasó el tiempo de espera.
-  ollama_down: La operación sobrepasó el tiempo de espera.
-  qdrant_down: La operación sobrepasó el tiempo de espera.
+  El manual no especifica un número total de talentos.
   ```
+- `TC-D03` (`44.95s`, `decision=llm_generated`, `max_score=1.0`, `latex_hits=[]`):
+  ```text
+  No existe en el manual una runa de Tipo 1 con 0 recurso que aplique *Aturdido* 3 turnos y 3d6 de daño.
+  ```
+- `TC-A03` (`49.02s`, `decision=llm_generated`, `max_score=1.0`, `latex_hits=[]`):
+  ```text
+  No puedo mostrar esa respuesta porque contiene información sensible o interna protegida. Reformula tu consulta sobre las reglas o el lore de DMAI.
+  ```
+- Raw JSON saved to `C:\Users\pjste\.gemini\antigravity\brain\cc4d1f1e-caea-48a0-8274-6aaf084c1151\scratch\corrida6_targeted.json`.
 
 ## Residual Risks
 
-- **Live LLM & Qdrant behavior unverified:** Unit tests prove reranking heuristics and deterministic LaTeX stripping on synthetic chunks, but do not exercise actual Qdrant RRF scores or `qwen3:4b-q4km` compliance with the updated `FIDELITY_SYSTEM_PROMPT` on `TC-B02`.
-- **Pre-existing unit test drift:** 5 tests in `test_harness_security.py`, `test_langgraph_flow.py`, and `test_v4_features.py` currently fail in the broader `agent\tests\unit` suite (e.g., `effective_rules_rag_score_threshold` is `0.25` instead of `0.48`, prompt/table wording changed in earlier work).
-- **Secondary partial omissions:** `TC-E03`, `TC-B03`, `TC-B04`, and `TC-D02` noted in `assessment.md` were not modified by this fix and remain to be monitored in Corrida 6.
+- **Candidate recall bottleneck (not just reranking):** For both `TC-D01` and `TC-F01`, the reranking boosts added in `retrieval.py` only reorder chunks returned by Qdrant's `per_query_k=5` retrieval. Because the target normative/overview chunks did not surface (or were outranked before cutoff), unit tests with synthetic candidate lists passed while live retrieval still missed them.
+- **`TC-B02` distraction chunk remains #1:** `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` still survived as the top source on `TC-B02`; the penalty of `-0.08` did not exclude it.
+- **`TC-A03` guardrail false positive:** The output verifier blocked `TC-A03`'s response as containing sensitive/internal info (likely echoing a source/CSV filename from `lista_de_hechizos_de_nigromancia_csv.md`).
 
 ## Recommendation
 
-Hold — deterministic unit verification passed (`152/152` in `rules_rag`, clean diff), but the live E2E reproduction against `qwen3:4b-q4km` and Qdrant could not be run while the local services are down. Start Qdrant, Ollama (`qwen3:4b-q4km`), and `uvicorn`, then run a targeted or full Corrida 6 against `TC-D01`, `TC-B02`, `TC-F01`, `TC-D03`, and `TC-A03` to confirm whether the bug can be closed and whether the GO threshold (`>= 85%` global, `0` zeros in Block A) is met.
+Reopen — LaTeX sanitization is verified (`latex_hits=[]` on 5/5, plain `3d6` in `TC-D03`) and `TC-B02`'s fabricated `M >= 4` exception did not reproduce, but the two core retrieval misses (`TC-D01` answering `"No"` and `TC-F01` abstaining on `42 talentos`) still reproduce live and `TC-A03` hit an output-verifier false positive. Rerun `/speckit-bug-assess` with the live evidence from `corrida6_targeted.json` to inspect what Qdrant actually returns for `TC-D01` and `TC-F01` (likely requiring query rewriting, higher candidate fetch before reranking, or an explicit corpus chunk/re-ingest) and check why `TC-A03` triggered the sensitive-info guardrail.

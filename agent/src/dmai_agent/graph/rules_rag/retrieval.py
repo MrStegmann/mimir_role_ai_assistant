@@ -48,7 +48,8 @@ _OVERVIEW_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _QUERY_COMBAT_INTERRUPT_RE = re.compile(
-    r"\b(?:interrump\w*|interrupci[oó]n|silenci\w*|lanzamiento\s+prolongado)\b",
+    r"\b(?:interrump\w*|interrupci[oó]n|silenci\w*|lanzamiento\s+prolongado|"
+    r"antes\s+de\s+completar\w*|me\s+golpean|pierdo\s+el\s+recurso|activ\w+\s+el\s+cd|canalizaci[oó]n)\b",
     re.IGNORECASE,
 )
 _QUERY_CREATION_RE = re.compile(
@@ -220,12 +221,13 @@ async def retrieve_and_merge(
     if not queries_used:
         raise RulesRAGUnavailableError("retrieval_error", "No hay consultas autónomas.")
 
+    candidate_k = max(per_query_k * 3, 15)
     per_query: list[list[SearchResult]] = []
     for query in queries_used:
         raw_results = await _search_one(
             retriever,
             query,
-            limit=per_query_k,
+            limit=candidate_k,
             threshold=threshold,
             timeout_seconds=timeout_seconds,
         )

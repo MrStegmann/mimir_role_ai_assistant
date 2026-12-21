@@ -80,8 +80,9 @@ async def test_retrieves_per_query_threshold_merge_dedup_and_cap() -> None:
     assert bundle.queries_used == ["iniciativa", "turnos"]
     assert bundle.dedup_removed == 4
     assert len(retriever.calls) == 2
-    assert all(call["limit"] == 5 for call in retriever.calls)
+    assert all(call["limit"] == 15 for call in retriever.calls)
     assert all(call["score_threshold"] == 0.48 for call in retriever.calls)
+    assert bundle.per_query_k == 5
 
 
 async def test_merge_deduplicates_by_best_score() -> None:
@@ -370,6 +371,79 @@ async def test_pre_cutoff_reranking_penalizes_spell_creation_checklist_on_tc_b02
     bundle, _ = await retrieve_and_merge(
         retriever,
         ["Si me interrumpen un lanzamiento prolongado, ¿pierdo el recurso y activo el CD?"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["regla-interrupcion"]
+
+
+async def test_retrieve_and_merge_fetches_wider_candidate_pool_before_cutoff() -> None:
+    """Normative chunk ranked past position 5 is rescued by wider candidate_k before total_k slicing."""
+
+    class _LimitingRetriever:
+        def __init__(self, items: list[SearchResult]) -> None:
+            self.items = items
+            self.limits: list[int] = []
+
+        def search(self, query, filters=None, limit=None, score_threshold=None):  # type: ignore[no-untyped-def]
+            assert limit is not None
+            self.limits.append(int(limit))
+            return list(self.items[: int(limit)])
+
+    candidates = [
+        make_result(
+            f"ejemplo-{i}",
+            0.60 - i * 0.01,
+            fuente=f"gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Ejemplo {i}",
+            text=f"Ejemplo ilustrativo {i} sobre runas.",
+        )
+        for i in range(7)
+    ]
+    candidates.append(
+        make_result(
+            "principios-rank-8",
+            0.49,
+            fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: 1. Principios Fundamentales de Diseño y Balance",
+            text="Compensación por Vulnerabilidad Rúnica: genera Ataque de Oportunidad en todos sus tipos (Tipos 1 a 4).",
+        )
+    )
+    retriever = _LimitingRetriever(candidates)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["¿Una runa Tipo 1 provoca un Ataque de Oportunidad al grabarla junto a un enemigo?"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    assert retriever.limits == [15]
+    assert bundle.per_query_k == 5
+    assert len(bundle.items) == 6
+    assert "principios-rank-8" in [item.chunk_id for item in bundle.items]
+
+
+async def test_pre_cutoff_reranking_penalizes_spell_creation_checklist_on_tc_b02_natural_phrasing() -> None:
+    """Exact TC-B02 phrasing triggers the penalty on the spell-creation workflow checklist."""
+    from dmai_agent.graph.rules_rag.retrieval import _rerank_score
+
+    query = "Lanzo un conjuro de 3 acciones y me golpean antes de completarlo. ¿Pierdo el recurso y activo el CD?"
+    checklist = make_result(
+        "auditoria-hechizos",
+        0.52,
+        fuente="gu_a_de_creaci_n_y_balance_de_hechizos_v1_0.md :: 5. Flujo de Trabajo Paso a Paso para Crear un Hechizo",
+        text="Paso 5 — Auditoría de Seguridad (Checklist): ¿Si inflige más de 14 de daño promedio (M >= 4), exige al menos 2 acciones y 3 ranuras?",
+    )
+    interruption = make_result(
+        "regla-interrupcion",
+        0.50,
+        fuente="gu_a_oficial_de_combate_v1_0.md :: Lanzamiento Prolongado",
+        text="Si golpean al lanzador antes de completar un conjuro, no pierde el recurso ni activa el CD.",
+    )
+    assert _rerank_score(interruption, (query,)) > _rerank_score(checklist, (query,))
+
+    bundle, _ = await retrieve_and_merge(
+        _StaticRetriever([checklist, interruption]),
+        [query],
         threshold=0.25,
         per_query_k=5,
         total_k=1,

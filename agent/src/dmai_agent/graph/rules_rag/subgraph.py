@@ -529,7 +529,10 @@ class RulesRAGSubgraph:
         return self._validated_result(
             state,
             decision="llm_generated",
-            response=self._sources_safe_response(state.get("draft", "")),
+            response=self._sources_safe_response(
+                state.get("draft", ""),
+                session_key=state.get("session_key"),
+            ),
             sources=sources,
         )
 
@@ -563,7 +566,7 @@ class RulesRAGSubgraph:
 
     # --------------------------------------------------------------- helpers
     @staticmethod
-    def _sources_safe_response(draft: str) -> str:
+    def _sources_safe_response(draft: str, *, session_key: str | None = None) -> str:
         result = verify_output(
             draft or "",
             system_prompts=(
@@ -573,6 +576,18 @@ class RulesRAGSubgraph:
                 FIDELITY_SYSTEM_PROMPT,
             ),
         )
+        if result.action == "blocked":
+            evt = build_harness_event(
+                event="harness_guardrail",
+                failure_type=result.failure_type or "security",
+                layer="output",
+                reason=",".join(result.blocked_reasons) or "output_blocked",
+                session_key=session_key,
+            )
+            logger.bind(**evt).warning(
+                "rules_rag blocked response via output_guard: reasons={}",
+                result.blocked_reasons,
+            )
         return result.final_text.strip()
 
     def _result_payload(

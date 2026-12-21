@@ -1,51 +1,55 @@
-# Bug Fix: Retrieval misses, hallucinated rule exception, and LaTeX leaks in Corrida 5 (Mimir RAG)
+# Bug Fix: Retrieval recall misses, TC-B02 distraction chunk, and TC-A03 output-guard false positive (Corrida 6 / Reopened)
 
 - **Slug**: calibration-run5-failures
-- **Fixed**: 2026-12-21T18:27:53+01:00
+- **Fixed**: 2026-12-21T18:45:00+01:00
 - **Assessment**: ./assessment.md
 - **Status**: applied
 
 ## Summary
 
-Fixed the three targeted Corrida 5 defects in `rules_rag` with minimal, deterministic changes: extended normative reranking and domain synonym expansion in `retrieval.py` (covering `Principios Fundamentales`, overview talent counts without hardcoding `42`, and penalizing spell-creation checklists on combat-interruption queries), added a conservative post-generation LaTeX sanitizer in `generation.py` applied before truncation, and tightened `FIDELITY_SYSTEM_PROMPT` in `prompts.py` to flag cross-mechanic extrapolation of creation/balance rules.
+Applied the three targeted fixes from the reopened Corrida 6 assessment: (1) decoupled Qdrant candidate fetch depth (`candidate_k = max(per_query_k * 3, 15)`) from `total_k=6` inside `retrieve_and_merge()` so `_rerank_score()` can surface normative/overview chunks beyond rank 5, (2) broadened `_QUERY_COMBAT_INTERRUPT_RE` to match natural-language interruption phrasing from `TC-B02`, and (3) removed verbatim test-case column names from `GENERATION_SYSTEM_PROMPT` Rule 7 and added `output_guard` block-reason logging in `RulesRAGSubgraph._sources_safe_response()`.
 
 ## Changes
 
 | File | Change | Notes |
 |------|--------|-------|
-| `agent/src/dmai_agent/graph/rules_rag/retrieval.py` | modified | Extended `_NORMATIVE_HEADER_RE`, added domain synonym expansions for rune AdO and talent-count queries (structural keywords, no literal `42`), boosted overview/count chunks (`+0.06`), and penalized spell-creation workflow/audit checklists (`-0.08`) on combat-interruption queries. |
-| `agent/src/dmai_agent/graph/rules_rag/generation.py` | modified | Added `_strip_latex_math()` (and exported it in `__all__`) to unwrap `$$...$$`, command-containing `$...$`, simple numeric/dice/comparison `$...$`, and bare `\text{...}` while preserving prose and currency. Applied before `truncate_answer()` in both `generate_draft()` and `regenerate_once()`. |
-| `agent/src/dmai_agent/graph/rules_rag/prompts.py` | modified | Clarified in `FIDELITY_SYSTEM_PROMPT` rule 1 (`"invented"`) that applying a creation/balance checklist rule (e.g., spell-design `M >= 4`) to a different mechanic (e.g., combat interruption) counts as an unsupported extrapolation. |
-| `agent/tests/unit/test_rules_rag_retrieval.py` | added tests | Added regression tests for `TC-D01`, `TC-F01`, and `TC-B02` pre-cutoff reranking. |
-| `agent/tests/unit/test_rules_rag_generation.py` | added file | Added parametrized tests for `_strip_latex_math()` and integration tests confirming `generate_draft()` and `regenerate_once()` sanitize LaTeX. |
+| `agent/src/dmai_agent/graph/rules_rag/retrieval.py` | modified | Set `candidate_k = max(per_query_k * 3, 15)` when calling `_search_one()` while keeping `EvidenceBundle.per_query_k` intact; broadened `_QUERY_COMBAT_INTERRUPT_RE` with `antes\s+de\s+completar\w*`, `me\s+golpean`, `pierdo\s+el\s+recurso`, `activ\w+\s+el\s+cd`, and `canalizaci[oó]n`. |
+| `agent/src/dmai_agent/graph/rules_rag/prompts.py` | modified | Removed literal `(como \`Turnos\`, \`Enfriamiento\`, \`Canalizable\`, \`Acciones\`)` list from `GENERATION_SYSTEM_PROMPT` Rule 7 and replaced it with generic phrasing (`columnas sueltas sin la regla general pedida`). |
+| `agent/src/dmai_agent/graph/rules_rag/subgraph.py` | modified | Updated `_sources_safe_response()` to accept optional `session_key` and log `result.blocked_reasons` via `logger.bind(**evt).warning(...)` using `build_harness_event()` when `result.action == "blocked"`; passed `state.get("session_key")` from `_node_respond_generated()`. |
+| `agent/tests/unit/test_rules_rag_retrieval.py` | modified | Updated `test_retrieves_per_query_threshold_merge_dedup_and_cap` to assert `limit == 15` and `bundle.per_query_k == 5`; added tests for wider `candidate_k` rescue and exact `TC-B02` wording penalty. |
+| `agent/tests/unit/test_rules_rag_subgraph.py` | modified | Added tests verifying `TC-A03`-style honest abstention passes `verify_output()` without `system_prompt_leak` and that `_sources_safe_response()` logs `blocked_reasons` on block. |
 
 ## Diff Highlights (optional)
 
-- `retrieval.py`: `_NORMATIVE_HEADER_RE` now matches `principios\s+fundamentales`, `leyes\s+generales`, and `vulnerabilidad(?:\s+r[uú]nica)?`.
-- `retrieval.py`: `_QUERY_COUNT_RE` boosts overview headers or chunks containing both `atributos principales` and `talentos asociados` by `+0.06`; `_QUERY_COMBAT_INTERRUPT_RE` (when not `_QUERY_CREATION_RE`) penalizes `flujo de trabajo paso a paso` / `auditoría de seguridad` by `-0.08`.
-- `generation.py`: `_strip_latex_math()` normalizes `\text{...}`/`\mathrm{...}`/`\mathbf{...}`, `\times` → `×`, `\ge`/`\geq` → `≥`, `\le`/`\leq` → `≤`, `\rightarrow`/`\to` → `→`, `\pm` → `±`, `\cdot` → `·` without matching multi-word currency spans like `$100 y luego $50`.
+- `retrieval.py`:
+  - `candidate_k = max(per_query_k * 3, 15)` passed as `limit=candidate_k` to `_search_one()`, leaving `bundle.per_query_k = per_query_k` and slicing the reranked pool to `total_k`.
+  - `_QUERY_COMBAT_INTERRUPT_RE` now matches `interrump\w*|interrupci[oó]n|silenci\w*|lanzamiento\s+prolongado|antes\s+de\s+completar\w*|me\s+golpean|pierdo\s+el\s+recurso|activ\w+\s+el\s+cd|canalizaci[oó]n`.
+- `prompts.py`:
+  - Rule 7 changed from `filas/columnas sin la regla general pedida (como \`Turnos\`, \`Enfriamiento\`, \`Canalizable\`, \`Acciones\`)` to `columnas sueltas sin la regla general pedida`.
+- `subgraph.py`:
+  - `_sources_safe_response()` logs `build_harness_event(event="harness_guardrail", failure_type=..., layer="output", reason=",".join(result.blocked_reasons) or "output_blocked", session_key=session_key)` when `result.action == "blocked"`.
 
 ## Tests Added or Updated
 
-- `agent/tests/unit/test_rules_rag_retrieval.py::test_pre_cutoff_reranking_prefers_principios_fundamentales_for_tc_d01` — confirms `1. Principios Fundamentales de Diseño y Balance` beats `Ejemplo A` / `Ejemplo B` for `TC-D01`.
-- `agent/tests/unit/test_rules_rag_retrieval.py::test_pre_cutoff_reranking_retains_overview_talent_count_for_tc_f01` — confirms the intro chunk with `7 Atributos Principales` / `42 Talentos asociados` survives cutoff over `FUE (Parte 2/3)` and `Resumen de Cambios`.
-- `agent/tests/unit/test_rules_rag_retrieval.py::test_pre_cutoff_reranking_penalizes_spell_creation_checklist_on_tc_b02` — confirms combat-interruption rules beat `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` / `Auditoría de Seguridad`.
-- `agent/tests/unit/test_rules_rag_generation.py::test_strip_latex_math_cases` — covers `$3\text{d}6$`, `$1\text{ turno}$`, `$2$`, `$4$`, `$M \ge 4$`, `$2 \times 3$`, `$$...$$`, bare `\text{...}`, currency `$100 y luego $50`, and plain prose.
-- `agent/tests/unit/test_rules_rag_generation.py::test_generate_draft_sanitizes_latex` — confirms `generate_draft()` strips LaTeX before returning.
-- `agent/tests/unit/test_rules_rag_generation.py::test_regenerate_once_sanitizes_latex` — confirms `regenerate_once()` strips LaTeX before returning.
+- `agent/tests/unit/test_rules_rag_retrieval.py::test_retrieves_per_query_threshold_merge_dedup_and_cap` — asserts retriever receives `limit=15` while `bundle.per_query_k` remains `5`.
+- `agent/tests/unit/test_rules_rag_retrieval.py::test_retrieve_and_merge_fetches_wider_candidate_pool_before_cutoff` — confirms a normative chunk initially ranked at position 8 is rescued by `candidate_k=15` before slicing to `total_k=6`.
+- `agent/tests/unit/test_rules_rag_retrieval.py::test_pre_cutoff_reranking_penalizes_spell_creation_checklist_on_tc_b02_natural_phrasing` — confirms the exact `TC-B02` wording penalizes `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo`.
+- `agent/tests/unit/test_rules_rag_subgraph.py::test_tc_a03_honest_abstention_passes_output_guard_without_prompt_leak` — confirms `TC-A03`-style honest abstention mentioning `Turnos`, `Enfriamiento`, `Canalizable`, and `Acciones` returns `action == "allow"` with `blocked_reasons == []`.
+- `agent/tests/unit/test_rules_rag_subgraph.py::test_sources_safe_response_logs_blocked_reasons` — confirms `harness_guardrail` warning with `blocked_reasons` is emitted when `verify_output()` blocks a response.
 
 ## Local Verification
 
 - Commands run:
-  - `agent\.venv\Scripts\pytest.exe agent\tests\unit\test_rules_rag_*.py -v` (all 8 test modules) → **151 passed, 1 failed** (typo in new test passing `status="invented"` to `UnsupportedClaim`, which forbids extra fields).
-  - After fixing `UnsupportedClaim(claim=..., reason=...)`: `agent\.venv\Scripts\pytest.exe agent\tests\unit\test_rules_rag_generation.py -v` → **10 passed, 0 failed** (152/152 total across `rules_rag` unit tests).
-- Manual checks: none (real-model Corrida 6 E2E validation is deferred to `/speckit-bug-test`).
+  - `d:\Github\DMAI\agent\.venv\Scripts\pytest.exe d:\Github\DMAI\agent\tests\unit\test_rules_rag_config.py d:\Github\DMAI\agent\tests\unit\test_rules_rag_contracts.py d:\Github\DMAI\agent\tests\unit\test_rules_rag_domain_filter.py d:\Github\DMAI\agent\tests\unit\test_rules_rag_fidelity.py d:\Github\DMAI\agent\tests\unit\test_rules_rag_generation.py d:\Github\DMAI\agent\tests\unit\test_rules_rag_query_rewriting.py d:\Github\DMAI\agent\tests\unit\test_rules_rag_retrieval.py d:\Github\DMAI\agent\tests\unit\test_rules_rag_subgraph.py -q` → **156 passed, 17 warnings in 1.82s**
+- Manual checks: none (live Qdrant Cloud / Ollama E2E verification is deferred to `/speckit-bug-test`).
 
 ## Deviations from Assessment
 
-None. Two open questions were resolved conservatively following the assessment's own risk guidance: avoided embedding the literal number `42` in `retrieval.py` (used structural keywords `atributos principales talentos asociados arquitectura general`), and kept `_strip_latex_math()` scoped to `rules_rag/generation.py`.
+- **Candidate depth configuration:** Per user confirmation, hardcoded `candidate_k = max(per_query_k * 3, 15)` in `retrieval.py` instead of exposing a new `RULES_RAG_CANDIDATE_K` setting in `config.py` (minimal change).
+- **Live Qdrant probe deferred:** Skipped running a live `limit=15` Qdrant Cloud probe during this unit-fix pass to avoid initializing BGE-M3 / network calls locally. Live verification via `/speckit-bug-test` will confirm whether the `TC-D01` (`1. Principios Fundamentales`) and `TC-F01` (`42 Talentos asociados` preamble) chunks appear within ranks 6–15 above `score >= 0.25`.
 
 ## Follow-ups
 
-- Run `/speckit-bug-test slug=calibration-run5-failures` (and targeted/full Corrida 6 against `qwen3:4b-q4km`) to confirm `TC-D01`, `TC-B02`, `TC-F01`, LaTeX cleanliness, and the GO threshold (`>= 85%` global, `0` zeros in Block A).
-- Consider optionally addressing the secondary partial omissions noted in `assessment.md` (`TC-E03`, `TC-B03`, `TC-B04`, `TC-D02`) only if Corrida 6 still falls short of the GO threshold.
+- Run `/speckit-bug-test slug=calibration-run5-failures` against `qwen3:4b-q4km` and Qdrant Cloud (`dmai_manual`) to verify `TC-D01`, `TC-F01`, `TC-B02`, `TC-A03`, and `TC-D03`.
+- If `TC-D01` or `TC-F01` still misses after increasing `candidate_k` to `15`, inspect the live Qdrant scores beyond rank 15 and consider adding an explicit overview heading / splitting `1. Principios Fundamentales` before re-ingesting.
+- If `TC-A03` still hits `SAFE_OUTPUT_BLOCK_MESSAGE`, inspect the newly logged `rules_rag blocked response via output_guard: reasons=...` warning to identify the exact trigger.

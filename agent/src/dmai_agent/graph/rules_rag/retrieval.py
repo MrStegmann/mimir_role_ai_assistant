@@ -23,14 +23,40 @@ _STOPWORDS = frozenset(
 _EXAMPLE_MARKER_RE = re.compile(r"\bejemplo\s*(?:[a-z0-9]+|\:)", re.IGNORECASE)
 _QUERY_EXAMPLE_RE = re.compile(r"\bejemplo|ejemplos|ilustracion\b", re.IGNORECASE)
 _NORMATIVE_HEADER_RE = re.compile(
-    r"\b(?:matriz|vulnerabilidad|regla\s+general|reglas\s+generales|normativa|resumen\s+de\s+reglas|"
+    r"\b(?:matriz|vulnerabilidad(?:\s+r[uú]nica)?|principios\s+fundamentales|leyes\s+generales|"
+    r"regla\s+general|reglas\s+generales|normativa|resumen\s+de\s+reglas|"
     r"acciones\s+principales|fase\s+ofensiva|fase\s+defensiva|estructura\s+del\s+turno|desplazamiento\s+forzado)\b",
     re.IGNORECASE,
 )
 _ADO_ABBR_RE = re.compile(r"\bado\b", re.IGNORECASE)
 _ATAQUE_OP_RE = re.compile(r"\bataques?\s+de\s+oportunidad\b", re.IGNORECASE)
+_RUNA_WORD_RE = re.compile(r"\brunas?\b", re.IGNORECASE)
 _FORCED_MOVE_QUERY_RE = re.compile(
     r"\b(?:movimiento\s+base|moverme\s+otra\s+vez|volver\s+a\s+mover|segunda\s+accion\s+de\s+movimiento)\b",
+    re.IGNORECASE,
+)
+_TALENT_COUNT_QUERY_RE = re.compile(
+    r"\b(?:cu[aá]ntos|total\s+de|cantidad\s+de)\s+talentos\b",
+    re.IGNORECASE,
+)
+_QUERY_COUNT_RE = re.compile(
+    r"\b(?:cu[aá]ntos|cu[aá]ntas|total\s+de|cantidad\s+de)\b",
+    re.IGNORECASE,
+)
+_OVERVIEW_HEADER_RE = re.compile(
+    r"\b(?:introducci[oó]n|arquitectura\s+general|resumen\s+general)\b",
+    re.IGNORECASE,
+)
+_QUERY_COMBAT_INTERRUPT_RE = re.compile(
+    r"\b(?:interrump\w*|interrupci[oó]n|silenci\w*|lanzamiento\s+prolongado)\b",
+    re.IGNORECASE,
+)
+_QUERY_CREATION_RE = re.compile(
+    r"\b(?:crear\s+un\s+hechizo|dise[ñn]ar|balance\s+de\s+hechizos|auditor[ií]a|checklist|ipb)\b",
+    re.IGNORECASE,
+)
+_CREATION_WORKFLOW_RE = re.compile(
+    r"\b(?:flujo\s+de\s+trabajo\s+paso\s+a\s+paso|auditor[ií]a\s+de\s+seguridad)\b",
     re.IGNORECASE,
 )
 
@@ -38,12 +64,18 @@ _FORCED_MOVE_QUERY_RE = re.compile(
 def _expand_domain_synonyms(text: str) -> str:
     """Expand common tabletop abbreviations for lexical overlap scoring."""
     expanded = text
-    if _ADO_ABBR_RE.search(text):
+    has_ado = bool(_ADO_ABBR_RE.search(text))
+    has_ataque_op = bool(_ATAQUE_OP_RE.search(text))
+    if has_ado:
         expanded += " ataque de oportunidad"
-    if _ATAQUE_OP_RE.search(text):
+    if has_ataque_op:
         expanded += " ado"
+    if _RUNA_WORD_RE.search(text) and (has_ado or has_ataque_op):
+        expanded += " vulnerabilidad runica tipos 1 a 4 grabado"
     if _FORCED_MOVE_QUERY_RE.search(text):
         expanded += " desplazamiento forzado pifia natural atletismo"
+    if _TALENT_COUNT_QUERY_RE.search(text):
+        expanded += " atributos principales talentos asociados arquitectura general"
     return expanded
 
 
@@ -79,10 +111,30 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
     if _NORMATIVE_HEADER_RE.search(fuente):
         adjustment += 0.055
 
+    raw_text = item.text or ""
+    if _QUERY_COUNT_RE.search(joined_query) and (
+        _OVERVIEW_HEADER_RE.search(fuente)
+        or (
+            "atributos principales" in raw_text.lower()
+            and "talentos asociados" in raw_text.lower()
+        )
+    ):
+        adjustment += 0.06
+
+    if (
+        _QUERY_COMBAT_INTERRUPT_RE.search(joined_query)
+        and not _QUERY_CREATION_RE.search(joined_query)
+        and (
+            _CREATION_WORKFLOW_RE.search(fuente)
+            or _CREATION_WORKFLOW_RE.search(raw_text)
+        )
+    ):
+        adjustment -= 0.08
+
     asks_for_example = bool(_QUERY_EXAMPLE_RE.search(joined_query))
     if not asks_for_example and (
         _EXAMPLE_MARKER_RE.search(fuente)
-        or _EXAMPLE_MARKER_RE.search((item.text or "")[:120])
+        or _EXAMPLE_MARKER_RE.search(raw_text[:120])
     ):
         adjustment -= 0.08
     return base + adjustment

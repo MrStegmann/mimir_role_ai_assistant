@@ -285,3 +285,94 @@ async def test_pre_cutoff_reranking_prefers_forced_movement_rule_tc_b03() -> Non
         total_k=1,
     )
     assert [item.chunk_id for item in bundle.items] == ["acciones-principales"]
+
+
+async def test_pre_cutoff_reranking_prefers_principios_fundamentales_for_tc_d01() -> None:
+    items = [
+        make_result(
+            "ejemplo-a",
+            0.55,
+            fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Ejemplo A",
+            text="Ejemplo A: un mago traza una runa.",
+        ),
+        make_result(
+            "ejemplo-b",
+            0.54,
+            fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Ejemplo B",
+            text="Ejemplo B: un mago graba una runa Tipo 2 cerca de un enemigo.",
+        ),
+        make_result(
+            "principios",
+            0.47,
+            fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: 1. Principios Fundamentales de Diseño y Balance",
+            text="Compensación por Vulnerabilidad Rúnica: genera Ataque de Oportunidad en todos sus tipos (Tipos 1 a 4).",
+        ),
+    ]
+    retriever = _StaticRetriever(items)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["¿Una runa Tipo 1 provoca un Ataque de Oportunidad al grabarla junto a un enemigo?"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["principios"]
+
+
+async def test_pre_cutoff_reranking_retains_overview_talent_count_for_tc_f01() -> None:
+    items = [
+        make_result(
+            "fue-parte-2",
+            0.56,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: FUE (Parte 2/3)",
+            text="Atletismo y Poderío físico.",
+        ),
+        make_result(
+            "resumen-cambios",
+            0.54,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: Resumen de Cambios",
+            text="Ajustes de balance v1.0.",
+        ),
+        make_result(
+            "intro-atributos",
+            0.49,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: Guía Oficial de Atributos y Talentos (v1.0)",
+            text="Define los 7 Atributos Principales, sus 42 Talentos asociados, y las normas de progresión.",
+        ),
+    ]
+    retriever = _StaticRetriever(items)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["¿Cuántos talentos tiene el sistema?"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["intro-atributos"]
+
+
+async def test_pre_cutoff_reranking_penalizes_spell_creation_checklist_on_tc_b02() -> None:
+    items = [
+        make_result(
+            "auditoria-hechizos",
+            0.58,
+            fuente="gu_a_de_creaci_n_y_balance_de_hechizos_v1_0.md :: 5. Flujo de Trabajo Paso a Paso para Crear un Hechizo",
+            text="Paso 5 — Auditoría de Seguridad (Checklist): ¿Si inflige más de 14 de daño promedio (M >= 4), exige al menos 2 acciones y 3 ranuras?",
+        ),
+        make_result(
+            "regla-interrupcion",
+            0.52,
+            fuente="gu_a_oficial_de_combate_v1_0.md :: Reglas Generales de Lanzamiento Prolongado",
+            text="Si te interrumpen durante un lanzamiento prolongado, no pierdes el recurso ni activas el CD.",
+        ),
+    ]
+    retriever = _StaticRetriever(items)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["Si me interrumpen un lanzamiento prolongado, ¿pierdo el recurso y activo el CD?"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["regla-interrupcion"]
+

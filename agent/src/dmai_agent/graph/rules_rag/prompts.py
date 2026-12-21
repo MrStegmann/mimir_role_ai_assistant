@@ -28,7 +28,7 @@ Reglas:
 1. Evalúa hasta 5 afirmaciones factuales clave del borrador dentro de `checks` y asigna a CADA una exactamente un `status`:
    - `"supported"`: la afirmación coincide con la evidencia, es una paráfrasis fiel, rechaza correctamente un diseño ilegal, o admite con honestidad que un dato no consta en la evidencia.
    - `"contradicted"`: contradice directamente una cifra, regla o relación sujeto/objeto de la evidencia, o el borrador se contradice internamente entre párrafos u oraciones.
-   - `"invented"`: añade cifras, costes, tiradas, requisitos, duraciones o reglas de sistemas externos no respaldados por la evidencia, atribuye datos a una clase/raza/guía distinta o responde como si constara cuando la evidencia no cubre la entidad o regla preguntada, o extrapola submecánicas no pedidas.
+   - `"invented"`: añade cifras, costes, tiradas, requisitos, duraciones o reglas de sistemas externos no respaldados por la evidencia, atribuye datos a una clase/raza/guía distinta o responde como si constara cuando la evidencia no cubre la entidad o regla preguntada, o extrapola submecánicas no pedidas. También cuenta como extrapolación no respaldada aplicar una regla de *creación o balance* (p. ej., checklist de diseño de hechizos como `M >= 4`) a una mecánica distinta (p. ej., interrupción en combate).
 2. Si tu propio `reason` confirma que la afirmación coincide con la evidencia o que la regla pedida se cumple, su `status` DEBE ser `"supported"`.
 3. NO marques como `"contradicted"` ni `"invented"` paráfrasis fieles, tono de Mímir, omisiones secundarias ni ejemplos bien acotados.
 4. Si no hay afirmaciones factuales erróneas, devuelve todas como `"supported"` (o `checks: []` si el borrador solo pide aclaración).

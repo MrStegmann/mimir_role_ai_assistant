@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any, Sequence
 
 from dmai_agent.concurrency.inference_gate import (
@@ -20,6 +21,49 @@ from dmai_agent.graph.rules_rag.prompts import (
 from dmai_agent.graph.rules_rag.schemas import UnsupportedClaim
 from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
+
+
+_LATEX_TEXT_CMD_RE = re.compile(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]*)\}")
+_LATEX_SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (r"\times", "×"),
+    (r"\geq", "≥"),
+    (r"\ge", "≥"),
+    (r"\leq", "≤"),
+    (r"\le", "≤"),
+    (r"\rightarrow", "→"),
+    (r"\to", "→"),
+    (r"\pm", "±"),
+    (r"\cdot", "·"),
+)
+_LATEX_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+_LATEX_CMD_INLINE_RE = re.compile(r"\$([^$\n]*\\[a-zA-Z]+[^$\n]*)\$")
+_LATEX_SIMPLE_INLINE_RE = re.compile(
+    r"\$([+-]?\d+(?:[.,]\d+)?(?:[dD]\d+)?(?:\s*[+\-×=<>≤≥]\s*[+-]?[\w.,]+)*|[A-Za-z_]{1,4}\s*[=<>≤≥]\s*[+-]?\d+(?:[.,]\d+)?)\$"
+)
+
+
+def _normalize_latex_inner(expr: str) -> str:
+    cleaned = expr
+    while True:
+        updated = _LATEX_TEXT_CMD_RE.sub(r"\1", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    for token, replacement in _LATEX_SYMBOL_REPLACEMENTS:
+        cleaned = re.sub(re.escape(token) + r"(?![a-zA-Z])", replacement, cleaned)
+    return cleaned.strip()
+
+
+def _strip_latex_math(text: str) -> str:
+    """Deterministically unwrap LaTeX math spans while preserving plain prose and currency."""
+    if not text or ("$" not in text and "\\" not in text):
+        return text
+    cleaned = _LATEX_DISPLAY_MATH_RE.sub(lambda m: _normalize_latex_inner(m.group(1)), text)
+    cleaned = _LATEX_CMD_INLINE_RE.sub(lambda m: _normalize_latex_inner(m.group(1)), cleaned)
+    cleaned = _LATEX_SIMPLE_INLINE_RE.sub(lambda m: _normalize_latex_inner(m.group(1)), cleaned)
+    if "\\text{" in cleaned or "\\mathrm{" in cleaned or "\\mathbf{" in cleaned:
+        cleaned = _LATEX_TEXT_CMD_RE.sub(r"\1", cleaned)
+    return cleaned
 
 
 def truncate_answer(text: str, max_chars: int) -> str:
@@ -98,7 +142,7 @@ async def generate_draft(
         think=False,
         options={"num_predict": 1024, "repeat_penalty": 1.08, "top_k": 40, "top_p": 0.9},
     )
-    return truncate_answer(str(raw), max_answer_chars)
+    return truncate_answer(_strip_latex_math(str(raw)), max_answer_chars)
 
 
 async def regenerate_once(
@@ -129,7 +173,7 @@ async def regenerate_once(
         think=False,
         options={"num_predict": 1024, "repeat_penalty": 1.08},
     )
-    return truncate_answer(str(raw), max_answer_chars)
+    return truncate_answer(_strip_latex_math(str(raw)), max_answer_chars)
 
 
-__all__ = ["generate_draft", "regenerate_once", "truncate_answer"]
+__all__ = ["_strip_latex_math", "generate_draft", "regenerate_once", "truncate_answer"]

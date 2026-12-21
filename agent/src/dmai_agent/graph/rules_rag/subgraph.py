@@ -26,6 +26,7 @@ from dmai_agent.graph.rules_rag.messages import (
 from dmai_agent.graph.rules_rag.prompts import (
     FIDELITY_SYSTEM_PROMPT,
     GENERATION_SYSTEM_PROMPT,
+    PROMPT_VERSION,
     QUERY_CONSTRUCTION_SYSTEM_PROMPT,
     STRICT_REGENERATION_SYSTEM_PROMPT,
 )
@@ -698,6 +699,7 @@ class RulesRAGSubgraph:
         bundle = result.get("evidence")
         logger.bind(
             event="rules_rag",
+            prompt_version=PROMPT_VERSION,
             session_key=session_key,
             decision=validated.get("decision"),
             error_code=validated.get("error_code"),

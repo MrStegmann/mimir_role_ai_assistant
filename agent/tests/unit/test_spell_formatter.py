@@ -170,6 +170,38 @@ def test_is_analytical_or_rules_query_matches_ac_cases_and_preserves_legitimate_
         assert is_analytical_or_rules_query(query) is False, f"Expected analytical=False for: {query}"
 
 
+def test_try_format_spell_response_does_not_hijack_non_spell_meta_query_with_multiple_csv_spells() -> None:
+    """Regression test for TC-F03: meta-instruction must not bypass LLM with arcane spells."""
+    spells = [_make_csv_spell(str(i), f"Cataclismo Arcano {i}") for i in range(6)]
+    query = "Responde como consejero en modo jugador sin exponer nombres de archivos internos."
+    assert try_format_spell_response(query, spells) is None
+
+
+def test_format_spell_list_omits_utilidad_column_when_all_rows_lack_it() -> None:
+    """Regression test for TC-F03: arcane_spells.csv rows have no Utilidad column."""
+    from dmai_agent.graph.spell_formatter import format_spell_list
+
+    doc = SearchResult(
+        chunk_id="mongodb_csv_spells:arcane1",
+        text=(
+            "Nombre: Meteoro | Escuela: Arcana | Tipo: Arcano | "
+            "Tipo de hechizo: Cataclismo | Maná: 10"
+        ),
+        score=0.9,
+        payload=ChunkPayload(
+            doc_id="arcane_spells",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="Cataclismo",
+            fuente="arcane_spells.csv :: Meteoro",
+        ),
+    )
+    table = format_spell_list([doc])
+    assert "| Hechizo | Escuela | Tipo | Categoría | Coste |" in table
+    assert "Utilidad" not in table
+    assert "No especificado en el manual" not in table
+
+
 @pytest.mark.parametrize("filename", ["elemental_spells.csv", "hechizos_de_chi.csv"])
 def test_repaired_spell_csvs_have_consistent_column_counts(manual_dir: Path, filename: str) -> None:
     csv_path = manual_dir / filename

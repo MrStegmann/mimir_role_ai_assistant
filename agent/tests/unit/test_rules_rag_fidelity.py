@@ -108,3 +108,18 @@ async def test_inference_failure_maps_to_fr020() -> None:
     with pytest.raises(RulesRAGUnavailableError) as exc_info:
         await verify_fidelity(_BrokenLLM(), "q", EVIDENCE, "borrador")
     assert exc_info.value.error_code == "inference_unavailable"
+
+
+def test_prompts_define_version_and_hardened_guardrails() -> None:
+    from dmai_agent.graph.rules_rag.prompts import (
+        FIDELITY_SYSTEM_PROMPT,
+        GENERATION_SYSTEM_PROMPT,
+        PROMPT_VERSION,
+    )
+
+    assert PROMPT_VERSION == "rules_rag_v2"
+    assert "contradice internamente" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "no cubre la entidad o regla" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "clase de dificultad" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "premisas restringidas" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "ejemplos vs. reglas normativas" in GENERATION_SYSTEM_PROMPT.lower()

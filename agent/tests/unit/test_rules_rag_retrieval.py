@@ -172,3 +172,31 @@ def test_evidence_gate_requires_at_least_one_item() -> None:
         retrieve_and_merge(retriever, ["q"], threshold=0.48, per_query_k=5, total_k=6)
     )[0]
     assert evidence_gate(bundle) is True
+
+
+async def test_calibrated_rrf_threshold_retains_ranks_3_to_5() -> None:
+    """Regression test for calibration-rag-failures: RRF ranks 3–5 survive threshold 0.25."""
+    retriever = _StaticRetriever(
+        [
+            make_result("rank1", 0.5),
+            make_result("rank2", 0.5),
+            make_result("rank3", 0.416667),
+            make_result("rank4", 0.333333),
+            make_result("rank5", 0.25),
+        ]
+    )
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["lanzamiento prolongado"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    assert [item.chunk_id for item in bundle.items] == [
+        "rank1",
+        "rank2",
+        "rank3",
+        "rank4",
+        "rank5",
+    ]
+    assert evidence_gate(bundle) is True

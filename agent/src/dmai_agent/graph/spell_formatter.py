@@ -175,21 +175,32 @@ def format_single_spell(doc: SearchResult) -> str:
 
 def format_spell_list(docs: Sequence[SearchResult]) -> str:
     """Format multiple spells into a deterministic summary table with an offer for details."""
-    lines = [
-        "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
-        "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |",
-        "| --- | --- | --- | --- | --- | --- |",
-    ]
-    for doc in docs:
-        fields = parse_csv_result_fields(doc)
+    parsed = [parse_csv_result_fields(doc) for doc in docs]
+    has_utilidad = any(bool(fields.get("Utilidad")) for fields in parsed)
+    if has_utilidad:
+        lines = [
+            "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
+            "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    else:
+        lines = [
+            "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
+            "| Hechizo | Escuela | Tipo | Categoría | Coste |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+    for fields in parsed:
         nombre = _escape_md_cell(fields.get("Nombre") or fields.get("Hechizo"))
         escuela = _escape_md_cell(fields.get("Escuela"))
         tipo = _escape_md_cell(fields.get("Tipo"))
         categoria = _escape_md_cell(fields.get("Tipo de hechizo") or fields.get("Categoría"))
         cost_label, cost_value = _detect_cost(fields)
         coste = _escape_md_cell(f"{cost_value} ({cost_label})" if cost_value != _MISSING else _MISSING)
-        utilidad = _escape_md_cell(fields.get("Utilidad"))
-        lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} | {utilidad} |")
+        if has_utilidad:
+            utilidad = _escape_md_cell(fields.get("Utilidad"))
+            lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} | {utilidad} |")
+        else:
+            lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} |")
 
     lines.append(
         "\nSi quieres ver la ficha completa con reglas, duración y enfriamiento de alguno en concreto, dime su nombre y te la muestro."
@@ -253,8 +264,10 @@ def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str |
     all_are_csv_spells = len(spell_docs) == len(docs)
     list_hint = is_spell_list_query(query)
     spell_intent = has_spell_intent(query)
-    if not all_are_csv_spells and not spell_intent:
-        return None
+    if not spell_intent and not list_hint:
+        # Never hijack non-spell prompts with a multi-row CSV fallback dump (e.g. TC-F03).
+        if not all_are_csv_spells or len(spell_docs) != 1:
+            return None
     if len(spell_docs) == 1 and not list_hint:
         return format_single_spell(spell_docs[0])
     if len(spell_docs) > 1 or list_hint:

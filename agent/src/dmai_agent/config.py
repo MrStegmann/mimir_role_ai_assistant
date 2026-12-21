@@ -165,8 +165,8 @@ class Settings(BaseSettings):
             "RULES_RAG_SCORE_THRESHOLD", "rules_rag_score_threshold"
         ),
         description=(
-            "Umbral estricto del subgrafo rules_rag; si no está definido o está vacío "
-            "usa RAG_SCORE_THRESHOLD y, en último término, 0.48."
+            "Umbral del subgrafo rules_rag calibrado para Qdrant RRF; si no está definido o está vacío "
+            "usa 0.25."
         ),
     )
     rules_rag_per_query_k: int = Field(
@@ -432,13 +432,13 @@ class Settings(BaseSettings):
 
     @property
     def effective_rules_rag_score_threshold(self) -> float:
-        """Strict threshold for rules_rag: RULES_RAG_SCORE_THRESHOLD when set, else 0.48.
+        """Threshold for rules_rag calibrated for Qdrant RRF scores: 0.25 when unset.
 
         Never silently inherits the legacy RAG_SCORE_THRESHOLD default (0.015).
         """
         if self.rules_rag_score_threshold is not None:
             return float(self.rules_rag_score_threshold)
-        return 0.48
+        return 0.25
 
     @property
     def RULES_RAG_HISTORY_TURNS(self) -> int:

@@ -827,3 +827,80 @@ async def test_rules_rag_subgraph_preserves_qdrant_and_invokes_llm_on_tc_b02_and
     assert result["llm_invoked"] is True
     assert any(s.startswith("guia_combate.md :: ") for s in result["sources"])
     assert "Aquí tienes los hechizos encontrados" not in result["response"]
+
+
+@pytest.mark.asyncio
+async def test_quoted_spell_lookup_finds_eco_de_serenidad_without_spell_word(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    """Regression test for TC-C03: quoted entity lookup strips request framing."""
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="hechizos_de_chi.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Chi,Acciones,Efecto,Descripción\n"
+            "Eco de Serenidad,Chi,Básico,Apoyo,2,1,Restaura 2 Espíritu,Calma la mente.\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+    results, status = await tool._deterministic_spell_fallback_with_status(
+        "Resume 'Eco de Serenidad' para mesa."
+    )
+    assert status is None
+    assert len(results) == 1
+    assert "Eco de Serenidad" in results[0].text
+    assert results[0].score == pytest.approx(0.9)
+
+
+@pytest.mark.asyncio
+async def test_unanchored_spells_json_fallback_blocked_on_meta_instruction_and_status_accurate(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    """Regression test for TC-F03 and telemetry: block unanchored spells dump and report accurate empty status."""
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="arcane_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Maná,Efecto,Descripción\n"
+            "Meteoro,Arcano,Cataclismo,10,5d10,Impacto devastador.\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+    llm_unanchored = ScriptedLLMClient(
+        lambda sys, usr: json.dumps(
+            {
+                "tool_calls": [
+                    {
+                        "name": "query_csv_collection",
+                        "arguments": {"collection": "spells", "limit": 10},
+                    }
+                ]
+            }
+        )
+    )
+    items, status = await tool.resolve_query_with_status(
+        llm_unanchored,
+        "Responde como consejero en modo jugador sin exponer nombres de archivos internos.",
+    )
+    assert status is None
+    assert items == []
+
+    # Executed JSON fallback returning 0 rows must not report "no_csv_needed"
+    llm_empty = ScriptedLLMClient(
+        lambda sys, usr: json.dumps(
+            {
+                "tool_calls": [
+                    {
+                        "name": "query_csv_collection",
+                        "arguments": {"collection": "spells", "search_text": "NoExisteXYZ"},
+                    }
+                ]
+            }
+        )
+    )
+    items_empty, _ = await tool.resolve_query_with_status(
+        llm_empty,
+        "Responde como consejero en modo jugador sin exponer nombres de archivos internos.",
+    )
+    assert items_empty == []
+    assert tool.last_planner_status == "json_fallback_empty"

@@ -796,6 +796,8 @@ class MongoCsvTool:
         collected_evidence: list[SearchResult] = []
         seen_ids: set[str] = set()
         fallback_used = False
+        native_tool_executed = False
+        json_fallback_executed = False
         self.last_planner_status: str = "not_run"
 
         async def _tool_executor(
@@ -804,6 +806,11 @@ class MongoCsvTool:
             *,
             tool_call_id: str | None = None,
         ) -> str:
+            nonlocal native_tool_executed, json_fallback_executed
+            if fallback_used:
+                json_fallback_executed = True
+            else:
+                native_tool_executed = True
             resolved_id = (tool_call_id or "").strip() or uuid.uuid4().hex
             result_json, items = await self.execute(
                 name,
@@ -871,7 +878,7 @@ class MongoCsvTool:
                 )
 
         # Fallback: structured JSON tool-call selection via standard generate()
-        analytical_no_list = is_analytical_or_rules_query(cleaned_query) and not is_spell_list_query(cleaned_query)
+        allow_unanchored_spells = is_spell_list_query(cleaned_query)
         try:
             async def _run_json() -> str:
                 async with timed_inference_slot(inference_gate):
@@ -886,18 +893,19 @@ class MongoCsvTool:
 
             raw = await asyncio.wait_for(_run_json(), timeout=timeout_seconds)
             tool_calls = self._parse_json_tool_calls(raw)
+            fallback_used = True
             for call in tool_calls[:3]:
                 call_args = call.get("arguments") or {}
                 call_collection = str(call_args.get("collection") or "").strip().lower()
                 call_search_text = str(call_args.get("search_text") or "").strip()
-                if analytical_no_list and call_collection in {UNIFIED_SPELLS_COLLECTION, "spells"} and not call_search_text:
+                if not allow_unanchored_spells and call_collection in {UNIFIED_SPELLS_COLLECTION, "spells"} and not call_search_text:
                     logger.bind(
                         event="tool_execution",
                         tool_name=call.get("name"),
                         fallback_used=True,
-                        reason="blocked_spells_fallback_for_analytical_query",
+                        reason="blocked_unanchored_spells_fallback",
                         rows_returned=0,
-                    ).info("Blocked unanchored spells fallback query on analytical/rules question")
+                    ).info("Blocked unanchored spells fallback query without list intent")
                     continue
                 await _tool_executor(call["name"], call_args)
             if collected_evidence:
@@ -928,7 +936,12 @@ class MongoCsvTool:
             if collected_evidence:
                 self.last_planner_status = "deterministic_fallback_called"
             elif self.last_planner_status == "not_run":
-                self.last_planner_status = "no_csv_needed"
+                if json_fallback_executed:
+                    self.last_planner_status = "json_fallback_empty"
+                elif native_tool_executed:
+                    self.last_planner_status = "tool_called_empty"
+                else:
+                    self.last_planner_status = "no_csv_needed"
 
         return collected_evidence, None
 
@@ -1005,10 +1018,24 @@ class MongoCsvTool:
         if not name_col:
             return [], None
 
+        # 1. Quoted entity lookup (e.g. "Resume 'Eco de Serenidad' para mesa.")
+        quoted_matches = re.findall(r"['\"“”‘’]([^'\"“”‘’]{3,80})['\"“”‘’]", query)
+        for quoted in quoted_matches:
+            candidate = quoted.strip()
+            if len(candidate) >= 3:
+                _, quoted_rows = await self.store.query_collection(
+                    UNIFIED_SPELLS_COLLECTION,
+                    filters={name_col: candidate},
+                    limit=5,
+                )
+                if quoted_rows:
+                    return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.9) for r in quoted_rows], None
+
         question_noise = {
             "cuanto", "cuanta", "cuesta", "coste", "mana", "espiritu", "cordura",
             "efecto", "hace", "como", "funciona", "cual", "cuales", "que", "sobre",
             "dime", "explica", "explicame", "tiene", "puede", "puedo", "usa", "usar",
+            "resume", "resumen", "resumir", "resumeme", "muestra", "muestrame", "mesa",
             "hechizo", "hechizos", "spell", "spells", "conjuro", "conjuros",
             "es", "son", "para", "por", "con", "en",
         }

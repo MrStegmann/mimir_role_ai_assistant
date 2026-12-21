@@ -36,6 +36,7 @@ class RulesRAGState(TypedDict, total=False):
     max_score: float | None
     llm_invoked: bool
     deterministic_spell_formatted: bool
+    unregistered_magic_type: bool
     error_code: str | None
 
 

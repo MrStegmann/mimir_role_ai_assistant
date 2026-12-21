@@ -91,6 +91,40 @@ def test_try_format_spell_response_formats_mixed_when_query_has_spell_intent() -
     assert "Aquí tienes los hechizos encontrados en el manual según tu consulta:" in result
 
 
+def test_spell_list_hint_limit_and_escuela_column() -> None:
+    from dmai_agent.graph.spell_formatter import (
+        extract_spell_list_limit,
+        format_spell_list,
+        is_spell_list_query,
+    )
+
+    assert is_spell_list_query("Listame el top 5 de hechizos de magia vil más poderosos") is True
+    assert is_spell_list_query("top 10 hechizos arcanos") is True
+    assert extract_spell_list_limit("Listame el top 5 de hechizos de magia vil más poderosos") == 5
+    assert extract_spell_list_limit("los 10 mejores hechizos arcanos") == 10
+    assert extract_spell_list_limit("top 99 hechizos") == 15
+    assert extract_spell_list_limit("¿Cuánto cuesta Bola de fuego?") is None
+
+    doc = SearchResult(
+        chunk_id="mongodb_csv_spells:1",
+        text=(
+            "Nombre: Descarga Vil | Escuela: Magia Vil | Tipo: Vil | "
+            "Tipo de hechizo: Potente | Utilidad: Ofensiva | Maná: 7"
+        ),
+        score=0.9,
+        payload=ChunkPayload(
+            doc_id="hechizos_vil",
+            tipo="hechizo",
+            categoria="magia_vil",
+            nivel_rango="Potente",
+            fuente="hechizos_vil.csv :: Descarga Vil",
+        ),
+    )
+    table = format_spell_list([doc])
+    assert "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |" in table
+    assert "| Descarga Vil | Magia Vil | Vil | Potente | 7 (Maná) | Ofensiva |" in table
+
+
 def test_try_format_spell_response_returns_none_for_analytical_and_rules_queries_even_when_all_csv() -> None:
     single = [_make_csv_spell("1", "Escudo de Tierra")]
     q1 = (

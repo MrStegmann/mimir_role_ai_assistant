@@ -24,7 +24,7 @@ CSV_METADATA_COLLECTION = "csv_catalog_metadata"
 UNIFIED_SPELLS_COLLECTION = "spells"
 DUPLICATE_SPELL_DOC_IDS = frozenset({"grimorio_de_hechizos_de_elune"})
 
-_CATEGORIA_ESCUELA_LABELS: dict[str, str] = {
+CATEGORIA_ESCUELA_LABELS: dict[str, str] = {
     "magia_arcana": "Magia Arcana",
     "elune": "Elune",
     "chi": "Chi",
@@ -33,7 +33,11 @@ _CATEGORIA_ESCUELA_LABELS: dict[str, str] = {
     "naturaleza": "Naturaleza",
     "nigromancia": "Nigromancia",
     "sombras": "Sombras",
+    "magia_vil": "Magia Vil",
 }
+_CATEGORIA_ESCUELA_LABELS = CATEGORIA_ESCUELA_LABELS
+
+_EXACT_BOUNDARY_FILTER_COLUMNS = frozenset({"escuela"})
 
 # Reserved system collections that a CSV filename must never overwrite.
 RESERVED_COLLECTIONS = frozenset(
@@ -121,7 +125,7 @@ def _strip_accents(text: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
-def build_accent_insensitive_regex(term: str) -> str:
+def build_accent_insensitive_regex(term: str, *, word_boundary: bool = False) -> str:
     """Build a safe regex matching term regardless of Spanish accents/case."""
     normalized = _strip_accents(term.strip().lower())
     parts: list[str] = []
@@ -130,7 +134,10 @@ def build_accent_insensitive_regex(term: str) -> str:
             parts.append(_DIACRITIC_GROUPS[ch])
         else:
             parts.append(re.escape(ch))
-    return "".join(parts)
+    body = "".join(parts)
+    if word_boundary and body:
+        return rf"(?<![a-zA-ZáéíóúàèìòùäëïöüâêîôûñÑ0-9]){body}(?![a-zA-ZáéíóúàèìòùäëïöüâêîôûñÑ0-9])"
+    return body
 
 
 def derive_csv_collection_name(
@@ -270,7 +277,12 @@ class CsvCatalogStore:
 
         if collection_name == UNIFIED_SPELLS_COLLECTION:
             categoria = infer_categoria(doc_id, row=sample_row)
-            escuela_label = _CATEGORIA_ESCUELA_LABELS.get(categoria, categoria)
+            if categoria == "general":
+                logger.warning(
+                    f"CSV de hechizos '{filename}' cayó en categoría 'general'; revisa su clasificación o añade columna 'Escuela'.",
+                    doc_id=doc_id,
+                )
+            escuela_label = CATEGORIA_ESCUELA_LABELS.get(categoria, categoria)
             if "Escuela" not in columns:
                 columns = [*columns, "Escuela"]
             for row in rows:
@@ -415,6 +427,44 @@ class CsvCatalogStore:
             return sorted(items, key=lambda d: str(d.get("collection_name", "")))
         except PyMongoError as exc:
             logger.warning(f"No se pudo listar colecciones CSV en MongoDB: {exc}")
+            return []
+
+    async def list_distinct_values(
+        self,
+        collection_name: str,
+        field: str = "Escuela",
+    ) -> list[str]:
+        """Return sorted unique non-empty values for a field in a CSV collection."""
+        meta = await self.resolve_collection_metadata(collection_name)
+        if meta is None:
+            return []
+        resolved_name = str(meta["collection_name"])
+        columns: list[str] = list(meta.get("columns") or [])
+        col_lookup = {_strip_accents(c.lower()): c for c in columns}
+        target_field = col_lookup.get(_strip_accents((field or "").strip().lower()))
+        if not target_field:
+            return []
+        try:
+            col = self._db[resolved_name]
+            if hasattr(col, "distinct") and self._collection_supports_regex(col):
+                raw_values = await col.distinct(target_field)
+            else:
+                cursor = col.find({})
+                docs = await cursor.to_list(length=5000)
+                raw_values = [doc.get(target_field) for doc in docs if isinstance(doc, Mapping)]
+            unique: dict[str, str] = {}
+            for val in raw_values:
+                if val is None:
+                    continue
+                cleaned = str(val).strip()
+                if cleaned:
+                    key = _strip_accents(cleaned.lower())
+                    unique.setdefault(key, cleaned)
+            return sorted(unique.values(), key=lambda s: _strip_accents(s.lower()))
+        except PyMongoError as exc:
+            logger.warning(
+                f"No se pudieron listar valores distintos de '{target_field}' en '{resolved_name}': {exc}"
+            )
             return []
 
     async def resolve_collection_metadata(self, collection_hint: str) -> dict[str, Any] | None:
@@ -582,7 +632,8 @@ class CsvCatalogStore:
 
         allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
         for target_col, val in allowed_filters.items():
-            pattern = build_accent_insensitive_regex(val)
+            use_boundary = _strip_accents(target_col.lower()) in _EXACT_BOUNDARY_FILTER_COLUMNS
+            pattern = build_accent_insensitive_regex(val, word_boundary=use_boundary)
             clauses.append({target_col: {"$regex": pattern, "$options": "i"}})
 
         if search_text and search_text.strip():
@@ -608,7 +659,16 @@ class CsvCatalogStore:
     ) -> list[dict[str, Any]]:
         allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
         compiled_filters: list[tuple[str, re.Pattern[str]]] = [
-            (target_col, re.compile(build_accent_insensitive_regex(val), re.IGNORECASE))
+            (
+                target_col,
+                re.compile(
+                    build_accent_insensitive_regex(
+                        val,
+                        word_boundary=_strip_accents(target_col.lower()) in _EXACT_BOUNDARY_FILTER_COLUMNS,
+                    ),
+                    re.IGNORECASE,
+                ),
+            )
             for target_col, val in allowed_filters.items()
         ]
 

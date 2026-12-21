@@ -150,3 +150,45 @@ def test_updated_metadata_mappings_and_version_status_defaults() -> None:
     )
     assert v2_payload.version == "v2.0"
     assert v2_payload.status == "oficial"
+
+
+def test_magia_vil_and_no_chi_substring_collision(manual_dir: Path) -> None:
+    import csv
+    from dmai_agent.rag.chunkers import normalize_doc_id
+
+    # Exact doc mappings for Magia Vil
+    assert infer_tipo("hechizos_vil") == "hechizo"
+    assert infer_categoria("hechizos_vil") == "magia_vil"
+    assert infer_tipo("gu_a_oficial_para_usuarios_de_magia_vil_v1_0") == "clase"
+    assert infer_categoria("gu_a_oficial_para_usuarios_de_magia_vil_v1_0") == "magia_vil"
+
+    # Synthetic spell CSV must NEVER collide with "chi" inside "hechizos"
+    assert infer_categoria("hechizos_de_sangre") == "general"
+    assert infer_categoria("hechizos_de_cronomancia", row={"Nombre": "Acelerar", "Tipo": "Cronomancia"}) == "general"
+    assert infer_categoria("archivo_secreto") == "general"
+    assert infer_categoria("chispa_arcana") == "magia_arcana"
+
+    # All spell CSVs in docs/manual/ must classify as hechizo with expected school category
+    expected_spell_csv_categories = {
+        "arcane_spells": "magia_arcana",
+        "elemental_spells": "elemental",
+        "grimorio_de_hechizos_de_elune": "elune",
+        "hechizos_de_chi": "chi",
+        "hechizos_de_elune": "elune",
+        "hechizos_de_nigromancia": "nigromancia",
+        "hechizos_vil": "magia_vil",
+        "holy_light_spells": "luz_sagrada",
+        "nature_spells": "naturaleza",
+        "shadow_spells": "sombras",
+    }
+    for csv_path in sorted(manual_dir.glob("*.csv")):
+        doc_id = normalize_doc_id(csv_path.name)
+        if doc_id not in expected_spell_csv_categories:
+            continue
+        with csv_path.open(encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            sample_row = next(reader, None)
+        assert infer_tipo(doc_id, row=sample_row) == "hechizo", f"{csv_path.name} tipo mismatch"
+        assert (
+            infer_categoria(doc_id, row=sample_row) == expected_spell_csv_categories[doc_id]
+        ), f"{csv_path.name} categoria mismatch"

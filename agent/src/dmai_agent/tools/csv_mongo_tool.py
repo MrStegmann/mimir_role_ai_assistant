@@ -11,7 +11,11 @@ from typing import Any
 from loguru import logger
 
 from dmai_agent.concurrency.inference_gate import InferenceGate, timed_inference_slot
-from dmai_agent.graph.spell_formatter import is_analytical_or_rules_query
+from dmai_agent.graph.spell_formatter import (
+    extract_spell_list_limit,
+    is_analytical_or_rules_query,
+    is_spell_list_query,
+)
 from dmai_agent.llm.ollama_client import call_llm_generate, call_llm_generate_with_tools
 from dmai_agent.observability.query_log import build_harness_event
 from dmai_agent.persistence.csv_catalog_store import (
@@ -33,11 +37,11 @@ from dmai_agent.rag.schemas import SearchResult, build_chunk_id
 CSV_TOOL_PLANNER_SYSTEM_PROMPT = """Eres un asistente encargado de consultar datos exactos de las tablas CSV almacenadas en MongoDB (hechizos en la colección unificada `spells`, runas, habilidades, rasgos positivos/negativos, aptitudes heroicas, etc.).
 
 REGLAS IMPORTANTES:
-1. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos"), DEBES llamar a `query_csv_collection`.
-2. Todos los hechizos de todas las escuelas (Magia Arcana, Sombras, Elune, Chi, Elemental, Luz Sagrada, Naturaleza, Nigromancia) están en la colección unificada `spells` (con columna `Escuela`).
+1. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos" o "top 5 hechizos de magia vil"), DEBES llamar a `query_csv_collection`.
+2. Todos los hechizos registrados están en la colección unificada `spells` (con columna `Escuela`). Usa EXCLUSIVAMENTE los valores de `Escuela` (o `Tipo`) listados en el resumen de colecciones MongoDB que acompaña a la consulta; no inventes escuelas ni omitas el filtro `Escuela` cuando el jugador pida una escuela concreta.
 3. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de `spells` (o de una escuela concreta):
-   - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` en `search_text`).
-   - Deja `search_text` vacío/omitido, usa `filters` si se pide una escuela (ej. `{"Escuela": "Magia Arcana"}`) y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit: 10`.
+   - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` ni `"magia vil"` en `search_text`).
+   - Deja `search_text` vacío/omitido, usa `filters` con el valor EXACTO de `Escuela` del catálogo (ej. `{"Escuela": "Magia Arcana"}` o `{"Escuela": "Magia Vil"}`) y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit` acorde a la petición (por defecto 10).
 4. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`). Si una pregunta analítica o comparativa menciona un hechizo concreto por nombre dentro de una escuela (por ejemplo "¿qué distingue a Imposición de Manos en Luz Sagrada?"), busca ese nombre exacto con `search_text` en lugar de volcar 10 filas de toda la escuela.
 5. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre `spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
 
@@ -48,7 +52,7 @@ Si la consulta NO requiere consultar ninguna tabla CSV de MongoDB, devuelve exac
 {"tool_calls": []}
 Reglas:
 1. Usa `collection: "spells"` para cualquier consulta sobre hechizos, o el nombre exacto de otra colección disponible, o `"*"` para buscar en todas las colecciones CSV.
-2. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos), omite `search_text`, opcionalmente filtra por `{"Escuela": "Magia Arcana"}` y usa `sort_by` (ej. `"Tipo de hechizo,Maná"`) y `sort_order: "desc"`.
+2. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos o magia vil), omite `search_text`, filtra por `{"Escuela": "<valor exacto de Escuela listado>"}` y usa `sort_by` (ej. `"Tipo de hechizo,Maná"`) y `sort_order: "desc"`.
 3. Usa `search_text` solo con el nombre concreto a buscar (sin prefijos como `"Tipo:"`).
 4. No devuelvas texto fuera del JSON."""
 
@@ -58,7 +62,7 @@ _RANKING_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _LISTING_HINT_RE = re.compile(
-    r"\b(lista|listar|listado|muestra|muestrame|dame\s+los|cuales\s+son|todos\s+los)\b",
+    r"\b(lista|listar|listame|listarme|listado|muestra|muestrame|dame\s+los|cuales\s+son|todos\s+los)\b",
     re.IGNORECASE,
 )
 _COL_PREFIX_RE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ0-9_\s]{1,30}:\s*")
@@ -69,14 +73,217 @@ _SEARCH_STOPWORDS = frozenset(
         "hechizo", "hechizos", "spell", "spells", "runa", "runas", "habilidad",
         "habilidades", "rasgo", "rasgos", "poderoso", "poderosos", "poderosa",
         "poderosas", "fuerte", "fuertes", "mejor", "mejores", "listar", "lista",
+        "listame", "listarme", "listado",
         "dame", "muestra", "muestrame", "cuales", "son", "top", "arcano", "arcanos",
         "arcana", "arcanas", "sombra", "sombras", "naturaleza", "elemental",
         "elementales", "nigromancia", "elune", "chi", "luz", "sagrada",
+        "magia", "vil", "viles",
         "ocurre", "pasa", "sucede", "tiempo", "reutilizacion", "defensivo",
         "defensiva", "defensa", "emplea", "tirada", "falla", "fallo",
         "caracteristica", "distingue", "diferencia", "respecto", "convencional",
     }
 )
+
+# Canonical alias -> normalized Escuela label (only accepted if that Escuela exists in live MongoDB).
+_MAGIC_SCHOOL_ALIASES: dict[str, str] = {
+    "arcano": "magia arcana",
+    "arcanos": "magia arcana",
+    "arcana": "magia arcana",
+    "arcanas": "magia arcana",
+    "magia arcana": "magia arcana",
+    "vil": "magia vil",
+    "viles": "magia vil",
+    "magia vil": "magia vil",
+    "fuego vil": "magia vil",
+    "fel": "magia vil",
+    "sombra": "sombras",
+    "sombras": "sombras",
+    "magia de sombras": "sombras",
+    "magia de sombra": "sombras",
+    "elune": "elune",
+    "fe elune": "elune",
+    "fe (elune)": "elune",
+    "chi": "chi",
+    "elemental": "elemental",
+    "elementales": "elemental",
+    "magia elemental": "elemental",
+    "luz": "luz sagrada",
+    "luz sagrada": "luz sagrada",
+    "fe luz": "luz sagrada",
+    "fe (luz)": "luz sagrada",
+    "naturaleza": "naturaleza",
+    "magia de naturaleza": "naturaleza",
+    "nigromancia": "nigromancia",
+    "nigromantico": "nigromancia",
+    "nigromantica": "nigromancia",
+    "nigromanticos": "nigromancia",
+    "nigromanticas": "nigromancia",
+}
+
+# Functional descriptors/tiers/mechanics that after "hechizos de ..." are NOT magic school names.
+_NON_SCHOOL_DESCRIPTORS = frozenset(
+    {
+        "ataque", "area", "dano", "curacion", "sanacion", "defensa", "defensivo",
+        "defensivos", "defensiva", "defensivas", "ofensivo", "ofensivos", "ofensiva",
+        "ofensivas", "utilidad", "apoyo", "soporte", "control", "movilidad",
+        "combate", "escudo", "escudos", "fuego", "hielo", "rayo", "viento",
+        "tierra", "agua", "veneno", "sangrado", "curar", "proteccion",
+        "nivel", "niveles", "rango", "rangos", "truco", "trucos", "rapido",
+        "rapidos", "basico", "basicos", "potente", "potentes", "cataclismo",
+        "coste", "mana", "espiritu", "cordura", "poder", "accion", "acciones",
+        "turno", "turnos", "ejemplo", "ejemplos", "manual", "catalogo", "tabla",
+        "lista", "tipo", "tipos", "clase", "clases", "todos", "todas", "todo",
+        "mas", "menos", "mejor", "mejores", "poderoso", "poderosos", "mayor",
+        "rango", "hechizo", "hechizos", "un", "una", "este", "esta", "eso",
+        "esa", "mi", "tu", "su", "este", "ese", "esa", "algun", "alguna",
+        "invocacion", "invocaciones", "canalizable", "canalizables", "instantaneo",
+    }
+)
+
+_MAGIC_TYPE_PHRASE_RE = re.compile(
+    r"\bmagia\s+(?:de\s+(?:la\s+|los\s+|las\s+)?|del\s+)?([a-z0-9]+(?:\s+[a-z0-9]+)?)",
+    re.IGNORECASE,
+)
+_SPELLS_DE_PHRASE_RE = re.compile(
+    r"\b(?:hechizos?|conjuros?|sortilegios?|spells?)\s+de\s+(?:la\s+|los\s+|las\s+|el\s+|lo\s+)?([a-z0-9]+(?:\s+[a-z0-9]+)?)",
+    re.IGNORECASE,
+)
+_SPELLS_ADJ_RE = re.compile(
+    r"\b(?:hechizos?|conjuros?|sortilegios?|spells?)\s+([a-z0-9]+)\b",
+    re.IGNORECASE,
+)
+_TRAILING_CLAUSE_STOPWORDS = frozenset(
+    {
+        "mas", "menos", "del", "de", "la", "el", "los", "las", "y", "o", "en",
+        "con", "por", "para", "que", "cual", "cuales", "como", "top", "nivel",
+        "poderoso", "poderosos", "poderosa", "poderosas", "fuerte", "fuertes",
+        "mejor", "mejores", "existe", "existen", "hay", "tiene", "tienen",
+        "son", "es", "se", "un", "una",
+    }
+)
+
+
+def _norm_school_token(value: str) -> str:
+    return re.sub(r"\s+", " ", _strip_accents(value.strip().lower())).strip()
+
+
+def _trim_phrase_trailing_noise(phrase: str) -> str:
+    words = phrase.split()
+    while words and words[-1] in _TRAILING_CLAUSE_STOPWORDS:
+        words.pop()
+    return " ".join(words).strip()
+
+
+def _match_school_against_registered(
+    candidate: str,
+    registered_schools: list[str],
+    registered_types: list[str] | None = None,
+) -> tuple[str, str] | None:
+    """Match a normalized school/type candidate against live registered values.
+
+    Returns ("Escuela", exact_label) or ("Tipo", exact_label), or None if not registered.
+    """
+    norm_cand = _norm_school_token(candidate)
+    if not norm_cand:
+        return None
+
+    school_lookup = {_norm_school_token(s): s for s in registered_schools if s and s.strip()}
+    if norm_cand in school_lookup:
+        return ("Escuela", school_lookup[norm_cand])
+
+    canonical = _MAGIC_SCHOOL_ALIASES.get(norm_cand)
+    if canonical and canonical in school_lookup:
+        return ("Escuela", school_lookup[canonical])
+
+    if registered_types:
+        type_lookup = {_norm_school_token(t): t for t in registered_types if t and t.strip()}
+        if norm_cand in type_lookup:
+            return ("Tipo", type_lookup[norm_cand])
+
+    return None
+
+
+def resolve_requested_magic_school(
+    query: str,
+    registered_schools: list[str],
+    registered_types: list[str] | None = None,
+) -> tuple[str | None, dict[str, str] | None]:
+    """Deterministically detect if a query asks for a specific magic school and validate it.
+
+    Returns:
+      - ("registered", {"Escuela": "<exact>"}) if a registered school/type matches.
+      - ("unregistered", None) if the query explicitly asks for a magic type not in MongoDB.
+      - (None, None) if the query does not specify a magic school.
+    """
+    norm_q = _norm_school_token(query or "")
+    if not norm_q:
+        return None, None
+
+    # 1. Explicit "magia <X>" phrases (highest precision: almost always a magic category).
+    for match in _MAGIC_TYPE_PHRASE_RE.finditer(norm_q):
+        raw_phrase = _trim_phrase_trailing_noise(match.group(1))
+        if not raw_phrase:
+            continue
+        first_word = raw_phrase.split()[0]
+        if first_word in _NON_SCHOOL_DESCRIPTORS and len(raw_phrase.split()) == 1:
+            continue
+        # Try full phrase ("magia vil" or "vil"), then single word
+        for cand in (f"magia {raw_phrase}", raw_phrase, first_word):
+            matched = _match_school_against_registered(cand, registered_schools, registered_types)
+            if matched:
+                field, label = matched
+                return "registered", {field: label}
+        return "unregistered", None
+
+    # 2. Explicit "hechizos de <X>" phrases (must skip functional descriptors like "ataque", "escudo").
+    for match in _SPELLS_DE_PHRASE_RE.finditer(norm_q):
+        raw_phrase = _trim_phrase_trailing_noise(match.group(1))
+        if not raw_phrase:
+            continue
+        first_word = raw_phrase.split()[0]
+        if first_word == "magia":
+            # Already handled by rule 1
+            continue
+        if first_word in _NON_SCHOOL_DESCRIPTORS:
+            continue
+        if first_word.isdigit():
+            continue
+        for cand in (raw_phrase, first_word):
+            matched = _match_school_against_registered(cand, registered_schools, registered_types)
+            if matched:
+                field, label = matched
+                return "registered", {field: label}
+        # Only treat as unregistered when it looks like a school name (not a verb/clause)
+        if re.match(r"^[a-z]+$", first_word) and len(first_word) >= 3:
+            return "unregistered", None
+
+    # 3. Known school adjectives immediately after "hechizos <adj>" (e.g., "hechizos viles", "hechizos arcanos").
+    for match in _SPELLS_ADJ_RE.finditer(norm_q):
+        adj = match.group(1)
+        if adj in _NON_SCHOOL_DESCRIPTORS:
+            continue
+        if adj in _MAGIC_SCHOOL_ALIASES:
+            matched = _match_school_against_registered(adj, registered_schools, registered_types)
+            if matched:
+                field, label = matched
+                return "registered", {field: label}
+            return "unregistered", None
+
+    # 4. Standalone school alias/name anywhere in a spell query (e.g. "top 5 hechizos ... chi").
+    if re.search(r"\b(hechizos?|conjuros?|sortilegios?|spells?)\b", norm_q):
+        for school in registered_schools:
+            s_norm = _norm_school_token(school)
+            if s_norm and re.search(rf"\b{re.escape(s_norm)}\b", norm_q):
+                return "registered", {"Escuela": school}
+        for alias in sorted(_MAGIC_SCHOOL_ALIASES.keys(), key=len, reverse=True):
+            if re.search(rf"\b{re.escape(alias)}\b", norm_q):
+                matched = _match_school_against_registered(alias, registered_schools, registered_types)
+                if matched:
+                    field, label = matched
+                    return "registered", {field: label}
+                return "unregistered", None
+
+    return None, None
 
 
 def _extract_primary_entry_name(row: dict[str, Any]) -> str:
@@ -435,6 +642,35 @@ class MongoCsvTool:
                     logger.bind(**evt).warning("MongoCsvTool rejected unknown/disallowed filter columns")
                 filters = allowed_filters or None
 
+            if filters and str(meta.get("collection_name") or "") == UNIFIED_SPELLS_COLLECTION:
+                escuela_key = next((k for k in filters if _strip_accents(k.lower()) == "escuela"), None)
+                if escuela_key is not None:
+                    registered_schools, registered_types = await self._get_registered_spell_values()
+                    matched_school = _match_school_against_registered(
+                        filters[escuela_key],
+                        registered_schools,
+                        registered_types,
+                    )
+                    if matched_school is None and (registered_schools or registered_types):
+                        return (
+                            json.dumps(
+                                {
+                                    "error": "unregistered_magic_type",
+                                    "tool_call_id": resolved_call_id,
+                                    "tool_name": tool_name,
+                                    "details": f"La escuela de magia '{filters[escuela_key]}' no está registrada.",
+                                    "registered_schools": registered_schools,
+                                    "rows": [],
+                                },
+                                ensure_ascii=False,
+                            ),
+                            [],
+                        )
+                    if matched_school is not None:
+                        target_field, exact_label = matched_school
+                        filters.pop(escuela_key, None)
+                        filters[target_field] = exact_label
+
             meta, rows = await self.store.query_collection(
                 collection,
                 search_text=search_text,
@@ -477,7 +713,7 @@ class MongoCsvTool:
         )
 
     async def build_catalog_summary_text(self) -> str:
-        """Build a concise summary of available MongoDB CSV collections for the LLM tool prompt."""
+        """Build a concise summary of available MongoDB CSV collections (and live spell schools)."""
         collections = await self.store.list_collections()
         if not collections:
             return ""
@@ -486,28 +722,80 @@ class MongoCsvTool:
             cname = c.get("collection_name", "")
             cols = ", ".join(c.get("columns") or [])
             count = c.get("row_count", 0)
-            lines.append(f"- {cname} ({count} filas) | Columnas: {cols}")
+            line = f"- {cname} ({count} filas) | Columnas: {cols}"
+            if cname == UNIFIED_SPELLS_COLLECTION:
+                schools, types = await self._get_registered_spell_values()
+                extras: list[str] = []
+                if schools:
+                    extras.append(f"Escuelas registradas: {', '.join(schools)}")
+                if types:
+                    extras.append(f"Tipos registrados: {', '.join(types)}")
+                if extras:
+                    line = f"{line} | {' | '.join(extras)}"
+            lines.append(line)
         return "\n".join(lines)
 
-    async def resolve_query_with_llm(
+    async def _get_registered_spell_values(self) -> tuple[list[str], list[str]]:
+        if not hasattr(self.store, "list_distinct_values"):
+            return [], []
+        schools = await self.store.list_distinct_values(UNIFIED_SPELLS_COLLECTION, "Escuela")
+        types = await self.store.list_distinct_values(UNIFIED_SPELLS_COLLECTION, "Tipo")
+        return schools, types
+
+    @staticmethod
+    def _sanitize_log_arguments(arguments: Any) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            return {}
+        safe: dict[str, Any] = {}
+        for key in ("collection", "search_text", "filters", "sort_by", "sort_order", "limit"):
+            if key in arguments and arguments[key] is not None:
+                val = arguments[key]
+                if isinstance(val, dict):
+                    safe[key] = {str(k)[:40]: str(v)[:80] for k, v in list(val.items())[:5]}
+                elif isinstance(val, str):
+                    safe[key] = val[:120]
+                else:
+                    safe[key] = val
+        return safe
+
+    async def resolve_query_with_status(
         self,
         llm_client: Any,
         query: str,
         *,
         inference_gate: InferenceGate | None = None,
         timeout_seconds: float = 15.0,
-    ) -> list[SearchResult]:
-        """Let the LLM decide whether to invoke the MongoDB CSV tool and return verified SearchResults."""
+    ) -> tuple[list[SearchResult], str | None]:
+        """Resolve a CSV query with LLM planning and fail-closed unregistered magic type detection.
+
+        Returns (evidence_items, status) where status is None or 'unregistered_magic_type'.
+        """
         cleaned_query = (query or "").strip()
         if not cleaned_query:
-            return []
+            return [], None
 
         catalog_text = await self.build_catalog_summary_text()
         if not catalog_text:
-            return []
+            return [], None
+
+        registered_schools, registered_types = await self._get_registered_spell_values()
+        if registered_schools or registered_types:
+            req_status, _ = resolve_requested_magic_school(
+                cleaned_query,
+                registered_schools,
+                registered_types,
+            )
+            if req_status == "unregistered":
+                logger.bind(
+                    event="tool_execution",
+                    tool_name="resolve_magic_school",
+                    reason="unregistered_magic_type",
+                ).info("Requested magic type is not registered in MongoDB spells catalog")
+                return [], "unregistered_magic_type"
 
         collected_evidence: list[SearchResult] = []
         seen_ids: set[str] = set()
+        fallback_used = False
 
         async def _tool_executor(
             name: str,
@@ -526,6 +814,8 @@ class MongoCsvTool:
                 event="tool_execution",
                 tool_name=name,
                 tool_call_id=resolved_id,
+                arguments=self._sanitize_log_arguments(arguments),
+                fallback_used=fallback_used,
                 rows_returned=len(items),
             ).info("MongoCsvTool executed")
             for item in items:
@@ -561,7 +851,7 @@ class MongoCsvTool:
 
                 await asyncio.wait_for(_run_native(), timeout=timeout_seconds)
                 if collected_evidence:
-                    return collected_evidence
+                    return collected_evidence, None
                 logger.info("Tool calling nativo no devolvió evidencia; intentando fallback JSON.")
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
@@ -589,19 +879,56 @@ class MongoCsvTool:
             logger.warning(f"No se pudo planificar consulta CSV en MongoDB: {exc}")
 
         if not collected_evidence:
-            fallback_results = await self._deterministic_spell_fallback(cleaned_query)
+            fallback_used = True
+            fallback_results, fb_status = await self._deterministic_spell_fallback_with_status(
+                cleaned_query
+            )
+            if fb_status == "unregistered_magic_type":
+                logger.bind(
+                    event="tool_execution",
+                    tool_name="deterministic_spell_fallback",
+                    fallback_used=True,
+                    reason="unregistered_magic_type",
+                    rows_returned=0,
+                ).info("MongoCsvTool executed")
+                return [], "unregistered_magic_type"
             for item in fallback_results:
                 if item.chunk_id not in seen_ids:
                     seen_ids.add(item.chunk_id)
                     collected_evidence.append(item)
 
-        return collected_evidence
+        return collected_evidence, None
+
+    async def resolve_query_with_llm(
+        self,
+        llm_client: Any,
+        query: str,
+        *,
+        inference_gate: InferenceGate | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> list[SearchResult]:
+        """Let the LLM decide whether to invoke the MongoDB CSV tool and return verified SearchResults."""
+        items, _ = await self.resolve_query_with_status(
+            llm_client,
+            query,
+            inference_gate=inference_gate,
+            timeout_seconds=timeout_seconds,
+        )
+        return items
 
     async def _deterministic_spell_fallback(self, query: str) -> list[SearchResult]:
         """Direct MongoDB 'spells' lookup when LLM tool calling and JSON fallback yield no evidence."""
+        items, _ = await self._deterministic_spell_fallback_with_status(query)
+        return items
+
+    async def _deterministic_spell_fallback_with_status(
+        self,
+        query: str,
+    ) -> tuple[list[SearchResult], str | None]:
+        """Direct MongoDB 'spells' lookup returning (results, status) with fail-closed school check."""
         spells_meta = await self.store.resolve_collection_metadata(UNIFIED_SPELLS_COLLECTION)
         if spells_meta is None:
-            return []
+            return [], None
 
         norm_q = _strip_accents(query.lower())
         columns = list(spells_meta.get("columns") or [])
@@ -612,26 +939,22 @@ class MongoCsvTool:
             )
         )
 
-        if has_spell_word and (_LISTING_HINT_RE.search(norm_q) or _RANKING_HINT_RE.search(norm_q)):
-            school_map = {
-                "arcano": "Magia Arcana",
-                "arcanos": "Magia Arcana",
-                "sombra": "Sombras",
-                "sombras": "Sombras",
-                "elune": "Elune",
-                "chi": "Chi",
-                "elemental": "Elemental",
-                "elementales": "Elemental",
-                "luz": "Luz Sagrada",
-                "sagrada": "Luz Sagrada",
-                "naturaleza": "Naturaleza",
-                "nigromancia": "Nigromancia",
-            }
-            school_filter: dict[str, str] | None = None
-            for kw, label in school_map.items():
-                if re.search(rf"\b{kw}\b", norm_q):
-                    school_filter = {"Escuela": label}
-                    break
+        if has_spell_word and (
+            _LISTING_HINT_RE.search(norm_q)
+            or _RANKING_HINT_RE.search(norm_q)
+            or is_spell_list_query(query)
+        ):
+            registered_schools, registered_types = await self._get_registered_spell_values()
+            school_status, school_filter = resolve_requested_magic_school(
+                query,
+                registered_schools,
+                registered_types,
+            )
+            if school_status == "unregistered":
+                return [], "unregistered_magic_type"
+
+            requested_limit = extract_spell_list_limit(query) or self.max_rows_per_query
+            limit = max(1, min(requested_limit, self.max_rows_per_query))
             power_cols = pick_power_sort_columns(columns)
             sort_by = ",".join(power_cols[:2]) if power_cols else None
             _, rows = await self.store.query_collection(
@@ -639,14 +962,14 @@ class MongoCsvTool:
                 filters=school_filter,
                 sort_by=sort_by,
                 sort_order="desc",
-                limit=self.max_rows_per_query,
+                limit=limit,
             )
-            return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.55) for r in rows]
+            return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.55) for r in rows], None
 
         # Entity name lookup against 'Nombre' column only (avoids false positives on rules questions)
         name_col = next((c for c in columns if c.lower() == "nombre"), None)
         if not name_col:
-            return []
+            return [], None
 
         question_noise = {
             "cuanto", "cuanta", "cuesta", "coste", "mana", "espiritu", "cordura",
@@ -677,12 +1000,12 @@ class MongoCsvTool:
                     limit=5,
                 )
                 if exact_rows:
-                    return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.85) for r in exact_rows]
+                    return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.85) for r in exact_rows], None
 
         # Token-level fallback on 'Nombre' only when the query expresses explicit spell lookup intent
         # and is not an analytical, comparative, or general mechanics question.
         if not has_spell_word or is_analytical_or_rules_query(query):
-            return []
+            return [], None
 
         distinctive = [
             tok for tok in trimmed
@@ -695,9 +1018,9 @@ class MongoCsvTool:
                 limit=5,
             )
             if tok_rows:
-                return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.6) for r in tok_rows]
+                return [build_csv_row_search_result(meta=spells_meta, row=r, score=0.6) for r in tok_rows], None
 
-        return []
+        return [], None
 
     @staticmethod
     def _parse_json_tool_calls(raw_output: str) -> list[dict[str, Any]]:

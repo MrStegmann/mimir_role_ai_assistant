@@ -513,3 +513,150 @@ async def test_deterministic_spell_fallback_still_allows_spell_intent_token_look
     results = await tool._deterministic_spell_fallback("¿Qué hechizo de escudo existe?")
     assert len(results) == 1
     assert "Escudo de Tierra" in results[0].text
+
+
+@pytest.mark.asyncio
+async def test_magia_vil_import_distinct_values_and_catalog_summary(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="hechizos_vil.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Maná,Efecto\n"
+            "Descarga Vil,Vil,Básico,Ofensiva,4,1d8 Vil\n"
+            "Lluvia de Fuego Vil,Vil,Cataclismo,Ofensiva,12,3d8 Vil\n"
+            "Maldición de Agonía,Vil,Potente,Ofensiva,7,2d6 DoT\n"
+        ),
+    )
+    await store.import_csv_text(
+        filename="hechizos_de_chi.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Onda de Chi,Chi,Básico,Ofensiva,3,1d6 Chi\n"
+        ),
+    )
+
+    schools = await store.list_distinct_values("spells", "Escuela")
+    assert schools == ["Chi", "Magia Vil"]
+
+    types = await store.list_distinct_values("spells", "Tipo")
+    assert types == ["Chi", "Vil"]
+
+    # Boundary match: "Chi" only returns Chi, never Magia Vil
+    _, chi_rows = await store.query_collection("spells", filters={"Escuela": "Chi"})
+    assert [r["Nombre"] for r in chi_rows] == ["Onda de Chi"]
+
+    # Boundary match: "Magia Vil" only returns Vil rows
+    _, vil_rows = await store.query_collection("spells", filters={"Escuela": "Magia Vil"})
+    assert len(vil_rows) == 3
+    assert all(r["Escuela"] == "Magia Vil" for r in vil_rows)
+
+    tool = MongoCsvTool(store=store)
+    summary = await tool.build_catalog_summary_text()
+    assert "Escuelas registradas: Chi, Magia Vil" in summary
+    assert "Tipos registrados: Chi, Vil" in summary
+
+
+@pytest.mark.asyncio
+async def test_resolve_query_magia_vil_top_list_and_unregistered_magic_type(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="hechizos_vil.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Maná,Efecto\n"
+            "Fuego Vil Menor,Vil,Truco,Ofensiva,0,1d4\n"
+            "Descarga Vil,Vil,Básico,Ofensiva,4,1d8\n"
+            "Maldición de Agonía,Vil,Potente,Ofensiva,7,2d6\n"
+            "Caos Vil,Vil,Potente,Ofensiva,9,2d8\n"
+            "Lluvia de Fuego Vil,Vil,Cataclismo,Ofensiva,12,3d8\n"
+            "Apocalipsis Vil,Vil,Cataclismo,Ofensiva,15,4d8\n"
+        ),
+    )
+    await store.import_csv_text(
+        filename="hechizos_de_chi.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Palma del Tigre,Chi,Cataclismo,Ofensiva,20,5d8\n"
+        ),
+    )
+
+    class EmptyToolLLM:
+        supports_tools = False
+
+        async def generate(self, system_prompt: str, user_prompt: str, **kwargs: Any) -> str:
+            return '{"tool_calls": []}'
+
+    tool = MongoCsvTool(store=store)
+    items, status = await tool.resolve_query_with_status(
+        EmptyToolLLM(),
+        "Listame el top 5 de hechizos de magia vil más poderosos",
+    )
+    assert status is None
+    assert len(items) == 5
+    assert all("Escuela: Magia Vil" in item.text for item in items)
+    assert "Apocalipsis Vil" in items[0].text
+    assert "Lluvia de Fuego Vil" in items[1].text
+
+    # Unregistered magic types fail closed instead of returning Chi/Vil spells
+    for unknown_q in (
+        "Listame hechizos de magia de sangre",
+        "¿Cuáles son los mejores hechizos de cronomancia?",
+        "Listame los hechizos arcanos más poderosos",
+    ):
+        u_items, u_status = await tool.resolve_query_with_status(EmptyToolLLM(), unknown_q)
+        assert u_items == [], f"Expected empty items for {unknown_q}"
+        assert u_status == "unregistered_magic_type", f"Expected unregistered status for {unknown_q}"
+
+    # Direct execute() with an unregistered Escuela filter also fails closed
+    err_json, err_evidence = await tool.execute(
+        "query_csv_collection",
+        {"collection": "spells", "filters": {"Escuela": "Cronomancia"}},
+    )
+    err_data = json.loads(err_json)
+    assert err_data["error"] == "unregistered_magic_type"
+    assert err_evidence == []
+
+
+@pytest.mark.asyncio
+async def test_rules_rag_subgraph_returns_deterministic_unregistered_magic_type_message(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="hechizos_de_chi.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Onda de Chi,Chi,Básico,Ofensiva,3,1d6 Chi\n"
+        ),
+    )
+    csv_tool = MongoCsvTool(store=store)
+    empty_qdrant_retriever = FakeHybridRetriever(results=[])
+
+    def scripted_responder(system_prompt: str, user_prompt: str) -> str:
+        if "reescritor de consultas" in system_prompt.lower():
+            return json.dumps({"queries": ["hechizos de magia vil"]})
+        raise AssertionError(f"LLM should not be invoked for unregistered magic type: {system_prompt[:60]}")
+
+    llm = ScriptedLLMClient(scripted_responder)
+    subgraph = build_rules_rag_subgraph(
+        llm_client=llm,
+        retriever=empty_qdrant_retriever,
+        csv_tool=csv_tool,
+        score_threshold=0.48,
+    )
+
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:99999",
+            "query": "Listame el top 5 de hechizos de magia vil más poderosos",
+            "history": [],
+        }
+    )
+
+    assert result["decision"] == "no_data_cutoff"
+    assert result["response"] == "Ese tipo de magia no está registrada."
+    assert result["llm_invoked"] is False
+    assert result["sources"] == []

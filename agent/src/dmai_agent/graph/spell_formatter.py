@@ -11,7 +11,12 @@ from dmai_agent.rag.schemas import SearchResult
 _MISSING = "No especificado en el manual"
 
 _SPELL_LIST_HINT_RE = re.compile(
-    r"\b(lista|listar|listado|cuales\s+son|todos\s+los|mejores|poderos\w*|compar\w*|filtr\w*)\b",
+    r"\b(lista|listar|listame|listarme|listado|top\s+\d+|cuales\s+son|todos\s+los|mejores|poderos\w*|compar\w*|filtr\w*)\b",
+    re.IGNORECASE,
+)
+
+_SPELL_TOP_N_RE = re.compile(
+    r"\b(?:top|primeros|mejores|los)\s+(\d{1,2})\b",
     re.IGNORECASE,
 )
 
@@ -158,23 +163,40 @@ def format_spell_list(docs: Sequence[SearchResult]) -> str:
     """Format multiple spells into a deterministic summary table with an offer for details."""
     lines = [
         "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
-        "| Hechizo | Tipo | Categoría | Coste | Utilidad |",
-        "| --- | --- | --- | --- | --- |",
+        "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for doc in docs:
         fields = parse_csv_result_fields(doc)
         nombre = _escape_md_cell(fields.get("Nombre") or fields.get("Hechizo"))
+        escuela = _escape_md_cell(fields.get("Escuela"))
         tipo = _escape_md_cell(fields.get("Tipo"))
         categoria = _escape_md_cell(fields.get("Tipo de hechizo") or fields.get("Categoría"))
         cost_label, cost_value = _detect_cost(fields)
         coste = _escape_md_cell(f"{cost_value} ({cost_label})" if cost_value != _MISSING else _MISSING)
         utilidad = _escape_md_cell(fields.get("Utilidad"))
-        lines.append(f"| {nombre} | {tipo} | {categoria} | {coste} | {utilidad} |")
+        lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} | {utilidad} |")
 
     lines.append(
         "\nSi quieres ver la ficha completa con reglas, duración y enfriamiento de alguno en concreto, dime su nombre y te la muestro."
     )
     return "\n".join(lines)
+
+
+def extract_spell_list_limit(query: str, *, max_limit: int = 15) -> int | None:
+    """Extract an explicit numeric limit such as 'top 5' or 'los 10 mejores' from a query."""
+    if not query:
+        return None
+    match = _SPELL_TOP_N_RE.search(_strip_accents(query))
+    if not match:
+        return None
+    try:
+        value = int(match.group(1))
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return min(value, max(1, int(max_limit)))
 
 
 def is_spell_list_query(query: str) -> bool:
@@ -227,6 +249,7 @@ def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str |
 
 
 __all__ = [
+    "extract_spell_list_limit",
     "format_single_spell",
     "format_spell_list",
     "has_spell_intent",

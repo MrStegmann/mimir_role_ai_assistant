@@ -21,6 +21,7 @@ from dmai_agent.graph.rules_rag.messages import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     OUT_OF_DOMAIN_MESSAGE,
     TEMPORARY_UNAVAILABLE_MESSAGE,
+    UNREGISTERED_MAGIC_TYPE_MESSAGE,
 )
 from dmai_agent.graph.rules_rag.prompts import (
     FIDELITY_SYSTEM_PROMPT,
@@ -44,6 +45,7 @@ from dmai_agent.graph.rules_rag.schemas import (
     RulesRAGResult,
 )
 from dmai_agent.graph.spell_formatter import (
+    extract_spell_list_limit,
     is_analytical_or_rules_query,
     is_spell_list_query,
     try_format_spell_response,
@@ -268,15 +270,36 @@ class RulesRAGSubgraph:
         if self.csv_tool is not None:
             raw_user_query = str(state.get("query", "")).strip()
             csv_query = raw_user_query or (queries[0] if queries else "").strip()
-            csv_items = await self.csv_tool.resolve_query_with_llm(
-                self.llm_client,
-                csv_query,
-                inference_gate=self.inference_gate,
-                timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
-            )
+            if hasattr(self.csv_tool, "resolve_query_with_status"):
+                csv_items, csv_status = await self.csv_tool.resolve_query_with_status(
+                    self.llm_client,
+                    csv_query,
+                    inference_gate=self.inference_gate,
+                    timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
+                )
+            else:
+                csv_items = await self.csv_tool.resolve_query_with_llm(
+                    self.llm_client,
+                    csv_query,
+                    inference_gate=self.inference_gate,
+                    timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
+                )
+                csv_status = None
+            if csv_status == "unregistered_magic_type":
+                return {
+                    "retrieved_per_query": per_query,
+                    "evidence": None,
+                    "max_score": None,
+                    "unregistered_magic_type": True,
+                    "decision": "no_data_cutoff",
+                    "response": UNREGISTERED_MAGIC_TYPE_MESSAGE,
+                    "llm_invoked": False,
+                    "sources": [],
+                }
             if csv_items:
                 analytical_query = is_analytical_or_rules_query(csv_query)
                 list_query = is_spell_list_query(csv_query)
+                requested_limit = extract_spell_list_limit(csv_query) if list_query else None
                 is_single_spell_csv = (
                     len(csv_items) == 1
                     and getattr(csv_items[0].payload, "tipo", None) == "hechizo"
@@ -290,9 +313,14 @@ class RulesRAGSubgraph:
                 else:
                     existing_ids = {item.chunk_id for item in csv_items}
                     qdrant_tail = [item for item in bundle.items if item.chunk_id not in existing_ids]
-                    if list_query and not analytical_query and len(csv_items) >= self.total_k:
-                        merged_cap = self.total_k
-                        candidate_items = list(csv_items)
+                    if list_query and not analytical_query:
+                        effective_cap = max(self.total_k, min(requested_limit or self.total_k, 15))
+                        if len(csv_items) >= effective_cap or (requested_limit and len(csv_items) <= effective_cap):
+                            merged_cap = effective_cap
+                            candidate_items = list(csv_items)
+                        else:
+                            candidate_items = list(csv_items) + qdrant_tail
+                            merged_cap = effective_cap
                     else:
                         candidate_items = list(csv_items) + qdrant_tail
                         merged_cap = self.total_k
@@ -328,6 +356,14 @@ class RulesRAGSubgraph:
         }
 
     async def _node_evidence_gate(self, state: RulesRAGState) -> dict[str, Any]:
+        if state.get("unregistered_magic_type"):
+            return {
+                "has_sufficient_evidence": False,
+                "decision": "no_data_cutoff",
+                "response": UNREGISTERED_MAGIC_TYPE_MESSAGE,
+                "llm_invoked": False,
+                "sources": [],
+            }
         if state.get("decision") == "out_of_domain_cutoff":
             return {
                 "has_sufficient_evidence": False,

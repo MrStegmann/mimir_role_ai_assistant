@@ -20,6 +20,7 @@ DOC_TIPO_MAP: dict[str, TipoContenido] = {
     "hechizos_de_elune": "hechizo",
     "grimorio_de_hechizos_de_elune": "hechizo",
     "hechizos_de_chi": "hechizo",
+    "hechizos_vil": "hechizo",
     "holy_light_spells": "hechizo",
     "nature_spells": "hechizo",
     "shadow_spells": "hechizo",
@@ -44,6 +45,7 @@ DOC_TIPO_MAP: dict[str, TipoContenido] = {
     "gu_a_oficial_para_usuarios_de_sombras_v1_0": "clase",
     "gu_a_para_usuarios_de_chi_v1_0": "clase",
     "gu_a_para_usuarios_elementalistas_v1_0": "clase",
+    "gu_a_oficial_para_usuarios_de_magia_vil_v1_0": "clase",
     "gu_a_oficial_de_atributos_y_talentos_v1_0": "regla",
     "gu_a_oficial_de_caracter_sticas_especiales_de_raza_v1_0": "regla",
     "gu_a_oficial_de_combate_v1_0": "regla",
@@ -76,6 +78,8 @@ DOC_CATEGORIA_MAP: dict[str, CategoriaDominio] = {
     "gu_a_para_usuarios_de_chi_v1_0": "chi",
     "elemental_spells": "elemental",
     "gu_a_para_usuarios_elementalistas_v1_0": "elemental",
+    "hechizos_vil": "magia_vil",
+    "gu_a_oficial_para_usuarios_de_magia_vil_v1_0": "magia_vil",
     "constitution_skills": "habilidades",
     "dex_skills": "habilidades",
     "strength_skills": "habilidades",
@@ -143,41 +147,61 @@ def infer_tipo(doc_id: str, section_path: str = "", row: Mapping[str, str] | Non
     return "regla"
 
 
+def _match_keyword_tokens(text: str, keywords: tuple[str, ...]) -> bool:
+    """Match keywords on word/token boundaries (treating '_' as a boundary)."""
+    normalized = re.sub(r"[_]+", " ", _strip_accents(text))
+    for kw in keywords:
+        kw_norm = re.sub(r"[_]+", " ", _strip_accents(kw)).strip()
+        if not kw_norm:
+            continue
+        pattern = r"(?<![a-z0-9])" + re.escape(kw_norm) + r"(?![a-z0-9])"
+        if re.search(pattern, normalized):
+            return True
+    return False
+
+
 def infer_categoria(doc_id: str, section_path: str = "", row: Mapping[str, str] | None = None) -> CategoriaDominio:
     """Deterministically assign CategoriaDominio from controlled vocabulary with 'general' fallback."""
     if doc_id in DOC_CATEGORIA_MAP:
         return DOC_CATEGORIA_MAP[doc_id]
 
-    probe = _strip_accents(f"{doc_id} {section_path}")
+    primary_probe = _strip_accents(f"{doc_id} {section_path}")
+    row_probe = ""
     if row:
-        probe += " " + _strip_accents(" ".join(str(v) for v in row.values() if v))
+        row_probe = _strip_accents(" ".join(str(v) for v in row.values() if v))
 
     keyword_rules: tuple[tuple[tuple[str, ...], CategoriaDominio], ...] = (
-        (("arcano", "arcane", "kirin tor"), "magia_arcana"),
+        (("magia vil", "magia_vil", "fuego vil", "vil", "fel", "brujo"), "magia_vil"),
+        (("arcano", "arcana", "arcane", "kirin tor"), "magia_arcana"),
         (("luz_sagrada", "luz sagrada"), "luz_sagrada"),
         (("elune", "lunar", "estelar"), "elune"),
-        (("nigromancia", "necrot", "plaga"), "nigromancia"),
-        (("sombra", "shadow", "vacio"), "sombras"),
+        (("nigromancia", "necrot", "necrotico", "necrotica", "plaga"), "nigromancia"),
+        (("sombra", "sombras", "shadow", "vacio"), "sombras"),
         (("chi", "monje"), "chi"),
         (("elemental", "chaman"), "elemental"),
         (("naturaleza", "druida"), "naturaleza"),
-        (("heroic", "heroica"), "aptitudes_heroicas"),
-        (("rasgo",), "rasgos"),
-        (("profesion", "artesano"), "profesiones"),
+        (("heroic", "heroica", "heroicas"), "aptitudes_heroicas"),
+        (("rasgo", "rasgos"), "rasgos"),
+        (("profesion", "profesiones", "artesano"), "profesiones"),
         (("armadura", "escudo", "arma", "municion", "equipo"), "equipo"),
-        (("skill", "habilidad"), "habilidades"),
-        (("raza", "linaje"), "razas_linajes"),
-        (("atributo", "talento"), "atributos_talentos"),
-        (("mascota", "invocacion", "esbirro"), "mascotas_invocaciones"),
-        (("herida", "sanacion", "estado"), "estados_heridas"),
+        (("skill", "skills", "habilidad", "habilidades"), "habilidades"),
+        (("raza", "razas", "linaje", "linajes"), "razas_linajes"),
+        (("atributo", "atributos", "talento", "talentos"), "atributos_talentos"),
+        (("mascota", "mascotas", "invocacion", "invocaciones", "esbirro"), "mascotas_invocaciones"),
+        (("herida", "heridas", "sanacion", "estado", "estados"), "estados_heridas"),
         (("progresion", "experiencia"), "progresion"),
         (("combate", "iniciativa", "defensa"), "combate"),
-        (("recurso", "sistema", "regla"), "reglas_sistema"),
+        (("recurso", "recursos", "sistema", "regla", "reglas"), "reglas_sistema"),
     )
 
     for keywords, cat in keyword_rules:
-        if any(kw in probe for kw in keywords):
+        if _match_keyword_tokens(primary_probe, keywords):
             return cat
+
+    if row_probe:
+        for keywords, cat in keyword_rules:
+            if _match_keyword_tokens(row_probe, keywords):
+                return cat
 
     return "general"
 

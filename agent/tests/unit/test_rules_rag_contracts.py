@@ -229,3 +229,16 @@ def test_rules_rag_result_and_json_extraction() -> None:
         AutonomousQuerySet,
     )
     assert parsed.queries == ["iniciativa"]  # type: ignore[attr-defined]
+
+
+def test_prompts_prohibit_latex_and_markdown_tables_and_cap_list_depth() -> None:
+    from dmai_agent.graph.prompts import ANTI_CONTAMINATION_SYSTEM_PROMPT
+    from dmai_agent.graph.rules_rag.prompts import GENERATION_SYSTEM_PROMPT
+
+    for prompt in (GENERATION_SYSTEM_PROMPT, ANTI_CONTAMINATION_SYSTEM_PROMPT):
+        lower = prompt.lower()
+        assert "latex" in lower
+        assert "no uses tablas markdown" in lower
+        assert "2–3 niveles" in lower
+        assert "usa tablas markdown compactas" not in lower
+

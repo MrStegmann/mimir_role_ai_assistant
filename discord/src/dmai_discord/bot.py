@@ -11,6 +11,7 @@ from loguru import logger
 from dmai_discord.agent_client import AgentClient, AgentClientError, AgentEmptyResponseError
 from dmai_discord.auth import check_player_authorization
 from dmai_discord.config import DiscordBotSettings
+from dmai_discord.formatter import format_for_discord
 from dmai_discord.history_store import SessionHistoryStore
 from dmai_discord.rate_limiter import UserRateLimiter
 from dmai_discord.session_queue import SessionQueueManager
@@ -483,6 +484,7 @@ class DMAIDiscordBot(commands.Bot):
 
             if "Fuentes del manual:" in response_text:
                 response_text = response_text.split("Fuentes del manual:", 1)[0].rstrip()
+            response_text = format_for_discord(response_text).strip()
             if not response_text:
                 logger.warning(
                     f"Respuesta vacía tras consulta a api-agent "

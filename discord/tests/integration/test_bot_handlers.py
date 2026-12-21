@@ -798,3 +798,60 @@ async def test_exclusive_commands_create_private_threads_only_in_specialized_cha
     assert record is not None
     assert record.owner_user_id == 9101
     assert record.thread_purpose == expected_purpose
+
+
+async def test_dispatch_authorized_query_formats_latex_tables_and_lists_for_discord(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+) -> None:
+    """_dispatch_authorized_query strips LaTeX, converts GFM tables, and clamps list depth before sending."""
+    from dmai_discord.agent_client import AgentQueryResponse
+
+    bot = _make_bot(test_env_vars, fake_guild, fake_mongo_collection, fake_history_collection)
+    mock_agent = MagicMock()
+    mock_agent.query = AsyncMock(
+        return_value=AgentQueryResponse(
+            session_key="discord:dm:8899",
+            response=(
+                r"Coste: $0\text{ PV}$ y $ 30 \times 20\text{ c} = 600\text{ c} $."
+                "\n\n"
+                "| Hechizo | Coste | Tipo |\n"
+                "| --- | --- | --- |\n"
+                "| Escudo de Tierra | $0$ Espíritu | Defensa |\n"
+                "| Muro | $6\\text{ p}$ | Defensa |\n\n"
+                "- N1\n"
+                "  - N2\n"
+                "    - N3\n"
+                "      - N4"
+            ),
+            intent="rules_query",
+            decision="llm_generated",
+        )
+    )
+    bot.agent_client = mock_agent
+
+    player = FakeMember(user_id=8899, role_ids=[test_env_vars["PLAYER_ROLE_ID"]])
+    fake_guild.cached_members[8899] = player
+    dm_channel = FakeDMChannel()
+
+    msg = MagicMock()
+    msg.author = player
+    msg.channel = dm_channel
+    msg.content = "¿Cuánto cuesta el hechizo?"
+    await bot.on_message(msg)
+
+    assert len(dm_channel.sent_messages) == 1
+    sent = dm_channel.sent_messages[0]
+    assert "$0\\text{ PV}$" not in sent
+    assert "\\times" not in sent
+    assert "| --- |" not in sent
+    assert "0 PV" in sent
+    assert "30 × 20 c = 600 c" in sent
+    assert "- **Escudo de Tierra**" in sent
+    assert "0 Espíritu" in sent
+    assert "6 p" in sent
+    assert "      - N4" not in sent
+    assert "    - N4" in sent
+

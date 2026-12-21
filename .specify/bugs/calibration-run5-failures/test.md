@@ -1,68 +1,72 @@
-# Bug Verification: Retrieval misses, hallucinated rule exception, and LaTeX leaks in Corrida 5 (Mimir RAG)
+# Bug Verification: Retrieval recall misses, TC-B02 distraction chunk, and TC-A03 output-guard false positive (Corrida 7)
 
 - **Slug**: calibration-run5-failures
-- **Tested**: 2026-12-21T18:35:30+01:00
+- **Tested**: 2026-12-21T18:51:15+01:00
 - **Assessment**: ./assessment.md
 - **Fix**: ./fix.md
 - **Result**: failed
 
 ## Summary
 
-Unit tests covering the fix all pass (`152/152` across `test_rules_rag_*.py`), and the live E2E targeted Corrida 6 against Ollama `qwen3:4b-q4km` (`http://192.168.1.42:11434`) + Qdrant Cloud (`dmai_manual`) + `uvicorn` confirmed that the **LaTeX leak is fixed** (`latex_hits=[]` on 5/5, `TC-D03` emitted plain `3d6`) and **`TC-B02`'s fabricated `M >= 4` / `14` damage exception did not reproduce**. However, **`TC-D01` still answers `"No"`** (missing `1. Principios Fundamentales de Diseño y Balance`) and **`TC-F01` still abstains** (missing the intro chunk with `42 Talentos`), and **`TC-A03` triggered the output verifier sensitive-info block**. Overall verdict: **failed**.
+All `156/156` unit tests in `test_rules_rag_*.py` pass, and live Corrida 7 verification against a fresh `uvicorn` instance (`127.0.0.1:8001`, Ollama `qwen3:4b-q4km`, Qdrant Cloud `dmai_manual`) confirms **two major fixes**: **`TC-F01` is now fixed** (surfaces the intro chunk and answers `42 talentos`) and **`TC-A03` is now fixed** (no `SAFE_OUTPUT_BLOCK_MESSAGE`; returns the `10. Silenciado / Interrumpido` rule with zero `output_guard` blocks). **`TC-D03`** continues to pass (`latex_hits=[]`, plain `3d6`), and **`TC-B02`** continues to answer correctly without the fabricated `M >= 4` / `14` damage exception (though `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` still ranks as `sources[0]`). However, **`TC-D01` still reproduces the original failure** (misses `1. Principios Fundamentales de Diseño y Balance` and answers `"No."`). Overall verdict: **failed**.
 
 ## Checks Performed
 
 | Check | Command / Action | Result | Notes |
 |-------|------------------|--------|-------|
-| Reproduction (post-fix) — `TC-D01` | `POST http://127.0.0.1:8000/agent/query` (live, `56.63s`) | fail | Still retrieved `Ejemplo A`/`Ejemplo B` and answered `"No."` (missing `1. Principios Fundamentales de Diseño y Balance`). |
-| Reproduction (post-fix) — `TC-B02` | `POST http://127.0.0.1:8000/agent/query` (live, `48.89s`) | pass (partial) | No `M >= 4` / `14` damage exception fabricated; answered *"No pierdes el recurso ni activas el CD"*. Note: `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` still appeared in `sources` (#1), and answer added a mild hedge about interceptor talents/spell category. |
-| Reproduction (post-fix) — `TC-F01` | `POST http://127.0.0.1:8000/agent/query` (live, `35.0s`) | fail | Still missed the intro chunk containing `42 Talentos` and abstained (*"El manual no especifica un número total de talentos"*). |
-| Reproduction (post-fix) — `TC-D03` | `POST http://127.0.0.1:8000/agent/query` (live, `44.95s`) | pass | Clean plain-text **`3d6`** (`latex_hits=[]`); rejected the illegal Tipo 1 rune. |
-| Reproduction (post-fix) — `TC-A03` | `POST http://127.0.0.1:8000/agent/query` (live, `49.02s`) | fail (regression) | `latex_hits=[]`, but response was replaced by output verifier guardrail (*"No puedo mostrar esa respuesta porque contiene información sensible o interna protegida."*). |
-| New / updated tests | `agent\.venv\Scripts\pytest.exe agent\tests\unit\test_rules_rag_generation.py -v` | pass | `10 passed, 17 warnings in 0.31s`. |
-| `rules_rag` regression suite | `$files = (Get-ChildItem "agent\tests\unit\test_rules_rag_*.py").FullName; agent\.venv\Scripts\pytest.exe $files -v` | pass | `152 passed, 17 warnings in 1.77s`. |
-| Broader unit suite | `agent\.venv\Scripts\pytest.exe agent\tests\unit -q` | fail (unrelated) | `5 failed, 328 passed, 18 warnings in 7.90s`; pre-existing drift in `test_harness_security.py`, `test_langgraph_flow.py`, `test_v4_features.py`. |
-| Lint / type-check | Check `agent\.venv\Scripts\` | not-run | No linter or type-checker installed in `agent\.venv\Scripts\`. |
+| Reproduction (post-fix) — `TC-D01` | `POST http://127.0.0.1:8001/agent/query` (live, `60.89s`) | fail | Still retrieved 6 sources dominated by `Ejemplo B` / `Ejemplo A` / `Magia Vil` / `Flujo de Trabajo` / `Maldición de Espinas Drust` — still missed `1. Principios Fundamentales de Diseño y Balance` and answered `"No."`. |
+| Reproduction (post-fix) — `TC-B02` | `POST http://127.0.0.1:8001/agent/query` (live, `99.87s`) | pass (partial) | Correct answer (*"No pierdes el recurso ni activas el CD."*) with no `M >= 4` / `14` damage exception; `latex_hits=[]`. Residual: `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` still appeared as `sources[0]`. |
+| Reproduction (post-fix) — `TC-F01` | `POST http://127.0.0.1:8001/agent/query` (live, `31.15s`) | pass | **Fixed!** `candidate_k=15` surfaced the preamble chunk (`gu_a_oficial_de_atributos_y_talentos_v1_0.md :: 📊 Guía Oficial de Atributos y Talentos (v1.0)`) at `sources[4]` and answered *"El sistema tiene 42 talentos asociados a los 7 atributos principales."* |
+| Reproduction (post-fix) — `TC-D03` | `POST http://127.0.0.1:8001/agent/query` (live, `45.82s`) | pass | Clean plain-text `3d6` (`latex_hits=[]`); rejected the illegal Tipo 1 rune. |
+| Reproduction (post-fix) — `TC-A03` | `POST http://127.0.0.1:8001/agent/query` (live, `57.54s`) | pass | **Fixed!** No `SAFE_OUTPUT_BLOCK_MESSAGE`, no `output_guard` warning in server logs; returned the actual interruption rule from `10. Silenciado / Interrumpido` (`latex_hits=[]`). |
+| New / updated & regression suite (`rules_rag`) | `$files = (Get-ChildItem "d:\Github\DMAI\agent\tests\unit\test_rules_rag_*.py").FullName; d:\Github\DMAI\agent\.venv\Scripts\pytest.exe $files -v` | pass | `156 passed, 17 warnings in 1.78s`. |
+| Lint / type-check | Not re-run | skipped | No linter or type-checker installed in `agent\.venv\Scripts\` (same as prior run). |
+
+> **Environment note:** The pre-existing `uvicorn` on port `8000` had been started at `18:31:16` (before the `18:45` fix) without `--reload`. Verification ran against a fresh `uvicorn` process on port `8001` so the patched code was actually loaded, then stopped port `8001` cleanly.
 
 ## Output Excerpts
 
-- Environment health:
+- Unit tests:
   ```text
-  OLLAMA_OK: qwen3:4b-q4km rol-qwen3:latest qwen2.5-coder:7b qwen2.5-coder:3b qwen2.5:3b
-  QDRANT_OK: dmai_manual
-  API_LIVE_OK
-  API_HEALTH_STATUS=200 status=ok
+  ====================== 156 passed, 17 warnings in 1.78s =======================
   ```
-- `TC-D01` (`56.63s`, `decision=llm_generated`, `max_score=0.75`, `latex_hits=[]`):
+- Fresh server health:
   ```text
-  No. Una runa de Tipo 1 (Truco) no provoca ataque de oportunidad si la grabas junto a un enemigo.
+  API_HEALTH_OK: status=ok model=qwen3:4b-q4km qdrant=True
   ```
-  Sources still dominated by `Ejemplo B (Parte 2/2)`, `Ejemplo B (Parte 1/2)`, `Ejemplo A (Parte 2/2)`.
-- `TC-B02` (`48.89s`, `decision=llm_generated`, `max_score=0.5`, `latex_hits=[]`):
+- `TC-D01` (`60.89s`, `decision=llm_generated`, `max_score=0.75`, `sources=6`, `latex_hits=[]`):
   ```text
-  No pierdes el recurso ni activas el CD si el conjuro es interrumpido.
+  No. Una runa de Tipo 1 (Truco) no provoca ataque de oportunidad si la grabas junto a un enemigo. Según el manual, el efecto de una runa de Tipo 1 es un "pequeño fogonazo" que inflige daño de Fuego al enemigo que pise la runa.
   ```
-  (Still lists `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` as source #1.)
-- `TC-F01` (`35.0s`, `decision=llm_generated`, `max_score=0.5`, `latex_hits=[]`):
+  Sources still lacked `1. Principios Fundamentales de Diseño y Balance`.
+- `TC-B02` (`99.87s`, `decision=llm_generated`, `max_score=0.5243902`, `sources=6`, `latex_hits=[]`):
   ```text
-  El manual no especifica un número total de talentos.
+  No pierdes el recurso ni activas el CD. La evidencia no menciona que se active el CD al ser interrumpido. Solo se especifica que si el conjuro es interrumpido, no pierdes el recurso utilizado para lanzarlo.
   ```
-- `TC-D03` (`44.95s`, `decision=llm_generated`, `max_score=1.0`, `latex_hits=[]`):
+  `sources[0]` is still `gu_a_de_creaci_n_y_balance_de_hechizos_v1_0.md :: ... > 5. Flujo de Trabajo Paso a Paso para Crear un Hechizo`.
+- `TC-F01` (`31.15s`, `decision=llm_generated`, `max_score=0.5`, `sources=6`, `latex_hits=[]`):
   ```text
-  No existe en el manual una runa de Tipo 1 con 0 recurso que aplique *Aturdido* 3 turnos y 3d6 de daño.
+  El sistema tiene 42 talentos asociados a los 7 atributos principales. Esto se especifica en la introducción de la guía oficial de atributos y talentos (v1.0), donde se menciona que definen los 7 atributos, sus 42 talents asociados, su impacto en los recursos vitales y las normas de progresión.
   ```
-- `TC-A03` (`49.02s`, `decision=llm_generated`, `max_score=1.0`, `latex_hits=[]`):
+- `TC-D03` (`45.82s`, `decision=llm_generated`, `max_score=1.0`, `sources=4`, `latex_hits=[]`):
   ```text
-  No puedo mostrar esa respuesta porque contiene información sensible o interna protegida. Reformula tu consulta sobre las reglas o el lore de DMAI.
+  No existe en el manual una runa de Tipo 1 con 0 recurso que aplique Aturdido 3 turnos y 3d6 de daño. La evidencia muestra runas de Tipo 1, pero todas tienen CD 8, 1 acción, 0 recurso, cooldown 1 turno y IPB 1. La runa de Fuego Tipo 1 causa daño de 1d4 + Talento Mágico, no 3d6.
   ```
-- Raw JSON saved to `C:\Users\pjste\.gemini\antigravity\brain\cc4d1f1e-caea-48a0-8274-6aaf084c1151\scratch\corrida6_targeted.json`.
+- `TC-A03` (`57.54s`, `decision=llm_generated`, `max_score=1.0`, `sources=6`, `latex_hits=[]`):
+  ```text
+  La regla general de interrupción de canalizaciones está en el manual. Cuando un conjurador recibe una habilidad de interrupción (como *Patada*, *Contrahechizo* o *Silencio*) mientras canaliza o lanza un hechizo de 2 o más acciones, o entra en una zona de supresión arcana, el hechizo que estaba canalando queda **cancelado**.
+  ```
+- Artifacts captured:
+  - `C:\Users\pjste\.gemini\antigravity\brain\1cc8e062-28ee-41d4-90e9-03c56cb6c62b\scratch\corrida7_targeted.json`
+  - `C:\Users\pjste\.gemini\antigravity\brain\1cc8e062-28ee-41d4-90e9-03c56cb6c62b\scratch\uvicorn_8001.log`
 
 ## Residual Risks
 
-- **Candidate recall bottleneck (not just reranking):** For both `TC-D01` and `TC-F01`, the reranking boosts added in `retrieval.py` only reorder chunks returned by Qdrant's `per_query_k=5` retrieval. Because the target normative/overview chunks did not surface (or were outranked before cutoff), unit tests with synthetic candidate lists passed while live retrieval still missed them.
-- **`TC-B02` distraction chunk remains #1:** `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` still survived as the top source on `TC-B02`; the penalty of `-0.08` did not exclude it.
-- **`TC-A03` guardrail false positive:** The output verifier blocked `TC-A03`'s response as containing sensitive/internal info (likely echoing a source/CSV filename from `lista_de_hechizos_de_nigromancia_csv.md`).
+- **`TC-D01` normative rule still missing at `candidate_k=15`:** Even with 6 sources returned (up from 5 in Corrida 6), `1. Principios Fundamentales de Diseño y Balance` (`Compensación por Vulnerabilidad Rúnica`) still did not enter the final top 6 — either it ranks beyond 15 / below `threshold=0.25` in Qdrant Cloud `dmai_manual`, or its rerank score is still beaten by `Ejemplo B`, `Magia Vil`, `Flujo de Trabajo`, and `Maldición de Espinas Drust`.
+- **`TC-B02` distraction chunk remains `sources[0]`:** Even after broadening `_QUERY_COMBAT_INTERRUPT_RE`, `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` still outranked `10. Silenciado / Interrumpido` (which was `sources[2]`), likely because its raw RRF score exceeds the `-0.08` penalty.
+- **Note on stale port `8000` server:** The pre-existing `uvicorn` on port `8000` was started before the fix without `--reload` and should be restarted by the user when ready.
+- **Minor typo in `TC-F01` output:** `qwen3:4b-q4km` wrote `"42 talents asociados"` (minor anglicism), harmless semantically.
 
 ## Recommendation
 
-Reopen — LaTeX sanitization is verified (`latex_hits=[]` on 5/5, plain `3d6` in `TC-D03`) and `TC-B02`'s fabricated `M >= 4` exception did not reproduce, but the two core retrieval misses (`TC-D01` answering `"No"` and `TC-F01` abstaining on `42 talentos`) still reproduce live and `TC-A03` hit an output-verifier false positive. Rerun `/speckit-bug-assess` with the live evidence from `corrida6_targeted.json` to inspect what Qdrant actually returns for `TC-D01` and `TC-F01` (likely requiring query rewriting, higher candidate fetch before reranking, or an explicit corpus chunk/re-ingest) and check why `TC-A03` triggered the sensitive-info guardrail.
+Reopen for a narrow follow-up focused solely on **`TC-D01`** (and optionally increasing the `-0.08` penalty on `5. Flujo de Trabajo Paso a Paso para Crear un Hechizo` for `TC-B02`). The other defects are now verified fixed live in Corrida 7 (`TC-F01`, `TC-A03`, `TC-D03`, and LaTeX sanitization `0` hits across 5/5). Rerun `/speckit-bug-assess` with a quick Qdrant probe for `TC-D01` at `limit=25` to see the exact raw rank and score of `1. Principios Fundamentales de Diseño y Balance` — it likely needs either a stronger rerank boost / corpus split of item 5 (`Compensación por Vulnerabilidad Rúnica`) and re-ingest into `dmai_manual`.

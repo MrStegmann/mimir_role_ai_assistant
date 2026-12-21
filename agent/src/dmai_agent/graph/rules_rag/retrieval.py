@@ -4,11 +4,59 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
+import unicodedata
 from typing import Any, Sequence
 
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.schemas import EvidenceBundle
 from dmai_agent.rag.schemas import SearchResult
+
+_STOPWORDS = frozenset(
+    {
+        "como", "para", "sobre", "entre", "desde", "hasta", "donde", "cuando", "cual",
+        "cuales", "quien", "este", "esta", "esto", "esos", "esas", "pero", "porque",
+        "siempre", "nunca", "puede", "pueden", "funciona", "funcionan", "regla", "reglas",
+        "manual", "sistema", "tiene", "tienen", "diferencia", "respecto",
+    }
+)
+_EXAMPLE_MARKER_RE = re.compile(r"\bejemplo\s*(?:[a-z0-9]+|\:)", re.IGNORECASE)
+_QUERY_EXAMPLE_RE = re.compile(r"\bejemplo|ejemplos|ilustracion\b", re.IGNORECASE)
+
+
+def _norm_tokens(text: str) -> set[str]:
+    decomposed = "".join(
+        ch for ch in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(ch) != "Mn"
+    )
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]{4,}", decomposed)
+        if tok not in _STOPWORDS
+    }
+
+
+def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
+    """Apply a gentle lexical/normative adjustment without overriding base relevance."""
+    base = float(item.score)
+    if not queries:
+        return base
+    joined_query = " ".join(queries)
+    query_tokens = _norm_tokens(joined_query)
+    if not query_tokens:
+        return base
+    fuente_tokens = _norm_tokens(item.payload.fuente or "")
+    text_tokens = _norm_tokens(item.text or "")
+    header_overlap = len(query_tokens & fuente_tokens) / len(query_tokens)
+    body_overlap = len(query_tokens & text_tokens) / len(query_tokens)
+    adjustment = min(0.03, header_overlap * 0.025 + body_overlap * 0.015)
+
+    asks_for_example = bool(_QUERY_EXAMPLE_RE.search(joined_query))
+    if not asks_for_example and (
+        _EXAMPLE_MARKER_RE.search(item.payload.fuente or "")
+        or _EXAMPLE_MARKER_RE.search((item.text or "")[:120])
+    ):
+        adjustment -= 0.03
+    return base + adjustment
 
 
 def _valid_result(item: Any, threshold: float) -> bool:
@@ -65,6 +113,16 @@ async def _search_one(
     except Exception as exc:  # noqa: BLE001 - fail-closed FR-020
         raise RulesRAGUnavailableError("qdrant_unavailable", str(exc)) from exc
     return list(results or [])
+
+
+def rerank_evidence_for_prompt(
+    items: Sequence[SearchResult],
+    query: str,
+) -> list[SearchResult]:
+    """Reorder already-validated evidence for prompt context without mutating scores."""
+    if not items or not query:
+        return list(items)
+    return sorted(items, key=lambda item: _rerank_score(item, (query,)), reverse=True)
 
 
 async def retrieve_and_merge(
@@ -158,4 +216,9 @@ def evidence_gate(bundle: EvidenceBundle) -> bool:
     return bool(bundle.items) and all(float(item.score) >= bundle.threshold for item in bundle.items)
 
 
-__all__ = ["evidence_gate", "retrieve_and_merge", "validate_and_merge_evidence"]
+__all__ = [
+    "evidence_gate",
+    "rerank_evidence_for_prompt",
+    "retrieve_and_merge",
+    "validate_and_merge_evidence",
+]

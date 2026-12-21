@@ -634,3 +634,48 @@ async def test_multi_row_csv_preserves_qdrant_chunks_for_analytical_query() -> N
     assert result["evidence_count"] == 6
     assert len(result["sources"]) == 6
     assert "Aquí tienes los hechizos encontrados" not in result["response"]
+
+
+async def test_temporary_unavailable_preserves_llm_invoked_and_logs_active_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dmai_agent.graph.rules_rag.subgraph as subgraph_module
+
+    records: list[dict[str, object]] = []
+
+    class CaptureLogger:
+        def bind(self, **kwargs: object) -> "CaptureLogger":
+            records.append(dict(kwargs))
+            return self
+
+        def info(self, _message: str) -> None:
+            return None
+
+        def warning(self, _message: str) -> None:
+            return None
+
+    monkeypatch.setattr(subgraph_module, "logger", CaptureLogger())
+
+    class BadFidelityLLM(ScriptedLLMClient):
+        async def generate(self, system_prompt: str, user_prompt: str) -> str:
+            if "auditor" in system_prompt.lower():
+                return "esto no es json valido"
+            return "Borrador válido sobre iniciativa."
+
+    subgraph = build_rules_rag_subgraph(
+        llm_client=BadFidelityLLM(lambda s, u: "x"),
+        retriever=FakeHybridRetriever(results=[make_result("combate-1", 0.9)]),
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:b02", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "temporary_unavailable"
+    assert result["error_code"] == "invalid_structured_output"
+    assert result["llm_invoked"] is True
+    assert any(
+        rec.get("error_code") == "invalid_structured_output"
+        and rec.get("active_node") == "fidelity_verify"
+        and rec.get("llm_invoked") is True
+        for rec in records
+    )

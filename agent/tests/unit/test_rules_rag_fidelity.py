@@ -123,3 +123,79 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
     assert "clase de dificultad" in GENERATION_SYSTEM_PROMPT.lower()
     assert "premisas restringidas" in GENERATION_SYSTEM_PROMPT.lower()
     assert "ejemplos vs. reglas normativas" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "des" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "sab" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "car" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "meta-instrucciones" in GENERATION_SYSTEM_PROMPT.lower()
+
+
+async def test_verify_fidelity_passes_json_schema_format_and_repairs_once() -> None:
+    class _FormatCapturingLLM:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+            self._responses = [
+                '{"supported": false, "unsupported_claims": [{"claim": "truncado',
+                '{"supported": false, "unsupported_claims": [{"claim": "x", "reason": "y", "evidence_refs": []}], "notes": "reparado"}',
+            ]
+
+        async def generate(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            *,
+            temperature: float | None = None,
+            think: bool | None = None,
+            options: dict[str, object] | None = None,
+            format: object = None,
+        ) -> str:
+            self.calls.append(
+                {
+                    "system_prompt": system_prompt,
+                    "user_prompt": user_prompt,
+                    "temperature": temperature,
+                    "think": think,
+                    "options": options,
+                    "format": format,
+                }
+            )
+            return self._responses.pop(0)
+
+    llm = _FormatCapturingLLM()
+    verdict = await verify_fidelity(llm, "q", EVIDENCE, "borrador con error")
+    assert verdict.supported is False
+    assert verdict.notes == "reparado"
+    assert len(llm.calls) == 2
+    assert isinstance(llm.calls[0]["format"], dict)
+    assert llm.calls[0]["options"] == {"num_predict": 1024}
+    assert isinstance(llm.calls[1]["format"], dict)
+    assert "salida anterior" in str(llm.calls[1]["user_prompt"]).lower()
+
+
+def test_evidence_prompts_respect_context_max_chars() -> None:
+    from dmai_agent.graph.rules_rag.prompts import (
+        build_fidelity_user_prompt,
+        build_generation_user_prompt,
+    )
+
+    long_items = [
+        SearchResult(
+            chunk_id=f"chunk-{i}",
+            text=f"Regla {i}. " + ("Detalle de mecánica normativa. " * 20),
+            score=0.9 - i * 0.05,
+            payload=ChunkPayload(
+                doc_id="guia",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente=f"guia.md :: Seccion {i}",
+            ),
+        )
+        for i in range(4)
+    ]
+    gen_prompt = build_generation_user_prompt("¿Cómo funciona?", long_items, context_max_chars=700)
+    fid_prompt = build_fidelity_user_prompt("¿Cómo funciona?", long_items, "borrador", context_max_chars=700)
+
+    assert "Regla 0." in gen_prompt
+    assert "Regla 3." not in gen_prompt
+    assert "Regla 0." in fid_prompt
+    assert "Regla 3." not in fid_prompt

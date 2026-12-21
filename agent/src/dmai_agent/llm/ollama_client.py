@@ -160,11 +160,12 @@ class OllamaLLMClient:
         temperature: float | None = None,
         think: bool | None = None,
         options: dict[str, Any] | None = None,
+        format: str | dict[str, Any] | None = None,
     ) -> str:
         """Send system and user prompts to Ollama POST /api/chat with stream=False.
 
-        ``temperature``, ``think``, and ``options`` allow Python callers to apply
-        task-specific inference profiles without mutating the shared client.
+        ``temperature``, ``think``, ``options``, and ``format`` allow Python callers
+        to apply task-specific inference profiles without mutating the shared client.
         """
         if self._closed:
             raise RuntimeError("OllamaLLMClient ya fue cerrado.")
@@ -187,6 +188,8 @@ class OllamaLLMClient:
         }
         if resolved_think is not None:
             payload["think"] = resolved_think
+        if format is not None:
+            payload["format"] = format
 
         try:
             response = await self._client.post(
@@ -452,6 +455,7 @@ class DeterministicLLMClient:
         self._supports_temperature = _accepts_kwarg(client, "generate", "temperature")
         self._supports_think = _accepts_kwarg(client, "generate", "think")
         self._supports_options = _accepts_kwarg(client, "generate", "options")
+        self._supports_format = _accepts_kwarg(client, "generate", "format")
         self._supports_tools = callable(getattr(client, "generate_with_tools", None))
 
     async def generate(
@@ -462,6 +466,7 @@ class DeterministicLLMClient:
         temperature: float | None = None,
         think: bool | None = None,
         options: dict[str, Any] | None = None,
+        format: str | dict[str, Any] | None = None,
     ) -> str:
         resolved_temperature = 0.0 if temperature is None else float(temperature)
         kwargs: dict[str, Any] = {}
@@ -471,6 +476,8 @@ class DeterministicLLMClient:
             kwargs["think"] = think
         if self._supports_options and options is not None:
             kwargs["options"] = options
+        if self._supports_format and format is not None:
+            kwargs["format"] = format
         return await self._client.generate(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -542,6 +549,7 @@ async def call_llm_generate(
     temperature: float | None = None,
     think: bool | None = None,
     options: dict[str, Any] | None = None,
+    format: str | dict[str, Any] | None = None,
 ) -> str:
     """Invoke ``llm_client.generate`` passing only the optional kwargs it accepts."""
     kwargs: dict[str, Any] = {}
@@ -551,6 +559,8 @@ async def call_llm_generate(
         kwargs["think"] = think
     if options is not None and _accepts_kwarg(llm_client, "generate", "options"):
         kwargs["options"] = options
+    if format is not None and _accepts_kwarg(llm_client, "generate", "format"):
+        kwargs["format"] = format
     return await llm_client.generate(
         system_prompt=system_prompt,
         user_prompt=user_prompt,

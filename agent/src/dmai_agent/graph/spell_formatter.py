@@ -133,10 +133,13 @@ def _escape_md_inline(value: str | None) -> str:
 
 
 def _escape_md_block(value: str | None) -> str:
-    """Normalize block text while preserving intentional content and stripping empty backtick pairs."""
+    """Normalize block text while preserving intentional content and stripping empty placeholders."""
     if value is None:
         return _MISSING
     cleaned = str(value).replace("`", "'").strip()
+    if re.fullmatch(r"[-–—]\s*(?:\([^)]*\))?", cleaned):
+        return _MISSING
+    cleaned = re.sub(r"^[-–—]\s+", "", cleaned).strip()
     return cleaned if cleaned else _MISSING
 
 

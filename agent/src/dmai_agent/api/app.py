@@ -237,6 +237,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         total_k=settings.rules_rag_total_k,
         max_generation_attempts=settings.rules_rag_max_generation_attempts,
         max_answer_chars=settings.rules_rag_max_answer_chars,
+        context_max_chars=settings.rag_context_max_chars,
         rewrite_timeout_seconds=settings.rules_rag_rewrite_timeout_seconds,
         verify_timeout_seconds=settings.rules_rag_verify_timeout_seconds,
         retrieval_timeout_seconds=settings.rules_rag_retrieval_timeout_seconds,

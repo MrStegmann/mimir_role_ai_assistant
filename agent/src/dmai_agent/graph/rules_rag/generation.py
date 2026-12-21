@@ -80,9 +80,14 @@ async def generate_draft(
     inference_gate: InferenceGate | None = None,
     timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
+    context_max_chars: int | None = None,
 ) -> str:
     """Generate the first draft using ONLY the current query and retrieved evidence (no history)."""
-    prompt = build_generation_user_prompt(query, evidence)
+    prompt = build_generation_user_prompt(
+        query,
+        evidence,
+        context_max_chars=context_max_chars,
+    )
     raw = await _invoke(
         llm_client,
         GENERATION_SYSTEM_PROMPT,
@@ -105,9 +110,15 @@ async def regenerate_once(
     inference_gate: InferenceGate | None = None,
     timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
+    context_max_chars: int | None = None,
 ) -> str:
     """Exactly one stricter regeneration using the same evidence and mandatory corrections."""
-    prompt = build_regeneration_user_prompt(query, evidence, unsupported_claims)
+    prompt = build_regeneration_user_prompt(
+        query,
+        evidence,
+        unsupported_claims,
+        context_max_chars=context_max_chars,
+    )
     raw = await _invoke(
         llm_client,
         STRICT_REGENERATION_SYSTEM_PROMPT,

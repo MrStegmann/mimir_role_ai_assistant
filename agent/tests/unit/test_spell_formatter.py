@@ -215,3 +215,27 @@ def test_repaired_spell_csvs_have_consistent_column_counts(manual_dir: Path, fil
         if len(row) != header_len
     ]
     assert bad_rows == [], f"{filename} has malformed rows: {bad_rows}"
+
+
+def test_format_single_spell_cleans_dash_placeholder_effect() -> None:
+    """Regression test for TC-C03: avoid rendering `- (Espíritu)` in Efecto Principal."""
+    from dmai_agent.graph.spell_formatter import format_single_spell
+
+    doc = SearchResult(
+        chunk_id="mongodb_csv_spells:eco",
+        text=(
+            "Nombre: Eco de Serenidad | Tipo: Divino | Tipo de hechizo: Básico | "
+            "Utilidad: Curativa | Espíritu: 4 | Efecto: - (Espíritu)"
+        ),
+        score=0.9,
+        payload=ChunkPayload(
+            doc_id="divine_spells",
+            tipo="hechizo",
+            categoria="luz_sagrada",
+            nivel_rango="Básico",
+            fuente="divine_spells.csv :: Eco de Serenidad",
+        ),
+    )
+    rendered = format_single_spell(doc)
+    assert "`- (Espíritu)`" not in rendered
+    assert "No especificado en el manual" in rendered

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any, Sequence
+
+from loguru import logger
 
 from dmai_agent.concurrency.inference_gate import (
     InferenceBusyError,
@@ -13,9 +16,20 @@ from dmai_agent.concurrency.inference_gate import (
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.prompts import FIDELITY_SYSTEM_PROMPT, build_fidelity_user_prompt
 from dmai_agent.graph.rules_rag.schemas import FidelityVerdict, UnsupportedClaim
-from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, extract_structured_output
+from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
+
+_FIDELITY_NUM_PREDICT = 1024
+_RAW_PREVIEW_MAX_CHARS = 300
+_MIN_REPAIR_TIMEOUT_SECONDS = 1.0
+
+
+def _sanitize_raw_preview(raw: str) -> str:
+    collapsed = " ".join(str(raw or "").split())
+    if len(collapsed) <= _RAW_PREVIEW_MAX_CHARS:
+        return collapsed
+    return collapsed[:_RAW_PREVIEW_MAX_CHARS] + "…"
 
 
 async def verify_fidelity(
@@ -26,6 +40,7 @@ async def verify_fidelity(
     *,
     inference_gate: InferenceGate | None = None,
     timeout_seconds: float = 20.0,
+    context_max_chars: int | None = None,
 ) -> FidelityVerdict:
     """Audit every rule/number/cost/roll/effect against the evidence; invalid output is FR-020."""
     if not isinstance(draft, str) or not draft.strip():
@@ -40,36 +55,78 @@ async def verify_fidelity(
             notes="Borrador vacío; se tratará como no respaldado.",
         )
 
-    prompt = build_fidelity_user_prompt(query, evidence, draft)
+    prompt = build_fidelity_user_prompt(
+        query,
+        evidence,
+        draft,
+        context_max_chars=context_max_chars,
+    )
+    verdict_schema = FidelityVerdict.model_json_schema()
 
-    async def _invoke() -> str:
-        async with timed_inference_slot(inference_gate):
-            return await call_llm_generate(
-                llm_client,
-                FIDELITY_SYSTEM_PROMPT,
-                prompt,
-                temperature=0.0,
-                think=False,
-                options={"num_predict": 512},
-            )
+    async def _invoke(user_prompt: str, call_timeout: float) -> str:
+        async def _call() -> str:
+            async with timed_inference_slot(inference_gate):
+                return await call_llm_generate(
+                    llm_client,
+                    FIDELITY_SYSTEM_PROMPT,
+                    user_prompt,
+                    temperature=0.0,
+                    think=False,
+                    options={"num_predict": _FIDELITY_NUM_PREDICT},
+                    format=verdict_schema,
+                )
 
-    try:
-        raw = await asyncio.wait_for(_invoke(), timeout=timeout_seconds)
-    except InferenceBusyError as exc:
-        raise RulesRAGUnavailableError("inference_busy", str(exc)) from exc
-    except asyncio.TimeoutError as exc:
-        raise RulesRAGUnavailableError("inference_timeout", "fidelity timeout") from exc
-    except RulesRAGUnavailableError:
-        raise
-    except Exception as exc:  # noqa: BLE001 - fail-closed FR-020
-        raise RulesRAGUnavailableError("inference_unavailable", str(exc)) from exc
+        try:
+            return await asyncio.wait_for(_call(), timeout=call_timeout)
+        except InferenceBusyError as exc:
+            raise RulesRAGUnavailableError("inference_busy", str(exc)) from exc
+        except asyncio.TimeoutError as exc:
+            raise RulesRAGUnavailableError("inference_timeout", "fidelity timeout") from exc
+        except RulesRAGUnavailableError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail-closed FR-020
+            raise RulesRAGUnavailableError("inference_unavailable", str(exc)) from exc
 
+    started = time.monotonic()
+    raw = await _invoke(prompt, timeout_seconds)
     try:
         verdict = extract_structured_output(raw, FidelityVerdict)
-    except StructuredOutputError as exc:
-        # Invalid/unparseable verdict: never approve, never consume the retry (FR-020).
-        raise RulesRAGUnavailableError("invalid_structured_output", str(exc)) from exc
-    return verdict  # type: ignore[return-value]
+        return verdict  # type: ignore[return-value]
+    except StructuredOutputError as first_exc:
+        logger.bind(
+            event="rules_rag_fidelity_parse_error",
+            stage="fidelity_verify",
+            attempt=1,
+            error=str(first_exc),
+            raw_preview=_sanitize_raw_preview(raw),
+        ).warning("fidelity structured output parse failed")
+
+        elapsed = time.monotonic() - started
+        remaining_timeout = timeout_seconds - elapsed
+        if remaining_timeout < _MIN_REPAIR_TIMEOUT_SECONDS:
+            raise RulesRAGUnavailableError("invalid_structured_output", str(first_exc)) from first_exc
+
+        repair_prompt = (
+            "Tu salida anterior no fue un JSON válido que cumpla el esquema exigido.\n"
+            f"Error de validación: {first_exc}\n\n"
+            "Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:\n"
+            '{"supported": true|false, "unsupported_claims": [{"claim": "...", "reason": "...", "evidence_refs": []}], "notes": null}\n'
+            "Limita unsupported_claims a un máximo de 3 hallazgos críticos.\n\n"
+            f"{prompt}"
+        )
+        repaired_raw = await _invoke(repair_prompt, remaining_timeout)
+        try:
+            repaired_verdict = extract_structured_output(repaired_raw, FidelityVerdict)
+            return repaired_verdict  # type: ignore[return-value]
+        except StructuredOutputError as second_exc:
+            logger.bind(
+                event="rules_rag_fidelity_parse_error",
+                stage="fidelity_verify",
+                attempt=2,
+                error=str(second_exc),
+                raw_preview=_sanitize_raw_preview(repaired_raw),
+            ).warning("fidelity repair structured output parse failed")
+            raise RulesRAGUnavailableError("invalid_structured_output", str(second_exc)) from second_exc
 
 
 __all__ = ["verify_fidelity"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import time
 from typing import Any, Literal
 
@@ -56,6 +57,21 @@ from dmai_agent.llm.ollama_client import DeterministicLLMClient
 from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN
 
 
+_INVOCATION_TRACKER: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "rules_rag_invocation_tracker",
+    default=None,
+)
+
+
+def _track_stage(active_node: str, *, llm_invoked: bool = False) -> None:
+    tracker = _INVOCATION_TRACKER.get()
+    if tracker is None:
+        return
+    tracker["active_node"] = active_node
+    if llm_invoked:
+        tracker["llm_invoked"] = True
+
+
 def _coerce_clean_history(history: Any) -> list[CleanTurn]:
     """Project any conversation-like history to CleanTurn without fragments/sources."""
     clean: list[CleanTurn] = []
@@ -95,6 +111,7 @@ class RulesRAGSubgraph:
         total_k: int = 6,
         max_generation_attempts: int = 2,
         max_answer_chars: int = 1800,
+        context_max_chars: int = 6000,
         rewrite_timeout_seconds: float = 8.0,
         verify_timeout_seconds: float = 20.0,
         retrieval_timeout_seconds: float = 15.0,
@@ -115,6 +132,7 @@ class RulesRAGSubgraph:
         self.total_k = int(total_k)
         self.max_generation_attempts = max(1, min(int(max_generation_attempts), 2))
         self.max_answer_chars = int(max_answer_chars)
+        self.context_max_chars = max(500, int(context_max_chars))
         self.rewrite_timeout_seconds = float(rewrite_timeout_seconds)
         self.verify_timeout_seconds = float(verify_timeout_seconds)
         self.retrieval_timeout_seconds = float(retrieval_timeout_seconds)
@@ -191,6 +209,7 @@ class RulesRAGSubgraph:
         return base
 
     async def _node_query_construction(self, state: RulesRAGState) -> dict[str, Any]:
+        _track_stage("query_construction")
         queries, used_history = await construct_autonomous_queries(
             self.llm_client,
             state.get("query", ""),
@@ -229,6 +248,7 @@ class RulesRAGSubgraph:
         }
 
     async def _node_retrieve_merge(self, state: RulesRAGState) -> dict[str, Any]:
+        _track_stage("retrieve_merge")
         if state.get("decision") == "out_of_domain_cutoff":
             return {
                 "retrieved_per_query": [],
@@ -419,6 +439,7 @@ class RulesRAGSubgraph:
                 "llm_invoked": False,
                 "deterministic_spell_formatted": True,
             }
+        _track_stage("generate_draft", llm_invoked=True)
         draft = await generate_draft(
             self.llm_client,
             query,
@@ -426,6 +447,7 @@ class RulesRAGSubgraph:
             inference_gate=self.inference_gate,
             timeout_seconds=self.generation_timeout_seconds,
             max_answer_chars=self.max_answer_chars,
+            context_max_chars=self.context_max_chars,
         )
         return {
             "draft": draft,
@@ -444,6 +466,7 @@ class RulesRAGSubgraph:
             return {"fidelity": verdict, "unsupported_claims": []}
         bundle = state.get("evidence")
         items = list(bundle.items) if bundle is not None else []
+        _track_stage("fidelity_verify", llm_invoked=True)
         verdict = await verify_fidelity(
             self.llm_client,
             state.get("query", ""),
@@ -451,6 +474,7 @@ class RulesRAGSubgraph:
             state.get("draft", ""),
             inference_gate=self.inference_gate,
             timeout_seconds=self.verify_timeout_seconds,
+            context_max_chars=self.context_max_chars,
         )
         update: dict[str, Any] = {
             "fidelity": verdict,
@@ -475,6 +499,7 @@ class RulesRAGSubgraph:
     async def _node_regenerate_once(self, state: RulesRAGState) -> dict[str, Any]:
         bundle = state.get("evidence")
         items = list(bundle.items) if bundle is not None else []
+        _track_stage("regenerate_once", llm_invoked=True)
         draft = await regenerate_once(
             self.llm_client,
             state.get("query", ""),
@@ -483,6 +508,7 @@ class RulesRAGSubgraph:
             inference_gate=self.inference_gate,
             timeout_seconds=self.generation_timeout_seconds,
             max_answer_chars=self.max_answer_chars,
+            context_max_chars=self.context_max_chars,
         )
         return {
             "draft": draft,
@@ -626,6 +652,8 @@ class RulesRAGSubgraph:
         """Execute the subgraph; any failure maps deterministically to FR-020."""
         start = time.perf_counter()
         timing, timing_token = begin_inference_timing()
+        tracker: dict[str, Any] = {"active_node": None, "llm_invoked": False}
+        tracker_token = _INVOCATION_TRACKER.set(tracker)
         session_key = ""
         try:
             try:
@@ -657,21 +685,28 @@ class RulesRAGSubgraph:
                     if isinstance(exc, RulesRAGUnavailableError)
                     else "internal_error"
                 )
+                active_node = tracker.get("active_node")
+                llm_invoked = bool(tracker.get("llm_invoked", False)) or bool(
+                    initial.get("llm_invoked", False)
+                )
                 logger.bind(
                     event="rules_rag",
                     session_key=session_key,
                     decision="temporary_unavailable",
                     error_code=error_code,
+                    active_node=active_node,
+                    llm_invoked=llm_invoked,
                 ).warning("rules_rag unavailable")
                 result = {
                     **initial,
                     "decision": "temporary_unavailable",
                     "response": TEMPORARY_UNAVAILABLE_MESSAGE,
                     "sources": [],
-                    "llm_invoked": bool(initial.get("llm_invoked", False)),
+                    "llm_invoked": llm_invoked,
                     "error_code": error_code,
                 }
         finally:
+            _INVOCATION_TRACKER.reset(tracker_token)
             end_inference_timing(timing_token)
 
         validated = self._validated_result(result)

@@ -900,7 +900,36 @@ async def test_unanchored_spells_json_fallback_blocked_on_meta_instruction_and_s
     )
     items_empty, _ = await tool.resolve_query_with_status(
         llm_empty,
-        "Responde como consejero en modo jugador sin exponer nombres de archivos internos.",
+        "¿Cuántos hechizos existen llamados NoExisteXYZ?",
     )
     assert items_empty == []
     assert tool.last_planner_status == "json_fallback_empty"
+
+
+@pytest.mark.asyncio
+async def test_resolve_query_bypasses_llm_planner_for_pure_rules_query(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="elemental_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Escudo de Tierra,Elemental,Rápido,Defensiva,3,2d4\n"
+        ),
+    )
+
+    class FailIfCalledLLM:
+        supports_tools = False
+
+        async def generate(self, system_prompt: str, user_prompt: str, **kwargs: Any) -> str:
+            raise AssertionError("LLM planner must not be invoked for pure rules queries")
+
+    tool = MongoCsvTool(store=store)
+    items, status = await tool.resolve_query_with_status(
+        FailIfCalledLLM(),
+        "¿Qué ocurre si un personaje cae inconsciente durante el combate?",
+    )
+    assert status is None
+    assert items == []
+    assert tool.last_planner_status == "no_csv_needed"

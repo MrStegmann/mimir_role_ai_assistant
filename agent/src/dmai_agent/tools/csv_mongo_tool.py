@@ -758,6 +758,31 @@ class MongoCsvTool:
                     safe[key] = val
         return safe
 
+    @staticmethod
+    def _has_csv_planner_signal(query: str) -> bool:
+        """Return True when the query has explicit spell, list, table, or catalog signals."""
+        normalized = _strip_accents((query or "").lower())
+        if not normalized:
+            return False
+        if is_spell_list_query(query):
+            return True
+        return bool(
+            re.search(
+                r"\b("
+                r"hechizo|hechizos|conjuro|conjuros|truco|trucos|sortilegio|sortilegios|"
+                r"spell|spells|tabla|csv|catalogo|archivo|fila|filas|columna|columnas|"
+                r"lista|listar|listame|listado|cuales\s+son|todos\s+los|top\s+\d+|"
+                r"magia|arcana|arcano|divina|divino|psionica|psionico|druidica|druidico|"
+                r"vil|runica|runico|elemental|sangre|sombras|luz|necromancia|nigromancia|"
+                r"ranura|ranuras|enfriamiento|cooldown|canalizable|coste|mana|espiritu|"
+                r"arma|armas|armadura|armaduras|equipo|objeto|objetos|item|items|"
+                r"profesion|profesiones|talento|talentos|dote|dotes|raza|razas|linaje|linajes|"
+                r"escuela|escuelas|tier|rango|nivel"
+                r")\b",
+                normalized,
+            )
+        )
+
     async def resolve_query_with_status(
         self,
         llm_client: Any,
@@ -831,6 +856,26 @@ class MongoCsvTool:
                     seen_ids.add(item.chunk_id)
                     collected_evidence.append(item)
             return result_json
+
+        if not self._has_csv_planner_signal(cleaned_query):
+            fallback_results, fb_status = await self._deterministic_spell_fallback_with_status(
+                cleaned_query
+            )
+            if fb_status == "unregistered_magic_type":
+                self.last_planner_status = "unregistered_magic_type"
+                return [], "unregistered_magic_type"
+            if fallback_results:
+                self.last_planner_status = "deterministic_fallback_called"
+                return fallback_results, None
+            self.last_planner_status = "no_csv_needed"
+            logger.bind(
+                event="tool_execution",
+                tool_name="resolve_query_with_status",
+                csv_planner_status="no_csv_needed",
+                bypass_reason="no_csv_signal",
+                rows_returned=0,
+            ).info("MongoCsvTool planner bypassed for non-CSV query")
+            return [], None
 
         user_prompt = f"{catalog_text}\n\n[CONSULTA DEL JUGADOR]\n{cleaned_query}"
 

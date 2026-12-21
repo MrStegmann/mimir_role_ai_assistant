@@ -200,3 +200,36 @@ async def test_calibrated_rrf_threshold_retains_ranks_3_to_5() -> None:
         "rank5",
     ]
     assert evidence_gate(bundle) is True
+
+
+async def test_reranking_prefers_normative_section_over_example_block() -> None:
+    from dmai_agent.graph.rules_rag.retrieval import rerank_evidence_for_prompt
+
+    items = [
+        make_result(
+            "ejemplo-b",
+            0.50,
+            fuente="guia_runas.md :: Ejemplo B",
+            text="Ejemplo B: un mago traza una runa y sufre un ataque de oportunidad.",
+        ),
+        make_result(
+            "normativa",
+            0.48,
+            fuente="guia_runas.md :: Runas Tipo 1 y Ataques de Oportunidad",
+            text="Las runas Tipo 1 siguen la regla normativa de ataques de oportunidad.",
+        ),
+    ]
+    retriever = _StaticRetriever(items)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["ataque de oportunidad runas tipo 1"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    # EvidenceBundle keeps strict descending score invariant
+    assert [item.chunk_id for item in bundle.items] == ["ejemplo-b", "normativa"]
+
+    # Prompt ordering prefers normative section over illustrative example block
+    reranked = rerank_evidence_for_prompt(bundle.items, "ataque de oportunidad runas tipo 1")
+    assert [item.chunk_id for item in reranked] == ["normativa", "ejemplo-b"]

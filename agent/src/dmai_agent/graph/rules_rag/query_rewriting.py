@@ -48,6 +48,24 @@ def history_reference_required(query: str) -> bool:
     return False
 
 
+_COMPOUND_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*(?:;\s*|\by\s+(?=(?:cómo|como|qué|que|cuál|cual|cuándo|cuando|dónde|donde|se\s+diferencia|diferencia)\b))",
+    re.IGNORECASE,
+)
+
+
+def _split_compound_query(query: str) -> list[str]:
+    """Deterministically split clear compound questions into up to 2 retrieval queries."""
+    cleaned = re.sub(r"\s+", " ", (query or "").strip())
+    if not cleaned or len(cleaned.split()) < 7:
+        return [cleaned] if cleaned else []
+    parts = [part.strip(" ¿?¡!.,;") for part in _COMPOUND_CLAUSE_SPLIT_RE.split(cleaned)]
+    substantive = [part for part in parts if len(part.split()) >= 3]
+    if len(substantive) < 2:
+        return [cleaned]
+    return substantive[:2]
+
+
 def _fallback_queries(query: str) -> list[str]:
     cleaned = re.sub(r"\s+", " ", (query or "").strip())
     return [cleaned] if cleaned else []
@@ -70,7 +88,7 @@ async def construct_autonomous_queries(
 
     # No implicit reference: the original turn is already self-contained. No control LLM call.
     if not needs_history:
-        return _fallback_queries(cleaned_query), False
+        return _split_compound_query(cleaned_query), False
 
     prompt = build_query_construction_prompt(
         cleaned_query,

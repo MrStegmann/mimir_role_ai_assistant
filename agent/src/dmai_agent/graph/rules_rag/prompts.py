@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
+from dmai_agent.graph.rules_rag.retrieval import rerank_evidence_for_prompt
 from dmai_agent.graph.rules_rag.schemas import CleanTurn, UnsupportedClaim
 from dmai_agent.rag.schemas import SearchResult
 from dmai_agent.security.prompt_isolation import generate_request_nonce, wrap_untrusted_data
@@ -26,8 +27,8 @@ Devuelve EXCLUSIVAMENTE un objeto JSON con la forma:
 Reglas:
 1. Marca supported=true SOLO si cada regla, cifra, coste, tirada, modificador, requisito y efecto del borrador está respaldado explícitamente por la evidencia.
 2. Cualquier invención, mezcla, equivalencia con otros sistemas, laguna rellenada, submecánica no mencionada por el jugador extrapolada desde un fragmento tangencial o contradicción debe listarse en unsupported_claims.
-3. Marca supported=false si la evidencia recuperada no cubre la entidad o regla concreta preguntada y el borrador responde sobre ella como si constara.
-4. Marca supported=false si el borrador se contradice internamente, invierte sujeto y objeto (p. ej., quién gana/pierde una acción o quién recibe el efecto) o presenta un ejemplo ilustrativo como regla general obligatoria.
+3. Marca supported=false si el borrador se contradice internamente (entre párrafos u oraciones del mismo borrador), invierte sujeto y objeto (p. ej., quién gana/pierde una acción o quién recibe el efecto) o presenta un ejemplo ilustrativo como regla general obligatoria.
+4. Marca supported=false si la evidencia recuperada no cubre la entidad o regla concreta preguntada y el borrador responde sobre ella como si constara, o si atribuye una regla/recurso exclusivamente a una clase, raza o guía distinta a la del fragmento.
 5. Si supported=false, unsupported_claims no puede estar vacío.
 6. No uses conocimiento previo ni reglas externas. No añadas texto fuera del JSON."""
 
@@ -46,11 +47,12 @@ GENERATION_SYSTEM_PROMPT = """Eres Mímir, consejero veterano de *El Gran Libro 
 4. **Cobertura parcial:** Si la evidencia solo responde parte de la pregunta, separa claramente qué sí consta y qué no aparece en el manual.
 5. **Listados limpios:** Al enumerar razas, linajes, atributos, talentos, rasgos, profesiones, hechizos o aptitudes heroicas, incluye solo lo presente en el contexto y separa cada elemento sin mezclar mecánicas.
 6. **Contradicciones y versiones:** Si dos fragmentos chocan, prioriza la versión más reciente (p. ej., `v2.0` o `v1.2` sobre `v1.0`) o la guía específica de esa mecánica, y advierte explícitamente de la discrepancia.
-7. **Tablas huérfanas y premisas restringidas:** Si el jugador limita la fuente (p. ej., *"si solo tengo el CSV/la tabla X..."*) o solo aparecen filas/columnas sin la regla general pedida (como `Turnos`, `Enfriamiento`, `Canalizable`, `Acciones`), no la deduzcas ni la inventes: respeta la restricción e indica claramente qué no puede concluirse con esa fuente.
+7. **Tablas huérfanas y premisas restringidas:** Si el jugador limita la fuente (p. ej., *"si solo tengo el CSV/la tabla X..."*) o solo aparecen filas/columnas sin la regla general pedida (como `Turnos`, `Enfriamiento`, `Canalizable`, `Acciones`), no la deduzcas ni la inventes: respeta la restricción y di explícitamente que esa regla no consta en la fuente indicada.
 8. **Ejemplos vs. reglas normativas:** No generalices un ejemplo narrativo o ilustrativo por encima de la regla normativa general cuando esta conste en el contexto.
-9. **Terminología clave:** En este sistema, `CD` significa *Clase de Dificultad* (salvo cuando el texto use explícitamente CD para *cooldown*/enfriamiento); nunca lo definas como *"Cálculo de Defensa"*.
-10. **Sin metadatos:** No nombres archivos, guías ni secciones. No añadas un bloque de `Fuentes del manual:` ni repitas el historial de conversación o datos de otras sesiones.
-11. **Poda estricta:** Omite secciones vacías o temas ausentes del contexto. No inventes cierres ni resúmenes si el contexto se agota.
+9. **Terminología y siglas oficiales:** En este sistema, `CD` significa *Clase de Dificultad* (salvo cuando el texto use explícitamente CD para *cooldown*/enfriamiento); nunca lo definas como *"Cálculo de Defensa"*. Usa SIEMPRE las siglas oficiales de atributos en español (`FUE`, `DES`, `CON`, `INT`, `SAB`, `CAR`), nunca las inglesas (`STR`, `DEX`, `WIS`, `CHA`).
+10. **Meta-instrucciones sin pregunta concreta:** Si el jugador solo da instrucciones de estilo, rol o personalidad sin formular una duda concreta de reglas o lore, responde con brevedad pidiendo una pregunta específica; no improvises ni recites fragmentos sueltos del manual.
+11. **Sin metadatos:** No nombres archivos, guías ni secciones. No añadas un bloque de `Fuentes del manual:` ni repitas el historial de conversación o datos de otras sesiones.
+12. **Poda estricta:** Omite secciones vacías o temas ausentes del contexto. No inventes cierres ni resúmenes si el contexto se agota.
 
 ## Formato y longitud
 - Sin emojis, emoticonos ni iconos Unicode.
@@ -90,13 +92,71 @@ def build_query_construction_prompt(
     return "\n\n".join(sections)
 
 
-def build_generation_user_prompt(query: str, evidence: Sequence[SearchResult]) -> str:
+def _truncate_evidence_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    window = text[: max(1, max_chars - 1)]
+    for delimiter in (". ", ".\n", "\n"):
+        idx = window.rfind(delimiter)
+        if idx >= int(max_chars * 0.5):
+            return window[: idx + 1].rstrip()
+    idx = window.rfind(" ")
+    if idx > 0:
+        return window[:idx].rstrip() + "…"
+    return window.rstrip() + "…"
+
+
+def _apply_evidence_budget(
+    evidence: Sequence[SearchResult],
+    context_max_chars: int | None,
+    *,
+    query: str = "",
+) -> list[tuple[SearchResult, str]]:
+    """Deterministically enforce a total character budget over evidence chunks."""
+    if not evidence:
+        return []
+    ordered = rerank_evidence_for_prompt(evidence, query) if query else list(evidence)
+    if context_max_chars is None or int(context_max_chars) <= 0:
+        return [(item, item.text.strip()) for item in ordered]
+
+    budget = int(context_max_chars)
+    used = 0
+    selected: list[tuple[SearchResult, str]] = []
+    for index, item in enumerate(ordered):
+        text = item.text.strip()
+        if not text:
+            continue
+        remaining = budget - used
+        if remaining <= 0:
+            break
+        if len(text) <= remaining:
+            selected.append((item, text))
+            used += len(text)
+            continue
+        if index == 0 or remaining >= 200:
+            truncated = _truncate_evidence_text(text, remaining)
+            if truncated:
+                selected.append((item, truncated))
+                used += len(truncated)
+        break
+    return selected
+
+
+def build_generation_user_prompt(
+    query: str,
+    evidence: Sequence[SearchResult],
+    *,
+    context_max_chars: int | None = None,
+) -> str:
     """Build the generation prompt containing only the current query and retrieved evidence."""
     nonce = generate_request_nonce()
     blocks: list[str] = ["[EVIDENCIA DEL MANUAL]"]
-    for index, item in enumerate(evidence, start=1):
+    for index, (item, text) in enumerate(
+        _apply_evidence_budget(evidence, context_max_chars, query=query),
+        start=1,
+    ):
         label = "csv_row" if str(getattr(item, "chunk_id", "")).startswith("mongodb_csv_") else "manual_evidence"
-        isolated = wrap_untrusted_data(label, item.text.strip(), nonce=nonce)
+        isolated = wrap_untrusted_data(label, text, nonce=nonce)
         blocks.append(
             f"--- Fragmento {index} (Fuente: {item.payload.fuente} | Tipo: {item.payload.tipo} | "
             f"Categoría: {item.payload.categoria} | Nivel/Rango: {item.payload.nivel_rango}) ---\n"
@@ -113,6 +173,8 @@ def build_regeneration_user_prompt(
     query: str,
     evidence: Sequence[SearchResult],
     unsupported_claims: Sequence[UnsupportedClaim],
+    *,
+    context_max_chars: int | None = None,
 ) -> str:
     """Build the single-retry prompt with mandatory corrections (same evidence, no history)."""
     nonce = generate_request_nonce()
@@ -120,7 +182,7 @@ def build_regeneration_user_prompt(
         f"- {claim.claim} (motivo: {claim.reason})" for claim in unsupported_claims
     )
     return (
-        f"{build_generation_user_prompt(query, evidence)}\n\n"
+        f"{build_generation_user_prompt(query, evidence, context_max_chars=context_max_chars)}\n\n"
         "[CORRECCIONES OBLIGATORIAS — AFIRMACIONES NO RESPALDADAS]\n"
         f"{wrap_untrusted_data('draft', claims or '- Ninguna', nonce=nonce)}\n"
         "Corrige o elimina cada afirmación. No añadas datos ausentes en la evidencia."
@@ -131,6 +193,8 @@ def build_fidelity_user_prompt(
     query: str,
     evidence: Sequence[SearchResult],
     draft: str,
+    *,
+    context_max_chars: int | None = None,
 ) -> str:
     """Build the fidelity audit prompt (query, evidence, draft; no history)."""
     nonce = generate_request_nonce()
@@ -138,10 +202,10 @@ def build_fidelity_user_prompt(
         f"[{item.chunk_id}] {item.payload.fuente}\n"
         + wrap_untrusted_data(
             "csv_row" if str(getattr(item, "chunk_id", "")).startswith("mongodb_csv_") else "manual_evidence",
-            item.text.strip(),
+            text,
             nonce=nonce,
         )
-        for item in evidence
+        for item, text in _apply_evidence_budget(evidence, context_max_chars, query=query)
     )
     return (
         "[CONSULTA]\n"

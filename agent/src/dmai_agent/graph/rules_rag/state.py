@@ -37,6 +37,9 @@ class RulesRAGState(TypedDict, total=False):
     llm_invoked: bool
     deterministic_spell_formatted: bool
     unregistered_magic_type: bool
+    qdrant_chunks_used: int
+    csv_rows_used: int
+    csv_planner_status: str | None
     error_code: str | None
 
 

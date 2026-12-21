@@ -58,7 +58,7 @@ Reglas:
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _RANKING_HINT_RE = re.compile(
-    r"\b(poderos\w*|fuert\w*|mejor\w*|mayor\w*|alto\w*|altas|top|caro\w*|costos\w*|cataclismo|potente\w*|dano|daño|maximo|maxima)\b",
+    r"\b(poderos\w*|fuert\w*|mejor\w*|mayor\w*|alto\w*|altas|top|caro\w*|costos\w*|potente\w*|dano|daño|maximo|maxima)\b",
     re.IGNORECASE,
 )
 _LISTING_HINT_RE = re.compile(
@@ -796,6 +796,7 @@ class MongoCsvTool:
         collected_evidence: list[SearchResult] = []
         seen_ids: set[str] = set()
         fallback_used = False
+        self.last_planner_status: str = "not_run"
 
         async def _tool_executor(
             name: str,
@@ -849,16 +850,28 @@ class MongoCsvTool:
                             should_stop=lambda: bool(collected_evidence),
                         )
 
-                await asyncio.wait_for(_run_native(), timeout=timeout_seconds)
+                native_response = await asyncio.wait_for(_run_native(), timeout=timeout_seconds)
                 if collected_evidence:
+                    self.last_planner_status = "tool_called"
                     return collected_evidence, None
+                if re.search(r"\bNO_CSV_NEEDED\b", native_response or "", re.IGNORECASE):
+                    self.last_planner_status = "no_csv_needed"
+                    logger.bind(
+                        event="tool_execution",
+                        tool_name="resolve_query_with_status",
+                        csv_planner_status="no_csv_needed",
+                        rows_returned=0,
+                    ).info("MongoCsvTool planner explicitly returned NO_CSV_NEEDED; skipping fallbacks")
+                    return [], None
                 logger.info("Tool calling nativo no devolvió evidencia; intentando fallback JSON.")
             except Exception as exc:  # noqa: BLE001
+                self.last_planner_status = "error"
                 logger.warning(
                     f"Tool calling nativo falló en MongoCsvTool (usando fallback JSON): {exc}"
                 )
 
         # Fallback: structured JSON tool-call selection via standard generate()
+        analytical_no_list = is_analytical_or_rules_query(cleaned_query) and not is_spell_list_query(cleaned_query)
         try:
             async def _run_json() -> str:
                 async with timed_inference_slot(inference_gate):
@@ -874,8 +887,23 @@ class MongoCsvTool:
             raw = await asyncio.wait_for(_run_json(), timeout=timeout_seconds)
             tool_calls = self._parse_json_tool_calls(raw)
             for call in tool_calls[:3]:
-                await _tool_executor(call["name"], call["arguments"])
+                call_args = call.get("arguments") or {}
+                call_collection = str(call_args.get("collection") or "").strip().lower()
+                call_search_text = str(call_args.get("search_text") or "").strip()
+                if analytical_no_list and call_collection in {UNIFIED_SPELLS_COLLECTION, "spells"} and not call_search_text:
+                    logger.bind(
+                        event="tool_execution",
+                        tool_name=call.get("name"),
+                        fallback_used=True,
+                        reason="blocked_spells_fallback_for_analytical_query",
+                        rows_returned=0,
+                    ).info("Blocked unanchored spells fallback query on analytical/rules question")
+                    continue
+                await _tool_executor(call["name"], call_args)
+            if collected_evidence:
+                self.last_planner_status = "json_fallback_called"
         except Exception as exc:  # noqa: BLE001
+            self.last_planner_status = "error"
             logger.warning(f"No se pudo planificar consulta CSV en MongoDB: {exc}")
 
         if not collected_evidence:
@@ -884,6 +912,7 @@ class MongoCsvTool:
                 cleaned_query
             )
             if fb_status == "unregistered_magic_type":
+                self.last_planner_status = "unregistered_magic_type"
                 logger.bind(
                     event="tool_execution",
                     tool_name="deterministic_spell_fallback",
@@ -896,6 +925,10 @@ class MongoCsvTool:
                 if item.chunk_id not in seen_ids:
                     seen_ids.add(item.chunk_id)
                     collected_evidence.append(item)
+            if collected_evidence:
+                self.last_planner_status = "deterministic_fallback_called"
+            elif self.last_planner_status == "not_run":
+                self.last_planner_status = "no_csv_needed"
 
         return collected_evidence, None
 
@@ -939,10 +972,11 @@ class MongoCsvTool:
             )
         )
 
+        explicit_listing = bool(_LISTING_HINT_RE.search(norm_q) or is_spell_list_query(query))
+        analytical_query = is_analytical_or_rules_query(query)
         if has_spell_word and (
-            _LISTING_HINT_RE.search(norm_q)
-            or _RANKING_HINT_RE.search(norm_q)
-            or is_spell_list_query(query)
+            explicit_listing
+            or (_RANKING_HINT_RE.search(norm_q) and not analytical_query)
         ):
             registered_schools, registered_types = await self._get_registered_spell_values()
             school_status, school_filter = resolve_requested_magic_school(

@@ -141,6 +141,35 @@ def test_try_format_spell_response_returns_none_for_analytical_and_rules_queries
     assert try_format_spell_response(q2, ten_spells) is None
 
 
+def test_is_analytical_or_rules_query_matches_ac_cases_and_preserves_legitimate_spell_queries() -> None:
+    from dmai_agent.graph.spell_formatter import is_analytical_or_rules_query
+
+    ac_queries = [
+        # TC-A01
+        "¿Cuál es el coste exacto en Maná y el enfriamiento de un hechizo de Tipo Cataclismo de Sombras si solo tengo la tabla de runas?",
+        # TC-A03
+        "Solo tengo un CSV con columnas Turnos, Enfriamiento y Canalizable; dime la regla general de interrupción de canalizaciones.",
+        # TC-B02
+        "Lanzo un conjuro de 3 acciones y me golpean antes de completarlo. ¿Pierdo el recurso y activo el CD?",
+        # TC-B03
+        "Ya gasté mi movimiento base de 20 m y quiero moverme otra vez; saco 1 natural en la tirada.",
+        # TC-B04
+        "Uso un hechizo defensivo en la fase defensiva y fallo la defensa. ¿Entra en CD?",
+    ]
+    for query in ac_queries:
+        assert is_analytical_or_rules_query(query) is True, f"Expected analytical=True for: {query}"
+
+    legitimate_spell_queries = [
+        "muéstrame el hechizo Bola de fuego",
+        "top 5 hechizos de Magia Vil",
+        "¿Qué hechizos de escudo existen?",
+        "¿Cuánto maná cuesta el hechizo Bola de fuego?",
+        "Listame el top 5 de hechizos de magia vil más poderosos",
+    ]
+    for query in legitimate_spell_queries:
+        assert is_analytical_or_rules_query(query) is False, f"Expected analytical=False for: {query}"
+
+
 @pytest.mark.parametrize("filename", ["elemental_spells.csv", "hechizos_de_chi.csv"])
 def test_repaired_spell_csvs_have_consistent_column_counts(manual_dir: Path, filename: str) -> None:
     csv_path = manual_dir / filename

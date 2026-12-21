@@ -660,3 +660,170 @@ async def test_rules_rag_subgraph_returns_deterministic_unregistered_magic_type_
     assert result["response"] == "Ese tipo de magia no está registrada."
     assert result["llm_invoked"] is False
     assert result["sources"] == []
+
+
+def test_ranking_hint_re_does_not_match_cataclismo_alone() -> None:
+    from dmai_agent.tools.csv_mongo_tool import _RANKING_HINT_RE
+
+    tc_a01 = (
+        "¿Cuál es el coste exacto en Maná y el enfriamiento de un hechizo de "
+        "Tipo Cataclismo de Sombras si solo tengo la tabla de runas?"
+    )
+    assert _RANKING_HINT_RE.search(tc_a01) is None
+    assert _RANKING_HINT_RE.search("top 5 hechizos más poderosos") is not None
+
+
+@pytest.mark.asyncio
+async def test_resolve_query_with_status_respects_explicit_no_csv_needed_without_fallbacks(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="arcane_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Maná,Efecto\n"
+            "Cúpula arcana,Abjuración,Cataclismo,11,Escudo arcano\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+    generate_called = False
+
+    class NoCsvNeededLLM:
+        supports_tools = True
+
+        async def generate_with_tools(self, **kwargs: Any) -> str:
+            return "NO_CSV_NEEDED"
+
+        async def generate(self, **kwargs: Any) -> str:
+            nonlocal generate_called
+            generate_called = True
+            raise AssertionError("JSON fallback must not run after explicit NO_CSV_NEEDED")
+
+    items, status = await tool.resolve_query_with_status(
+        NoCsvNeededLLM(),
+        "Lanzo un conjuro de 3 acciones y me golpean antes de completarlo. ¿Pierdo el recurso y activo el CD?",
+    )
+    assert items == []
+    assert status is None
+    assert generate_called is False
+    assert tool.last_planner_status == "no_csv_needed"
+
+
+@pytest.mark.asyncio
+async def test_resolve_query_with_status_blocks_unanchored_spells_json_fallback_on_rules_query(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="arcane_spells.csv",
+        raw_text=(
+            "Nombre,Tipo,Tipo de hechizo,Maná,Efecto\n"
+            "Cúpula arcana,Abjuración,Cataclismo,11,Escudo arcano\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+
+    class BadJsonFallbackLLM:
+        supports_tools = False
+
+        async def generate(self, **kwargs: Any) -> str:
+            return json.dumps(
+                {
+                    "tool_calls": [
+                        {
+                            "name": "query_csv_collection",
+                            "arguments": {
+                                "collection": "spells",
+                                "filters": {"Escuela": "Magia Arcana"},
+                                "sort_by": "Tipo de hechizo,Maná",
+                                "sort_order": "desc",
+                                "limit": 10,
+                            },
+                        }
+                    ]
+                }
+            )
+
+    items, status = await tool.resolve_query_with_status(
+        BadJsonFallbackLLM(),
+        "Uso un hechizo defensivo en la fase defensiva y fallo la defensa. ¿Entra en CD?",
+    )
+    assert items == []
+    assert status is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Lanzo un conjuro de 3 acciones y me golpean antes de completarlo. ¿Pierdo el recurso y activo el CD?",
+        "Uso un hechizo defensivo en la fase defensiva y fallo la defensa. ¿Entra en CD?",
+    ],
+)
+async def test_rules_rag_subgraph_preserves_qdrant_and_invokes_llm_on_tc_b02_and_tc_b04(
+    query: str,
+) -> None:
+    from dmai_agent.rag.schemas import ChunkPayload, SearchResult
+
+    qdrant_chunks = [
+        SearchResult(
+            chunk_id=f"qdrant_rule_{i}",
+            text=f"Regla de combate {i}: el recurso y el enfriamiento se resuelven según el manual.",
+            score=0.5,
+            payload=ChunkPayload(
+                doc_id="guia_combate",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente=f"guia_combate.md :: regla_{i}",
+            ),
+        )
+        for i in range(3)
+    ]
+    csv_spell_rows = [
+        SearchResult(
+            chunk_id=f"mongodb_csv_spells:{i}",
+            text=(
+                f"Nombre: Hechizo {i} | Escuela: Magia Arcana | Tipo: Abjuración | "
+                f"Tipo de hechizo: Cataclismo | Maná: {10 + i}"
+            ),
+            score=1.0,
+            payload=ChunkPayload(
+                doc_id="arcane_spells",
+                tipo="hechizo",
+                categoria="magia_arcana",
+                nivel_rango="Cataclismo",
+                fuente=f"arcane_spells.csv :: Fila {i + 2}",
+            ),
+        )
+        for i in range(6)
+    ]
+
+    class StubCsvTool:
+        last_planner_status = "json_fallback_called"
+
+        async def resolve_query_with_status(self, *args: Any, **kwargs: Any):
+            return csv_spell_rows, None
+
+    def scripted_responder(system_prompt: str, user_prompt: str) -> str:
+        low = system_prompt.lower()
+        if "reescritor" in low:
+            return json.dumps({"queries": [query]})
+        if "auditor" in low:
+            return json.dumps({"supported": True, "unsupported_claims": [], "notes": None})
+        return "Respuesta basada en las reglas recuperadas de Qdrant."
+
+    subgraph = build_rules_rag_subgraph(
+        llm_client=ScriptedLLMClient(scripted_responder),
+        retriever=FakeHybridRetriever(results=qdrant_chunks),
+        csv_tool=StubCsvTool(),
+        score_threshold=0.48,
+        total_k=6,
+    )
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:dm:test-ac", "query": query, "history": []}
+    )
+    assert result["decision"] == "llm_generated"
+    assert result["llm_invoked"] is True
+    assert any(s.startswith("guia_combate.md :: ") for s in result["sources"])
+    assert "Aquí tienes los hechizos encontrados" not in result["response"]

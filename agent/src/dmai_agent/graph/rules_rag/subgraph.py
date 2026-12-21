@@ -267,6 +267,7 @@ class RulesRAGSubgraph:
             }
         )
 
+        csv_planner_status: str | None = None
         if self.csv_tool is not None:
             raw_user_query = str(state.get("query", "")).strip()
             csv_query = raw_user_query or (queries[0] if queries else "").strip()
@@ -277,6 +278,7 @@ class RulesRAGSubgraph:
                     inference_gate=self.inference_gate,
                     timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
                 )
+                csv_planner_status = getattr(self.csv_tool, "last_planner_status", None)
             else:
                 csv_items = await self.csv_tool.resolve_query_with_llm(
                     self.llm_client,
@@ -285,6 +287,7 @@ class RulesRAGSubgraph:
                     timeout_seconds=max(self.retrieval_timeout_seconds, 45.0),
                 )
                 csv_status = None
+                csv_planner_status = "tool_called" if csv_items else "no_csv_needed"
             if csv_status == "unregistered_magic_type":
                 return {
                     "retrieved_per_query": per_query,
@@ -295,6 +298,9 @@ class RulesRAGSubgraph:
                     "response": UNREGISTERED_MAGIC_TYPE_MESSAGE,
                     "llm_invoked": False,
                     "sources": [],
+                    "qdrant_chunks_used": len(bundle.items),
+                    "csv_rows_used": 0,
+                    "csv_planner_status": "unregistered_magic_type",
                 }
             if csv_items:
                 analytical_query = is_analytical_or_rules_query(csv_query)
@@ -321,6 +327,11 @@ class RulesRAGSubgraph:
                         else:
                             candidate_items = list(csv_items) + qdrant_tail
                             merged_cap = effective_cap
+                    elif analytical_query and qdrant_tail:
+                        reserved_qdrant = qdrant_tail[: min(len(qdrant_tail), max(2, self.total_k // 2))]
+                        remaining_slots = max(0, self.total_k - len(reserved_qdrant))
+                        candidate_items = list(csv_items)[:remaining_slots] + reserved_qdrant
+                        merged_cap = self.total_k
                     else:
                         candidate_items = list(csv_items) + qdrant_tail
                         merged_cap = self.total_k
@@ -349,10 +360,18 @@ class RulesRAGSubgraph:
                         "dedup_removed": bundle.dedup_removed + dedup_removed,
                     }
                 )
+        final_items = list(bundle.items)
+        csv_rows_used = sum(
+            1 for item in final_items if str(getattr(item, "chunk_id", "")).startswith("mongodb_csv_")
+        )
+        qdrant_chunks_used = len(final_items) - csv_rows_used
         return {
             "retrieved_per_query": per_query,
             "evidence": bundle,
             "max_score": bundle.max_score,
+            "qdrant_chunks_used": qdrant_chunks_used,
+            "csv_rows_used": csv_rows_used,
+            "csv_planner_status": csv_planner_status,
         }
 
     async def _node_evidence_gate(self, state: RulesRAGState) -> dict[str, Any]:
@@ -701,6 +720,10 @@ class RulesRAGSubgraph:
             merged_count=validated.get("evidence_count", 0),
             dedup_removed=getattr(bundle, "dedup_removed", 0),
             evidence_count=validated.get("evidence_count", 0),
+            sources=validated.get("sources", []),
+            qdrant_chunks_used=int(result.get("qdrant_chunks_used", 0)),
+            csv_rows_used=int(result.get("csv_rows_used", 0)),
+            csv_planner_status=result.get("csv_planner_status"),
             attempts=validated.get("attempts", 0),
             supported=getattr(result.get("fidelity"), "supported", None),
             unsupported_count=len(result.get("unsupported_claims", [])),

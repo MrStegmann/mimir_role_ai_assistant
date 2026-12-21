@@ -683,6 +683,7 @@ class AgentWorkflow:
                         self.llm_client,
                         ANTI_CONTAMINATION_SYSTEM_PROMPT,
                         user_prompt,
+                        think=False,
                         options={"repeat_penalty": 1.1, "top_k": 40, "top_p": 0.9},
                     ),
                     timeout=self.generation_timeout_seconds,

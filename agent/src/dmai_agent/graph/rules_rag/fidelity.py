@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 from loguru import logger
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from dmai_agent.concurrency.inference_gate import (
     InferenceBusyError,
@@ -20,9 +22,46 @@ from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, 
 from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
 
-_FIDELITY_NUM_PREDICT = 1024
+_FIDELITY_NUM_PREDICT = 768
 _RAW_PREVIEW_MAX_CHARS = 300
-_MIN_REPAIR_TIMEOUT_SECONDS = 1.0
+_MIN_REPAIR_TIMEOUT_SECONDS = 15.0
+
+
+class _ClaimAuditItem(BaseModel):
+    """Per-claim classification emitted by the verifier LLM."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim: str = Field(..., min_length=1)
+    status: Literal["supported", "contradicted", "invented"]
+    reason: str = Field(..., min_length=1)
+    evidence_refs: list[str] = Field(default_factory=list)
+
+
+class _FidelityAuditOutput(BaseModel):
+    """Wire-only LLM schema for per-claim fidelity auditing; supported is derived in Python."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    checks: list[_ClaimAuditItem] = Field(default_factory=list, max_length=5)
+    notes: str | None = None
+
+
+def _to_verdict(audit: _FidelityAuditOutput) -> FidelityVerdict:
+    failing = [
+        UnsupportedClaim(
+            claim=item.claim,
+            reason=item.reason,
+            evidence_refs=list(item.evidence_refs),
+        )
+        for item in audit.checks
+        if item.status in ("contradicted", "invented")
+    ]
+    return FidelityVerdict(
+        supported=len(failing) == 0,
+        unsupported_claims=failing,
+        notes=audit.notes,
+    )
 
 
 def _sanitize_raw_preview(raw: str) -> str:
@@ -61,7 +100,7 @@ async def verify_fidelity(
         draft,
         context_max_chars=context_max_chars,
     )
-    verdict_schema = FidelityVerdict.model_json_schema()
+    verdict_schema = _FidelityAuditOutput.model_json_schema()
 
     async def _invoke(user_prompt: str, call_timeout: float) -> str:
         async def _call() -> str:
@@ -90,8 +129,8 @@ async def verify_fidelity(
     started = time.monotonic()
     raw = await _invoke(prompt, timeout_seconds)
     try:
-        verdict = extract_structured_output(raw, FidelityVerdict)
-        return verdict  # type: ignore[return-value]
+        parsed = extract_structured_output(raw, _FidelityAuditOutput)
+        return _to_verdict(parsed)  # type: ignore[arg-type]
     except StructuredOutputError as first_exc:
         logger.bind(
             event="rules_rag_fidelity_parse_error",
@@ -110,14 +149,15 @@ async def verify_fidelity(
             "Tu salida anterior no fue un JSON válido que cumpla el esquema exigido.\n"
             f"Error de validación: {first_exc}\n\n"
             "Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:\n"
-            '{"supported": true|false, "unsupported_claims": [{"claim": "...", "reason": "...", "evidence_refs": []}], "notes": null}\n'
-            "Limita unsupported_claims a un máximo de 3 hallazgos críticos.\n\n"
+            '{"checks": [{"claim": "...", "status": "supported", "reason": "...", "evidence_refs": []}], "notes": null}\n'
+            'Valores permitidos para status: "supported", "contradicted" o "invented".\n'
+            "Limita checks a un máximo de 5 afirmaciones clave.\n\n"
             f"{prompt}"
         )
         repaired_raw = await _invoke(repair_prompt, remaining_timeout)
         try:
-            repaired_verdict = extract_structured_output(repaired_raw, FidelityVerdict)
-            return repaired_verdict  # type: ignore[return-value]
+            repaired_parsed = extract_structured_output(repaired_raw, _FidelityAuditOutput)
+            return _to_verdict(repaired_parsed)  # type: ignore[arg-type]
         except StructuredOutputError as second_exc:
             logger.bind(
                 event="rules_rag_fidelity_parse_error",

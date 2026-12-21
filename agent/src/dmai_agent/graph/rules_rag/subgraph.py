@@ -764,6 +764,11 @@ class RulesRAGSubgraph:
             attempts=validated.get("attempts", 0),
             supported=getattr(result.get("fidelity"), "supported", None),
             unsupported_count=len(result.get("unsupported_claims", [])),
+            unsupported_claims_preview=(
+                _sanitize_unsupported_claims_preview(result.get("unsupported_claims", []))
+                if getattr(result.get("fidelity"), "supported", None) is False
+                else []
+            ),
             deterministic_spell_formatted=bool(result.get("deterministic_spell_formatted", False)),
             llm_invoked=bool(validated.get("llm_invoked", False)),
             queue_wait_ms=round(timing["queue_wait_ms"], 2),
@@ -771,6 +776,31 @@ class RulesRAGSubgraph:
             latency_ms=latency_ms,
         ).info("rules_rag")
         return validated
+
+
+_UNSUPPORTED_PREVIEW_MAX_ITEMS = 3
+_UNSUPPORTED_PREVIEW_MAX_CHARS = 200
+
+
+def _sanitize_unsupported_claims_preview(
+    claims: Sequence[Any],
+    *,
+    max_items: int = _UNSUPPORTED_PREVIEW_MAX_ITEMS,
+    max_chars: int = _UNSUPPORTED_PREVIEW_MAX_CHARS,
+) -> list[dict[str, str]]:
+    """Return a bounded, whitespace-collapsed preview of unsupported claims for logging."""
+    previews: list[dict[str, str]] = []
+    for item in list(claims or [])[:max_items]:
+        raw_claim = item.get("claim") if isinstance(item, dict) else getattr(item, "claim", None)
+        raw_reason = item.get("reason") if isinstance(item, dict) else getattr(item, "reason", None)
+        c_text = " ".join(str(raw_claim or "").split())
+        r_text = " ".join(str(raw_reason or "").split())
+        if len(c_text) > max_chars:
+            c_text = c_text[:max_chars] + "…"
+        if len(r_text) > max_chars:
+            r_text = r_text[:max_chars] + "…"
+        previews.append({"claim": c_text, "reason": r_text})
+    return previews
 
 
 def build_rules_rag_subgraph(

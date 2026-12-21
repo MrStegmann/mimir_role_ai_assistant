@@ -22,11 +22,36 @@ _STOPWORDS = frozenset(
 )
 _EXAMPLE_MARKER_RE = re.compile(r"\bejemplo\s*(?:[a-z0-9]+|\:)", re.IGNORECASE)
 _QUERY_EXAMPLE_RE = re.compile(r"\bejemplo|ejemplos|ilustracion\b", re.IGNORECASE)
+_NORMATIVE_HEADER_RE = re.compile(
+    r"\b(?:matriz|vulnerabilidad|regla\s+general|reglas\s+generales|normativa|resumen\s+de\s+reglas|"
+    r"acciones\s+principales|fase\s+ofensiva|fase\s+defensiva|estructura\s+del\s+turno|desplazamiento\s+forzado)\b",
+    re.IGNORECASE,
+)
+_ADO_ABBR_RE = re.compile(r"\bado\b", re.IGNORECASE)
+_ATAQUE_OP_RE = re.compile(r"\bataques?\s+de\s+oportunidad\b", re.IGNORECASE)
+_FORCED_MOVE_QUERY_RE = re.compile(
+    r"\b(?:movimiento\s+base|moverme\s+otra\s+vez|volver\s+a\s+mover|segunda\s+accion\s+de\s+movimiento)\b",
+    re.IGNORECASE,
+)
+
+
+def _expand_domain_synonyms(text: str) -> str:
+    """Expand common tabletop abbreviations for lexical overlap scoring."""
+    expanded = text
+    if _ADO_ABBR_RE.search(text):
+        expanded += " ataque de oportunidad"
+    if _ATAQUE_OP_RE.search(text):
+        expanded += " ado"
+    if _FORCED_MOVE_QUERY_RE.search(text):
+        expanded += " desplazamiento forzado pifia natural atletismo"
+    return expanded
 
 
 def _norm_tokens(text: str) -> set[str]:
     decomposed = "".join(
-        ch for ch in unicodedata.normalize("NFD", text.lower()) if unicodedata.category(ch) != "Mn"
+        ch
+        for ch in unicodedata.normalize("NFD", _expand_domain_synonyms(text).lower())
+        if unicodedata.category(ch) != "Mn"
     )
     return {
         tok
@@ -36,7 +61,7 @@ def _norm_tokens(text: str) -> set[str]:
 
 
 def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
-    """Apply a gentle lexical/normative adjustment without overriding base relevance."""
+    """Apply a lexical/normative adjustment to prioritize rules over illustrative examples."""
     base = float(item.score)
     if not queries:
         return base
@@ -44,18 +69,22 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
     query_tokens = _norm_tokens(joined_query)
     if not query_tokens:
         return base
-    fuente_tokens = _norm_tokens(item.payload.fuente or "")
+    fuente = item.payload.fuente or ""
+    fuente_tokens = _norm_tokens(fuente)
     text_tokens = _norm_tokens(item.text or "")
     header_overlap = len(query_tokens & fuente_tokens) / len(query_tokens)
     body_overlap = len(query_tokens & text_tokens) / len(query_tokens)
-    adjustment = min(0.03, header_overlap * 0.025 + body_overlap * 0.015)
+    adjustment = min(0.06, header_overlap * 0.045 + body_overlap * 0.025)
+
+    if _NORMATIVE_HEADER_RE.search(fuente):
+        adjustment += 0.055
 
     asks_for_example = bool(_QUERY_EXAMPLE_RE.search(joined_query))
     if not asks_for_example and (
-        _EXAMPLE_MARKER_RE.search(item.payload.fuente or "")
+        _EXAMPLE_MARKER_RE.search(fuente)
         or _EXAMPLE_MARKER_RE.search((item.text or "")[:120])
     ):
-        adjustment -= 0.03
+        adjustment -= 0.08
     return base + adjustment
 
 
@@ -162,7 +191,14 @@ async def retrieve_and_merge(
                 if float(item.score) > float(previous.score):
                     merged[item.chunk_id] = item
 
-    ordered = sorted(merged.values(), key=lambda item: float(item.score), reverse=True)[:total_k]
+    # Select top total_k using normative reranking BEFORE cutoff so rules beat illustrative examples,
+    # then sort the selected items by raw descending score to satisfy EvidenceBundle's invariant.
+    reranked_pool = sorted(
+        merged.values(),
+        key=lambda item: _rerank_score(item, queries_used),
+        reverse=True,
+    )[:total_k]
+    ordered = sorted(reranked_pool, key=lambda item: float(item.score), reverse=True)
     max_score = max((float(item.score) for item in ordered), default=None)
 
     bundle = EvidenceBundle(

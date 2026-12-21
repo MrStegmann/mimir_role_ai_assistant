@@ -186,3 +186,47 @@ async def test_compound_query_splits_deterministically_without_llm() -> None:
     assert len(queries) == 2
     assert "Cordura" in queries[0]
     assert "Qi" in queries[1]
+
+
+async def test_compound_query_splits_on_question_boundary_tc_e03() -> None:
+    llm = ScriptedLLMClient(lambda system, user: '{"queries": ["NO DEBE USARSE"]}')
+    queries, used_history = await construct_autonomous_queries(
+        llm,
+        "¿Escala la Cordura máxima con INT/VOL? ¿Cómo sube el Qi en combate?",
+        history=[],
+    )
+    assert used_history is False
+    assert llm.calls == []
+    assert len(queries) == 2
+    assert "Cordura" in queries[0]
+    assert "Qi" in queries[1]
+
+
+async def test_version_comparison_query_splits_deterministically_tc_f02() -> None:
+    llm = ScriptedLLMClient(lambda system, user: '{"queries": ["NO DEBE USARSE"]}')
+    queries, used_history = await construct_autonomous_queries(
+        llm,
+        "¿Qué cambia en la v2.0 respecto a la v1.0 sobre la recuperación de Cordura?",
+        history=[],
+    )
+    assert used_history is False
+    assert llm.calls == []
+    assert len(queries) == 2
+    assert "v2.0" in queries[0]
+    assert "v1.0" in queries[1]
+    assert "Cordura" in queries[0]
+    assert "Cordura" in queries[1]
+
+
+async def test_forced_movement_query_adds_canonical_synonym_query_tc_b03() -> None:
+    llm = ScriptedLLMClient(lambda system, user: '{"queries": ["NO DEBE USARSE"]}')
+    queries, used_history = await construct_autonomous_queries(
+        llm,
+        "Ya gasté mi movimiento base de 20 m y quiero moverme otra vez; saco 1 natural en la tirada.",
+        history=[],
+    )
+    assert used_history is False
+    assert llm.calls == []
+    assert len(queries) == 2
+    assert "Desplazamiento Forzado" in queries[1]
+    assert "Atletismo" in queries[1]

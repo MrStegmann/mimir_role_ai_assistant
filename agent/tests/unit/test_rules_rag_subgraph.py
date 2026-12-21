@@ -49,8 +49,19 @@ class Responder:
     def _verdict_json(supported: bool, claims=None) -> str:
         return json.dumps(
             {
-                "supported": supported,
-                "unsupported_claims": claims or [],
+                "checks": (
+                    []
+                    if supported
+                    else [
+                        {
+                            "claim": c["claim"],
+                            "status": "contradicted",
+                            "reason": c["reason"],
+                            "evidence_refs": list(c.get("evidence_refs", [])),
+                        }
+                        for c in (claims or [])
+                    ]
+                ),
                 "notes": None,
             }
         )
@@ -194,7 +205,7 @@ async def test_generation_and_fidelity_never_see_history() -> None:
 
     assert result["decision"] == "llm_generated"
     rewrite_calls = [call for call in llm.calls if "reescritor" in call["system_prompt"].lower()]
-    generation_calls = [call for call in llm.calls if "dm-ai" in call["system_prompt"].lower()]
+    generation_calls = [call for call in llm.calls if "eres mímir" in call["system_prompt"].lower()]
     fidelity_calls = [call for call in llm.calls if "auditor" in call["system_prompt"].lower()]
     assert len(rewrite_calls) == 1
     assert "MARCADOR_HISTORIAL_UNO" in rewrite_calls[0]["user_prompt"]
@@ -269,7 +280,7 @@ async def test_concurrent_sessions_are_isolated() -> None:
         async def generate(self, system_prompt: str, user_prompt: str) -> str:
             self.calls.append({"system_prompt": system_prompt, "user_prompt": user_prompt})
             if "auditor" in system_prompt.lower():
-                return '{"supported": true, "unsupported_claims": [], "notes": null}'
+                return '{"checks": [], "notes": null}'
             if "reescritor" in system_prompt.lower():
                 return '{"queries": ["tema"]}'
             lines = [ln for ln in user_prompt.splitlines() if ln.strip() and not ln.strip().startswith("</untrusted_")]
@@ -679,3 +690,43 @@ async def test_temporary_unavailable_preserves_llm_invoked_and_logs_active_node(
         and rec.get("llm_invoked") is True
         for rec in records
     )
+
+
+async def test_logs_truncated_unsupported_claims_preview_on_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dmai_agent.graph.rules_rag.subgraph as subgraph_module
+
+    records: list[dict[str, object]] = []
+
+    class CaptureLogger:
+        def bind(self, **kwargs: object) -> "CaptureLogger":
+            records.append(dict(kwargs))
+            return self
+
+        def info(self, _message: str) -> None:
+            return None
+
+        def warning(self, _message: str) -> None:
+            return None
+
+    monkeypatch.setattr(subgraph_module, "logger", CaptureLogger())
+
+    long_claim = "Afirmación\n  inventada " + ("x" * 250)
+    claim = [{"claim": long_claim, "reason": "No consta\ten evidencia.", "evidence_refs": []}]
+    responder = Responder(drafts=["Inventado 1", "Inventado 2"], verdicts=[claim, claim])
+    subgraph, _retriever, _llm = build_subgraph(responder, [make_result("combate-1", 0.9)])
+
+    result = await subgraph.ainvoke(
+        {"session_key": "discord:thread:preview", "query": "¿Cómo funciona la iniciativa en combate?"}
+    )
+
+    assert result["decision"] == "no_data_cutoff"
+    final_logs = [rec for rec in records if rec.get("event") == "rules_rag" and rec.get("supported") is False]
+    assert len(final_logs) == 1
+    preview = final_logs[0].get("unsupported_claims_preview")
+    assert isinstance(preview, list) and len(preview) == 1
+    assert "\n" not in preview[0]["claim"]
+    assert preview[0]["claim"].endswith("…")
+    assert len(preview[0]["claim"]) == 201
+    assert preview[0]["reason"] == "No consta en evidencia."

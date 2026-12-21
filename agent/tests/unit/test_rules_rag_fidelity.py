@@ -30,7 +30,7 @@ EVIDENCE = [
 class _SlowLLM:
     async def generate(self, system_prompt: str, user_prompt: str) -> str:
         await asyncio.sleep(0.2)
-        return '{"supported": true, "unsupported_claims": [], "notes": null}'
+        return '{"checks": [], "notes": null}'
 
 
 class _BrokenLLM:
@@ -40,7 +40,11 @@ class _BrokenLLM:
 
 async def test_supported_verdict_accepts_fully_grounded_draft() -> None:
     llm = ScriptedLLMClient(
-        lambda system, user: '{"supported": true, "unsupported_claims": [], "notes": null}'
+        lambda system, user: (
+            '{"checks": [{"claim": "La iniciativa usa 1d10 más Agilidad", '
+            '"status": "supported", "reason": "Coincide literalmente con la evidencia", '
+            '"evidence_refs": ["chunk-iniciativa"]}], "notes": null}'
+        )
     )
     verdict = await verify_fidelity(
         llm,
@@ -58,15 +62,19 @@ async def test_supported_verdict_accepts_fully_grounded_draft() -> None:
 async def test_unsupported_claims_are_preserved() -> None:
     llm = ScriptedLLMClient(
         lambda system, user: (
-            '{"supported": false, "unsupported_claims": ['
-            '{"claim": "La iniciativa usa 1d20", "reason": "La evidencia indica 1d10", '
-            '"evidence_refs": ["chunk-iniciativa"]}], "notes": "Cifra inventada"}'
+            '{"checks": ['
+            '{"claim": "La iniciativa suma Agilidad", "status": "supported", '
+            '"reason": "Consta en la evidencia", "evidence_refs": ["chunk-iniciativa"]},'
+            '{"claim": "La iniciativa usa 1d20", "status": "contradicted", '
+            '"reason": "La evidencia indica 1d10", "evidence_refs": ["chunk-iniciativa"]}], '
+            '"notes": "Cifra inventada"}'
         )
     )
     verdict = await verify_fidelity(
         llm, "¿Iniciativa?", EVIDENCE, "La iniciativa usa 1d20 más Agilidad."
     )
     assert verdict.supported is False
+    assert len(verdict.unsupported_claims) == 1
     assert verdict.unsupported_claims[0].claim == "La iniciativa usa 1d20"
     assert verdict.unsupported_claims[0].evidence_refs == ["chunk-iniciativa"]
 
@@ -78,7 +86,7 @@ async def test_invalid_json_is_fail_closed_fr020() -> None:
     assert exc_info.value.error_code == "invalid_structured_output"
 
 
-async def test_schema_inconsistent_verdict_is_fail_closed_fr020() -> None:
+async def test_legacy_supported_field_is_rejected_by_wire_schema() -> None:
     llm = ScriptedLLMClient(
         lambda system, user: (
             '{"supported": true, "unsupported_claims": ['
@@ -91,7 +99,7 @@ async def test_schema_inconsistent_verdict_is_fail_closed_fr020() -> None:
 
 
 async def test_empty_draft_is_treated_as_unsupported_without_llm_call() -> None:
-    llm = ScriptedLLMClient(lambda system, user: '{"supported": true, "unsupported_claims": [], "notes": null}')
+    llm = ScriptedLLMClient(lambda system, user: '{"checks": [], "notes": null}')
     verdict = await verify_fidelity(llm, "q", EVIDENCE, "   ")
     assert verdict.supported is False
     assert verdict.unsupported_claims
@@ -134,8 +142,8 @@ async def test_verify_fidelity_passes_json_schema_format_and_repairs_once() -> N
         def __init__(self) -> None:
             self.calls: list[dict[str, object]] = []
             self._responses = [
-                '{"supported": false, "unsupported_claims": [{"claim": "truncado',
-                '{"supported": false, "unsupported_claims": [{"claim": "x", "reason": "y", "evidence_refs": []}], "notes": "reparado"}',
+                '{"checks": [{"claim": "truncado',
+                '{"checks": [{"claim": "x", "status": "invented", "reason": "y", "evidence_refs": []}], "notes": "reparado"}',
             ]
 
         async def generate(
@@ -166,9 +174,18 @@ async def test_verify_fidelity_passes_json_schema_format_and_repairs_once() -> N
     assert verdict.notes == "reparado"
     assert len(llm.calls) == 2
     assert isinstance(llm.calls[0]["format"], dict)
-    assert llm.calls[0]["options"] == {"num_predict": 1024}
+    assert "checks" in llm.calls[0]["format"].get("properties", {})
+    assert "violations" not in llm.calls[0]["format"].get("properties", {})
+    assert "supported" not in llm.calls[0]["format"].get("properties", {})
+    assert llm.calls[0]["options"] == {"num_predict": 768}
     assert isinstance(llm.calls[1]["format"], dict)
     assert "salida anterior" in str(llm.calls[1]["user_prompt"]).lower()
+
+
+def test_min_repair_timeout_threshold_is_raised() -> None:
+    from dmai_agent.graph.rules_rag.fidelity import _MIN_REPAIR_TIMEOUT_SECONDS
+
+    assert _MIN_REPAIR_TIMEOUT_SECONDS == 15.0
 
 
 def test_evidence_prompts_respect_context_max_chars() -> None:

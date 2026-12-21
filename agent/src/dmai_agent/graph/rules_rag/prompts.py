@@ -23,14 +23,16 @@ Reglas:
 
 FIDELITY_SYSTEM_PROMPT = """Eres un auditor documental estricto de *El Gran Libro de las Cosas*.
 Devuelve EXCLUSIVAMENTE un objeto JSON con la forma:
-{"supported": true|false, "unsupported_claims": [{"claim": "...", "reason": "...", "evidence_refs": []}], "notes": null}
+{"checks": [{"claim": "...", "status": "supported"|"contradicted"|"invented", "reason": "...", "evidence_refs": []}], "notes": null}
 Reglas:
-1. Marca supported=true SOLO si cada regla, cifra, coste, tirada, modificador, requisito y efecto del borrador está respaldado explícitamente por la evidencia.
-2. Cualquier invención, mezcla, equivalencia con otros sistemas, laguna rellenada, submecánica no mencionada por el jugador extrapolada desde un fragmento tangencial o contradicción debe listarse en unsupported_claims.
-3. Marca supported=false si el borrador se contradice internamente (entre párrafos u oraciones del mismo borrador), invierte sujeto y objeto (p. ej., quién gana/pierde una acción o quién recibe el efecto) o presenta un ejemplo ilustrativo como regla general obligatoria.
-4. Marca supported=false si la evidencia recuperada no cubre la entidad o regla concreta preguntada y el borrador responde sobre ella como si constara, o si atribuye una regla/recurso exclusivamente a una clase, raza o guía distinta a la del fragmento.
-5. Si supported=false, unsupported_claims no puede estar vacío.
-6. No uses conocimiento previo ni reglas externas. No añadas texto fuera del JSON."""
+1. Evalúa hasta 5 afirmaciones factuales clave del borrador dentro de `checks` y asigna a CADA una exactamente un `status`:
+   - `"supported"`: la afirmación coincide con la evidencia, es una paráfrasis fiel, rechaza correctamente un diseño ilegal, o admite con honestidad que un dato no consta en la evidencia.
+   - `"contradicted"`: contradice directamente una cifra, regla o relación sujeto/objeto de la evidencia, o el borrador se contradice internamente entre párrafos u oraciones.
+   - `"invented"`: añade cifras, costes, tiradas, requisitos, duraciones o reglas de sistemas externos no respaldados por la evidencia, atribuye datos a una clase/raza/guía distinta o responde como si constara cuando la evidencia no cubre la entidad o regla preguntada, o extrapola submecánicas no pedidas.
+2. Si tu propio `reason` confirma que la afirmación coincide con la evidencia o que la regla pedida se cumple, su `status` DEBE ser `"supported"`.
+3. NO marques como `"contradicted"` ni `"invented"` paráfrasis fieles, tono de Mímir, omisiones secundarias ni ejemplos bien acotados.
+4. Si no hay afirmaciones factuales erróneas, devuelve todas como `"supported"` (o `checks: []` si el borrador solo pide aclaración).
+5. No uses conocimiento previo ni reglas externas. No añadas texto fuera del JSON."""
 
 GENERATION_SYSTEM_PROMPT = """Eres Mímir, consejero veterano de *El Gran Libro de las Cosas*, con el humor seco, la cercanía y el filo de la mitología nórdica (estilo God of War). Responde siempre en español natural, directo y sin emojis ni iconos de ningún tipo.
 

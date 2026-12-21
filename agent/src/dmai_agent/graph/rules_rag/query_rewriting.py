@@ -49,9 +49,40 @@ def history_reference_required(query: str) -> bool:
 
 
 _COMPOUND_CLAUSE_SPLIT_RE = re.compile(
-    r"\s*(?:;\s*|\by\s+(?=(?:cómo|como|qué|que|cuál|cual|cuándo|cuando|dónde|donde|se\s+diferencia|diferencia)\b))",
+    r"\s*(?:\?\s*¿|;\s*|\by\s+(?=(?:cómo|como|qué|que|cuál|cual|cuándo|cuando|dónde|donde|se\s+diferencia|diferencia)\b))",
     re.IGNORECASE,
 )
+_VERSION_TOKEN_RE = re.compile(r"\bv\d+(?:\.\d+)+\b", re.IGNORECASE)
+_FORCED_MOVEMENT_EXPANSION_RE = re.compile(
+    r"\b(?:movimiento\s+base|moverme\s+otra\s+vez|volver\s+a\s+mover|desplazamiento\s+forzado)\b",
+    re.IGNORECASE,
+)
+_FORCED_MOVEMENT_SYNONYM_QUERY = (
+    "Desplazamiento Forzado 2.ª vez en el turno movimiento pifia natural 1d20 Fuerza Atletismo"
+)
+
+
+def _split_version_comparison_query(cleaned: str) -> list[str] | None:
+    """Decompose queries comparing two explicit manual versions into one query per version."""
+    versions: list[str] = []
+    for match in _VERSION_TOKEN_RE.finditer(cleaned):
+        ver = match.group(0).lower()
+        if ver not in versions:
+            versions.append(ver)
+    if len(versions) < 2:
+        return None
+    v1, v2 = versions[0], versions[1]
+    base_topic = _VERSION_TOKEN_RE.sub("", cleaned)
+    base_topic = re.sub(
+        r"\b(?:respecto\s+a\s+la|comparar|comparativa|entre|diferencias?|cambios?|cambia|frente\s+a|vs\.?|y|la|en|de)\b",
+        " ",
+        base_topic,
+        flags=re.IGNORECASE,
+    )
+    base_topic = re.sub(r"\s+", " ", base_topic).strip(" ¿?¡!.,;:")
+    if len(base_topic.split()) < 2:
+        return None
+    return [f"{base_topic} {v1}", f"{base_topic} {v2}"]
 
 
 def _split_compound_query(query: str) -> list[str]:
@@ -59,11 +90,16 @@ def _split_compound_query(query: str) -> list[str]:
     cleaned = re.sub(r"\s+", " ", (query or "").strip())
     if not cleaned or len(cleaned.split()) < 7:
         return [cleaned] if cleaned else []
+    if _FORCED_MOVEMENT_EXPANSION_RE.search(cleaned):
+        return [cleaned, _FORCED_MOVEMENT_SYNONYM_QUERY]
     parts = [part.strip(" ¿?¡!.,;") for part in _COMPOUND_CLAUSE_SPLIT_RE.split(cleaned)]
     substantive = [part for part in parts if len(part.split()) >= 3]
-    if len(substantive) < 2:
-        return [cleaned]
-    return substantive[:2]
+    if len(substantive) >= 2:
+        return substantive[:2]
+    version_parts = _split_version_comparison_query(cleaned)
+    if version_parts:
+        return version_parts
+    return [cleaned]
 
 
 def _fallback_queries(query: str) -> list[str]:

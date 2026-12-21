@@ -233,3 +233,55 @@ async def test_reranking_prefers_normative_section_over_example_block() -> None:
     # Prompt ordering prefers normative section over illustrative example block
     reranked = rerank_evidence_for_prompt(bundle.items, "ataque de oportunidad runas tipo 1")
     assert [item.chunk_id for item in reranked] == ["normativa", "ejemplo-b"]
+
+
+async def test_pre_cutoff_normative_reranking_prevents_example_from_evicting_rule() -> None:
+    items = [
+        make_result(
+            "ejemplo-b",
+            0.60,
+            fuente="guia_runas.md :: Ejemplo B",
+            text="Ejemplo B: un mago graba una runa cerca de un enemigo y recibe AdO.",
+        ),
+        make_result(
+            "normativa-matriz",
+            0.55,
+            fuente="guia_runas.md :: 1.5 Matriz Maestra de Vulnerabilidad",
+            text="Regla general: grabar runas Tipo 1 junto a enemigos no provoca ataque de oportunidad.",
+        ),
+    ]
+    retriever = _StaticRetriever(items)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["¿Una runa Tipo 1 provoca AdO al grabarla?"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["normativa-matriz"]
+
+
+async def test_pre_cutoff_reranking_prefers_forced_movement_rule_tc_b03() -> None:
+    items = [
+        make_result(
+            "desplazamiento-duplicado",
+            0.60,
+            fuente="guia_naturaleza.md :: Formas Druídicas",
+            text="Desplazamiento duplicado: en forma de lobo pasas de 20 m a 40 m.",
+        ),
+        make_result(
+            "acciones-principales",
+            0.55,
+            fuente="gu_a_oficial_de_combate_v1_0.md :: Acciones Principales",
+            text="Desplazamiento Forzado (2.ª vez en el turno): 1d20 + Fuerza + Atletismo. Pifia Natural (1): 0 m.",
+        ),
+    ]
+    retriever = _StaticRetriever(items)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["Ya gasté mi movimiento base de 20 m y quiero moverme otra vez; saco 1 natural en la tirada."],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["acciones-principales"]

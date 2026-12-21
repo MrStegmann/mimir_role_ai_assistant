@@ -284,7 +284,7 @@ async def test_rules_rag_subgraph_answers_csv_query_even_when_qdrant_returns_emp
                 }
             )
         if "auditor documental" in system_prompt.lower():
-            return json.dumps({"supported": True, "unsupported_claims": [], "notes": None})
+            return json.dumps({"checks": [], "notes": None})
         return "Bola de fuego es un hechizo Básico que cuesta 5 de Maná, 2 acciones y hace 1d8 + Arcano."
 
     llm = ScriptedLLMClient(scripted_responder)
@@ -348,7 +348,7 @@ async def test_ingest_csv_directory_imports_real_manual_csvs(
     assert "arcane_spells" not in names
     assert "shadow_spells" not in names
     assert "rasgos_positivos" in names
-    assert "strength_skills" in names
+    assert "cat_logo_de_habilidades_de_fuerza" in names
 
     # Verify Elune spells were not duplicated in 'spells'
     _, elune_rows = await csv_store.query_collection("spells", search_text="Fuego Estelar Menor")
@@ -810,7 +810,7 @@ async def test_rules_rag_subgraph_preserves_qdrant_and_invokes_llm_on_tc_b02_and
         if "reescritor" in low:
             return json.dumps({"queries": [query]})
         if "auditor" in low:
-            return json.dumps({"supported": True, "unsupported_claims": [], "notes": None})
+            return json.dumps({"checks": [], "notes": None})
         return "Respuesta basada en las reglas recuperadas de Qdrant."
 
     subgraph = build_rules_rag_subgraph(

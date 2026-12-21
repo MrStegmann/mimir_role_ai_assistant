@@ -60,8 +60,21 @@ class RouteResponder:
             verdict = self.verdicts[min(self._v, len(self.verdicts) - 1)]
             self._v += 1
             if verdict is True:
-                return '{"supported": true, "unsupported_claims": [], "notes": null}'
-            return json.dumps({"supported": False, "unsupported_claims": verdict, "notes": None})
+                return '{"checks": [], "notes": null}'
+            return json.dumps(
+                {
+                    "checks": [
+                        {
+                            "claim": c["claim"],
+                            "status": "contradicted",
+                            "reason": c["reason"],
+                            "evidence_refs": list(c.get("evidence_refs", [])),
+                        }
+                        for c in verdict
+                    ],
+                    "notes": None,
+                }
+            )
         draft = self.drafts[min(self._d, len(self.drafts) - 1)]
         self._d += 1
         return draft
@@ -175,7 +188,7 @@ async def test_us4_single_retry_then_fr017_on_second_failure(
     assert result["response"] == INSUFFICIENT_EVIDENCE_MESSAGE
     assert result["attempts"] == 2
     generation_calls = [
-        call for call in llm.calls if "dm-ai" in call["system_prompt"].lower()
+        call for call in llm.calls if "eres mímir" in call["system_prompt"].lower()
     ]
     assert len(generation_calls) == 2  # initial + exactly one retry
 

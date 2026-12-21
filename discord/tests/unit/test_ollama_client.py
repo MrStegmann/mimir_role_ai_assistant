@@ -345,3 +345,128 @@ async def test_ollama_client_sends_think_flag_when_configured() -> None:
     assert "think" not in captured_requests[0]
     assert captured_requests[1]["think"] is False
     assert captured_requests[2]["think"] is True
+
+
+async def test_fetch_guarded_context_sends_full_payload_and_respects_timeout_default_branch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default http_client=None branch sends recent_history (without manual footer) and honors timeout_seconds."""
+    captured: list[tuple[str, dict[str, object], float | None]] = []
+    created_timeouts: list[float | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/agent/context"
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((str(request.url), body, created_timeouts[-1]))
+        return httpx.Response(
+            200,
+            json={
+                "session_key": body["session_key"],
+                "intent": "rules_qa",
+                "decision": "grounded_rag",
+                "allow_llm": True,
+                "system_prompt": "sys",
+                "user_prompt": "usr",
+            },
+        )
+
+    real_async_client = httpx.AsyncClient
+
+    def fake_async_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        timeout = kwargs.get("timeout")
+        if isinstance(timeout, httpx.Timeout):
+            created_timeouts.append(timeout.read)
+        else:
+            created_timeouts.append(None)
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_async_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake_async_client)
+
+    client = OllamaClient(
+        base_url="http://ollama.test:11434",
+        model="test-ollama-model",
+        http_client=real_async_client(
+            base_url="http://ollama.test:11434",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    try:
+        history = [
+            OllamaChatMessage(role="user", content="¿Qué hace Bola de fuego?"),
+            OllamaChatMessage(
+                role="assistant",
+                content="Inflige daño de fuego.\n\nFuentes del manual: PHB p. 241",
+            ),
+        ]
+        result = await client.fetch_guarded_context(
+            context_api_url="http://rag.test:8000",
+            session_key="discord:dm:236979373134184449",
+            query="¿Y su alcance?",
+            recent_history=history,
+            timeout_seconds=45.0,
+        )
+    finally:
+        await client.aclose()
+
+    assert result.session_key == "discord:dm:236979373134184449"
+    assert len(captured) == 1
+    _, body, read_timeout = captured[0]
+    assert read_timeout == 45.0
+    assert body == {
+        "session_key": "discord:dm:236979373134184449",
+        "query": "¿Y su alcance?",
+        "recent_history": [
+            {"role": "user", "content": "¿Qué hace Bola de fuego?"},
+            {"role": "assistant", "content": "Inflige daño de fuego."},
+        ],
+    }
+
+
+async def test_fetch_guarded_context_sends_full_payload_with_injected_client() -> None:
+    """Injected http_client branch sends complete payload including recent_history."""
+    captured_bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/agent/context"
+        body = json.loads(request.content.decode("utf-8"))
+        captured_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "session_key": body["session_key"],
+                "intent": "rules_qa",
+                "decision": "grounded_rag",
+                "allow_llm": True,
+                "system_prompt": "sys",
+                "user_prompt": "usr",
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(base_url="http://rag.test:8000", transport=transport) as injected:
+        client = OllamaClient(
+            base_url="http://ollama.test:11434",
+            model="test-ollama-model",
+            http_client=injected,
+        )
+        await client.fetch_guarded_context(
+            context_api_url="http://rag.test:8000",
+            session_key="discord:dm:1",
+            query="¿Qué rango tiene?",
+            recent_history=[
+                OllamaChatMessage(role="user", content="Háblame de Misil mágico."),
+            ],
+            http_client=injected,
+        )
+
+    assert captured_bodies == [
+        {
+            "session_key": "discord:dm:1",
+            "query": "¿Qué rango tiene?",
+            "recent_history": [
+                {"role": "user", "content": "Háblame de Misil mágico."},
+            ],
+        }
+    ]

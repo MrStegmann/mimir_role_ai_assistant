@@ -443,9 +443,19 @@ def _coalesce_h2_subsections(
     return coalesced
 
 
+def _strip_yaml_frontmatter(raw_text: str) -> str:
+    """Strip leading YAML frontmatter block (--- ... ---) so it is not parsed as Markdown content."""
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.startswith("---\n"):
+        end_idx = normalized.find("\n---\n", 4)
+        if end_idx != -1:
+            return normalized[end_idx + 5 :].lstrip("\n")
+    return normalized
+
+
 def chunk_markdown_file(file_path: Path, max_chars: int = 1800) -> list[ChunkUnit]:
     """Split a Markdown manual file by heading hierarchy while keeping tables and stat blocks intact."""
-    raw_text = file_path.read_text(encoding="utf-8-sig")
+    raw_text = _strip_yaml_frontmatter(file_path.read_text(encoding="utf-8-sig"))
     doc_id = normalize_doc_id(file_path.name)
 
     # Handle .md files in docs/manual/ that actually store raw CSV data

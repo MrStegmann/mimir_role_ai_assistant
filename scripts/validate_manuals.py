@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
+import io
 import re
 import sys
 from pathlib import Path
@@ -21,8 +23,9 @@ REQUIRED_FIELDS = (
     "source_type",
     "content_hash",
 )
+CSV_MANIFEST_NAME = "_manifest.csv_meta.yaml"
 VALID_STATUSES = {"active", "deprecated", "draft"}
-HTML_TAG_RE = re.compile(r"<\s*/?\s*(?:br|p|div|span|table|tr|td|th|b|i|em|strong|ul|ol|li|a)\b[^>]*>", re.IGNORECASE)
+HTML_TAG_RE = re.compile(r"<\s*/?\s*(?:br|p|div|span|table|tr|td|th|b|i|em|strong|ul|ol|li|a|img|hp)\b[^>]*>", re.IGNORECASE)
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 MAX_SECTION_TOKENS = 800
@@ -150,8 +153,142 @@ def validate_file(path: Path) -> tuple[list[str], dict[str, Any] | None]:
     return errors, fm
 
 
+def validate_csv_directory(manual_dir: Path) -> tuple[int, int]:
+    """Validate all .csv catalogs in manual_dir against _manifest.csv_meta.yaml and RFC 4180."""
+    csv_files = sorted(manual_dir.glob("*.csv"))
+    manifest_path = manual_dir / CSV_MANIFEST_NAME
+    if not csv_files:
+        return 0, 0
+
+    total_errors = 0
+    manifest_by_file: dict[str, dict[str, Any]] = {}
+    if not manifest_path.exists():
+        print(f"[FAIL] {CSV_MANIFEST_NAME}")
+        print(f"  - Falta archivo manifiesto sidecar: {CSV_MANIFEST_NAME}")
+        total_errors += 1
+    else:
+        try:
+            manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            print(f"[FAIL] {CSV_MANIFEST_NAME}")
+            print(f"  - Error YAML en manifiesto: {exc}")
+            total_errors += 1
+            manifest = None
+        if isinstance(manifest, dict) and isinstance(manifest.get("catalogs"), list):
+            for entry in manifest["catalogs"]:
+                if isinstance(entry, dict) and entry.get("file"):
+                    manifest_by_file[str(entry["file"])] = entry
+        else:
+            print(f"[FAIL] {CSV_MANIFEST_NAME}")
+            print("  - El manifiesto debe contener una lista 'catalogs'.")
+            total_errors += 1
+
+    seen_active_hashes: dict[str, Path] = {}
+    seen_active_doc_ids: dict[str, Path] = {}
+    seen_row_ids: dict[str, str] = {}
+    seen_entities_by_name: dict[str, set[str]] = {}
+
+    for path in csv_files:
+        errs: list[str] = []
+        raw_bytes = path.read_bytes()
+
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            errs.append("Contiene BOM UTF-8.")
+        if b"\r" in raw_bytes:
+            errs.append("Contiene finales de línea CRLF/CR (debe ser LF).")
+
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            errs.append(f"Error de decodificación UTF-8: {exc}")
+            total_errors += len(errs)
+            print(f"[FAIL] {path.name}")
+            for err in errs:
+                print(f"  - {err}")
+            continue
+
+        if CONTROL_CHAR_RE.search(raw_text):
+            errs.append("Contiene caracteres de control no permitidos.")
+
+        meta = manifest_by_file.get(path.name)
+        if not meta:
+            errs.append(f"Sin entrada en {CSV_MANIFEST_NAME}.")
+        else:
+            for field in REQUIRED_FIELDS:
+                val = meta.get(field)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    errs.append(f"Campo obligatorio ausente en manifiesto: '{field}'.")
+            status = meta.get("status")
+            if status not in VALID_STATUSES:
+                errs.append(f"Valor inválido para 'status' en manifiesto: {status!r}.")
+            expected_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+            if meta.get("content_hash") != expected_hash:
+                errs.append(
+                    f"content_hash no coincide (manifiesto={meta.get('content_hash')}, calculado={expected_hash})."
+                )
+            doc_id = str(meta.get("doc_id", ""))
+            if status == "active":
+                if doc_id in seen_active_doc_ids:
+                    errs.append(f"doc_id activo duplicado '{doc_id}' (también en {seen_active_doc_ids[doc_id].name}).")
+                elif doc_id:
+                    seen_active_doc_ids[doc_id] = path
+                if expected_hash in seen_active_hashes:
+                    errs.append(f"Colisión de content_hash activo con {seen_active_hashes[expected_hash].name}.")
+                else:
+                    seen_active_hashes[expected_hash] = path
+
+        # RFC 4180 strict parse
+        try:
+            rows = list(csv.reader(io.StringIO(raw_text, newline="")))
+        except csv.Error as exc:
+            errs.append(f"Error RFC 4180 al parsear CSV: {exc}")
+            rows = []
+
+        if not rows:
+            errs.append("Archivo CSV vacío.")
+        else:
+            header = rows[0]
+            if "id" not in header:
+                errs.append("Falta columna obligatoria 'id'.")
+            id_idx = header.index("id") if "id" in header else -1
+            name_idx = header.index("nombre") if "nombre" in header else -1
+            doc_id_label = str(meta.get("doc_id", path.stem)) if meta else path.stem
+
+            for lineno, row in enumerate(rows[1:], start=2):
+                if len(row) != len(header):
+                    errs.append(
+                        f"Línea {lineno}: número de columnas inválido ({len(row)} != {len(header)})."
+                    )
+                    continue
+                for col_i, cell in enumerate(row):
+                    if HTML_TAG_RE.search(cell):
+                        errs.append(f"Línea {lineno} col '{header[col_i]}': HTML/XML residual detectado.")
+                if id_idx >= 0:
+                    rid = row[id_idx].strip()
+                    if not rid:
+                        errs.append(f"Línea {lineno}: columna 'id' vacía.")
+                    elif rid in seen_row_ids:
+                        errs.append(f"Línea {lineno}: 'id' duplicado '{rid}' (ya visto en {seen_row_ids[rid]}).")
+                    else:
+                        seen_row_ids[rid] = path.name
+                if name_idx >= 0:
+                    entity_name = row[name_idx].strip()
+                    if entity_name:
+                        seen_entities_by_name.setdefault(entity_name, set()).add(doc_id_label)
+
+        if errs:
+            total_errors += len(errs)
+            print(f"[FAIL] {path.name}")
+            for err in errs:
+                print(f"  - {err}")
+        else:
+            print(f"[OK]   {path.name} ({max(0, len(rows) - 1)} filas)")
+
+    return len(csv_files), total_errors
+
+
 def validate_directory(manual_dir: Path) -> int:
-    """Validate all .md manuals in manual_dir and check cross-document uniqueness."""
+    """Validate all .md manuals and .csv catalogs in manual_dir and check cross-document uniqueness."""
     if not manual_dir.exists() or not manual_dir.is_dir():
         print(f"ERROR: Directorio no encontrado: {manual_dir}", file=sys.stderr)
         return 2
@@ -194,7 +331,13 @@ def validate_directory(manual_dir: Path) -> int:
         else:
             print(f"[OK]   {path.name}")
 
-    print(f"\nResumen: {len(md_files)} manuales revisados, {total_errors} errores.")
+    csv_count, csv_errors = validate_csv_directory(manual_dir)
+    total_errors += csv_errors
+
+    print(
+        f"\nResumen: {len(md_files)} manuales MD y {csv_count} catálogos CSV revisados, "
+        f"{total_errors} errores."
+    )
     return 0 if total_errors == 0 else 1
 
 

@@ -19,10 +19,13 @@ from dmai_agent.persistence.schemas import (
     CharacterSheet,
     ConversationTurn,
     HistorySearchResult,
+    PendingDisambiguation,
     SavedNote,
     SessionSummary,
     derive_channel_type,
 )
+
+_UNSET: Any = object()
 
 
 class MongoPersistenceService:
@@ -184,6 +187,33 @@ class MongoPersistenceService:
             )
             return [], None, False, False
 
+    async def get_pending_disambiguation(
+        self,
+        session_key: str,
+    ) -> tuple[PendingDisambiguation | None, bool]:
+        """Return (pending_disambiguation, persistence_available) strictly scoped to session_key."""
+        scoped_key = self._validate_session_key(session_key)
+        try:
+            session_doc = await self.sessions_col.find_one({"session_key": scoped_key})
+            if not session_doc or session_doc.get("session_key", scoped_key) != scoped_key:
+                return None, True
+            raw_pending = session_doc.get("pending_disambiguation")
+            if raw_pending is None:
+                return None, True
+            try:
+                pending = PendingDisambiguation.model_validate(raw_pending)
+            except Exception as exc:
+                logger.warning(
+                    f"Estado pending_disambiguation inválido en sesión {scoped_key}; se ignora: {exc}"
+                )
+                return None, True
+            return pending, True
+        except PyMongoError as exc:
+            logger.warning(
+                f"MongoDB no disponible en get_pending_disambiguation ({scoped_key}): {exc}"
+            )
+            return None, False
+
     async def save_turn(
         self,
         session_key: str,
@@ -193,6 +223,7 @@ class MongoPersistenceService:
         character_sheet: CharacterSheet | None,
         pending_reset_confirmation: bool = False,
         window: int = 10,
+        pending_disambiguation: Any = _UNSET,
     ) -> bool:
         """Persist conversation turn (truncated to window*2) and upsert 1:1 active CharacterSheet if provided."""
         session_key = self._validate_session_key(session_key)
@@ -218,11 +249,25 @@ class MongoPersistenceService:
                 existing_msgs: list[dict[str, Any]] = []
                 created_at = now
                 active_character_id: str | None = None
+                resolved_pending_disambiguation: PendingDisambiguation | None = None
 
                 if existing_session:
                     existing_msgs = list(existing_session.get("recent_messages", []))
                     created_at = existing_session.get("created_at", now)
                     active_character_id = existing_session.get("active_character_id")
+                    if pending_disambiguation is _UNSET:
+                        raw_existing_pending = existing_session.get("pending_disambiguation")
+                        if raw_existing_pending is not None:
+                            try:
+                                resolved_pending_disambiguation = PendingDisambiguation.model_validate(
+                                    raw_existing_pending
+                                )
+                            except Exception:
+                                resolved_pending_disambiguation = None
+                    else:
+                        resolved_pending_disambiguation = pending_disambiguation
+                elif pending_disambiguation is not _UNSET:
+                    resolved_pending_disambiguation = pending_disambiguation
 
                 if character_sheet is not None:
                     character_sheet.session_key = session_key
@@ -251,6 +296,7 @@ class MongoPersistenceService:
                     recent_messages=[ConversationTurn.model_validate(m) for m in updated_msgs],
                     active_character_id=active_character_id,
                     pending_reset_confirmation=pending_reset_confirmation,
+                    pending_disambiguation=resolved_pending_disambiguation,
                     created_at=created_at,
                     updated_at=now,
                 )
@@ -290,6 +336,7 @@ class MongoPersistenceService:
                         "$set": {
                             "active_character_id": new_sheet.character_id,
                             "pending_reset_confirmation": False,
+                            "pending_disambiguation": None,
                             "updated_at": now,
                         }
                     },

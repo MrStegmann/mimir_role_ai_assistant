@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Literal, TypedDict
 
-from dmai_agent.persistence.schemas import CharacterSheet, ConversationTurn
+from dmai_agent.persistence.schemas import (
+    CharacterSheet,
+    ConversationTurn,
+    DisambiguationOption,
+    PendingDisambiguation,
+)
 from dmai_agent.rag.schemas import SearchResult
 
 IntentType = Literal["greeting", "out_of_domain", "character_creation", "rules_query"]
@@ -18,6 +23,8 @@ DecisionType = Literal[
     "sheet_action",
     "system_busy",
     "temporary_unavailable",
+    "disambiguation_requested",
+    "disambiguation_cancelled",
 ]
 
 
@@ -33,6 +40,9 @@ class AgentGraphState(TypedDict, total=False):
     character_sheet: CharacterSheet | None
     document_catalog: list[dict[str, str]]
     pending_reset_confirmation: bool
+    pending_disambiguation: PendingDisambiguation | None
+    disambiguation_source_mode: Literal["rules_only", "spells_only", "both"] | None
+    disambiguation_selected_options: list[DisambiguationOption]
     retrieved_docs: list[SearchResult]
     valid_docs: list[SearchResult]
     evaluated_scores: list[float]

@@ -123,6 +123,14 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
         adjustment += 0.06
 
     if (
+        _RUNA_WORD_RE.search(joined_query)
+        and (_ADO_ABBR_RE.search(joined_query) or _ATAQUE_OP_RE.search(joined_query))
+        and "ataque de oportunidad" in raw_text.lower()
+        and "tipos 1 a 4" in raw_text.lower()
+    ):
+        adjustment += 0.12
+
+    if (
         _QUERY_COMBAT_INTERRUPT_RE.search(joined_query)
         and not _QUERY_CREATION_RE.search(joined_query)
         and (
@@ -130,7 +138,7 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
             or _CREATION_WORKFLOW_RE.search(raw_text)
         )
     ):
-        adjustment -= 0.08
+        adjustment -= 0.25
 
     asks_for_example = bool(_QUERY_EXAMPLE_RE.search(joined_query))
     if not asks_for_example and (
@@ -245,10 +253,26 @@ async def retrieve_and_merge(
                 if float(item.score) > float(previous.score):
                     merged[item.chunk_id] = item
 
+    # Evict spell/rune-creation workflow distraction chunks on combat-interruption queries
+    # when non-creation alternatives exist (otherwise they can survive top-k when few chunks >= threshold).
+    joined_query = " ".join(queries_used)
+    candidates = list(merged.values())
+    if _QUERY_COMBAT_INTERRUPT_RE.search(joined_query) and not _QUERY_CREATION_RE.search(joined_query):
+        non_creation = [
+            item
+            for item in candidates
+            if not (
+                _CREATION_WORKFLOW_RE.search(item.payload.fuente or "")
+                or _CREATION_WORKFLOW_RE.search(item.text or "")
+            )
+        ]
+        if non_creation:
+            candidates = non_creation
+
     # Select top total_k using normative reranking BEFORE cutoff so rules beat illustrative examples,
     # then sort the selected items by raw descending score to satisfy EvidenceBundle's invariant.
     reranked_pool = sorted(
-        merged.values(),
+        candidates,
         key=lambda item: _rerank_score(item, queries_used),
         reverse=True,
     )[:total_k]

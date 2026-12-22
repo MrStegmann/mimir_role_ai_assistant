@@ -450,3 +450,55 @@ async def test_pre_cutoff_reranking_penalizes_spell_creation_checklist_on_tc_b02
     )
     assert [item.chunk_id for item in bundle.items] == ["regla-interrupcion"]
 
+
+async def test_tc_b02_evicts_creation_workflow_from_top_total_k_6() -> None:
+    """Even when few chunks clear threshold, creation-workflow checklist is evicted on TC-B02."""
+    query = "Lanzo un conjuro de 3 acciones y me golpean antes de completarlo. ¿Pierdo el recurso y activo el CD?"
+    checklist = make_result(
+        "auditoria-hechizos",
+        0.5244,
+        fuente="gu_a_de_creaci_n_y_balance_de_hechizos_v1_0.md :: 5. Flujo de Trabajo Paso a Paso para Crear un Hechizo",
+        text="Paso 5 — Auditoría de Seguridad (Checklist): ¿Si inflige más de 14 de daño promedio (M >= 4)?",
+    )
+    others = [
+        make_result(f"combat-{i}", 0.50 - i * 0.04, text="Regla de combate / interrupción.")
+        for i in range(6)
+    ]
+    bundle, _ = await retrieve_and_merge(
+        _StaticRetriever([checklist, *others]),
+        [query],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    assert len(bundle.items) == 6
+    assert "auditoria-hechizos" not in [item.chunk_id for item in bundle.items]
+
+
+async def test_tc_d01_surfaces_vulnerability_rule_with_tipos_1_a_4_above_examples() -> None:
+    """TC-D01 boost surfaces the rune vulnerability chunk even when Ejemplo A/B score much higher."""
+    query = "¿Una runa de Tipo 1 (Truco) provoca ataque de oportunidad si la grabo junto a un enemigo?"
+    examples = [
+        make_result(
+            f"ejemplo-{i}",
+            0.75 - i * 0.04,
+            fuente=f"gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Ejemplo {i}",
+            text="Ejemplo ilustrativo sobre runas mágicas.",
+        )
+        for i in range(6)
+    ]
+    vuln = make_result(
+        "vuln-runica",
+        0.52,
+        fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Vulnerabilidad Rúnica y Ataque de Oportunidad (Tipos 1 a 4)",
+        text="Compensación por Vulnerabilidad Rúnica: genera Ataque de Oportunidad en todos sus tipos (Tipos 1 a 4).",
+    )
+    bundle, _ = await retrieve_and_merge(
+        _StaticRetriever([*examples, vuln]),
+        [query],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    assert "vuln-runica" in [item.chunk_id for item in bundle.items]
+

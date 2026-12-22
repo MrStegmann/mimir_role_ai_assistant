@@ -37,8 +37,9 @@ _LATEX_SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 )
 _LATEX_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _LATEX_CMD_INLINE_RE = re.compile(r"\$([^$\n]*\\[a-zA-Z]+[^$\n]*)\$")
+_LATEX_ASSIGN_TERM = r"[A-Za-z_]{1,4}\s*[=<>≤≥]\s*[+-]?\d+(?:[.,]\d+)?"
 _LATEX_SIMPLE_INLINE_RE = re.compile(
-    r"\$([+-]?\d+(?:[.,]\d+)?(?:[dD]\d+)?(?:\s*[+\-×=<>≤≥]\s*[+-]?[\w.,]+)*|[A-Za-z_]{1,4}\s*[=<>≤≥]\s*[+-]?\d+(?:[.,]\d+)?)\$"
+    rf"\$([+-]?\d+(?:[.,]\d+)?(?:[dD]\d+)?(?:\s*[+\-×=<>≤≥]\s*[+-]?[\w.,]+)*|{_LATEX_ASSIGN_TERM}(?:\s*,\s*{_LATEX_ASSIGN_TERM})*)\$"
 )
 
 

@@ -58,7 +58,7 @@
 - **Decision**: Evaluar la respuesta pendiente **antes** del prefiltro general de dominio y del enrutamiento a `rules_rag`, usando un clasificador determinista en español insensible a tildes y mayúsculas que distingue 6 resultados:
   1. `cancel` (*"cancelar"*, *"déjalo"*, *"nada"*, *"olvídalo"*).
   2. `select_both` (*"ambas"*, *"ambos"*, *"las dos"*, *"los dos"*).
-  3. `select_option` por ordinal (*"la primera"*, *"el 2"*, *"opción 1"*), por nombre exacto/parcial de la opción (*"toque de karma"*), o por palabra clave de categoría (*"reglas"*, *"mecánica"*, *"manual"* vs. *"hechizo"*, *"habilidad"*).
+  3. `select_rules` / `select_spell` por ordinal (*"la primera"*, *"el 2"*, *"opción 1"*), por nombre exacto/parcial de la opción (*"toque de karma"*), o por palabra clave de categoría (*"reglas"*, *"mecánica"*, *"manual"* vs. *"hechizo"*, *"habilidad"*).
   4. `ambiguous_reply` (afirmaciones genéricas o indecisas como *"sí"*, *"no sé, tú dime"*, *"cualquiera"*).
   5. `new_query` (cambio de tema evidente con nueva pregunta o términos sin relación con las opciones pendientes).
 - **Rationale**:

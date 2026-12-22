@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 import uuid
 from typing import Any
 
@@ -671,6 +672,7 @@ class MongoCsvTool:
                         filters.pop(escuela_key, None)
                         filters[target_field] = exact_label
 
+            query_started_at = time.perf_counter()
             meta, rows = await self.store.query_collection(
                 collection,
                 search_text=search_text,
@@ -679,6 +681,23 @@ class MongoCsvTool:
                 sort_order=sort_order,
                 limit=limit,
             )
+            execution_ms = round((time.perf_counter() - query_started_at) * 1000.0, 2)
+            row_hashes = [str(r.get("_row_hash")) for r in rows if r.get("_row_hash")]
+            audit_evt = build_harness_event(
+                event="csv_tool_query_audit",
+                failure_type=None,
+                layer="mongo_csv_tool",
+                reason="ok" if rows else "no_match",
+                tool_call_id=resolved_call_id,
+                tool_name=tool_name,
+                collection=str((meta or {}).get("collection_name") or collection),
+                filters=filters or {},
+                limit=limit,
+                execution_ms=execution_ms,
+                doc_count=len(rows),
+                row_hashes=row_hashes[:50],
+            )
+            logger.bind(**audit_evt).info("CSV tool query executed")
 
             fallback_note: str | None = None
             row_score: float = 1.0

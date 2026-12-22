@@ -15,6 +15,7 @@ from dmai_agent.config import Settings, get_settings
 from dmai_agent.persistence.csv_catalog_store import (
     DUPLICATE_SPELL_DOC_IDS,
     CsvCatalogStore,
+    load_csv_manifest,
 )
 from dmai_agent.rag import configure_rag_logging
 from dmai_agent.rag.chunkers import (
@@ -60,8 +61,15 @@ async def ingest_csv_directory(
         await doc_registry.ensure_indexes()
         await catalog_store.ensure_indexes()
 
+        manifest_by_file, excluded_paths = load_csv_manifest(manual_dir)
         csv_files = sorted(
-            [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() == ".csv"],
+            [
+                p
+                for p in manual_dir.iterdir()
+                if p.is_file()
+                and p.suffix.lower() == ".csv"
+                and p.name.lower() not in excluded_paths
+            ],
             key=lambda p: p.name.lower(),
         )
         csv_doc_ids = {normalize_doc_id(p.name) for p in csv_files}
@@ -74,7 +82,10 @@ async def ingest_csv_directory(
                 )
                 continue
             try:
-                meta = await catalog_store.import_csv_file(file_path)
+                meta = await catalog_store.import_csv_file(
+                    file_path,
+                    manifest_entry=manifest_by_file.get(file_path.name),
+                )
                 record = DocumentRecord(
                     doc_id=doc_id,
                     filename=file_path.name,
@@ -151,12 +162,19 @@ async def ingest_manual_directory(
         await doc_registry.ensure_indexes()
         await catalog_store.ensure_indexes()
 
+        manifest_by_file, excluded_paths = load_csv_manifest(manual_dir)
         rag_files = sorted(
             [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() in (".md", ".txt")],
             key=lambda p: p.name.lower(),
         )
         csv_files = sorted(
-            [p for p in manual_dir.iterdir() if p.is_file() and p.suffix.lower() == ".csv"],
+            [
+                p
+                for p in manual_dir.iterdir()
+                if p.is_file()
+                and p.suffix.lower() == ".csv"
+                and p.name.lower() not in excluded_paths
+            ],
             key=lambda p: p.name.lower(),
         )
 
@@ -188,7 +206,10 @@ async def ingest_manual_directory(
                     f"Omitiendo CSV duplicado '{file_path.name}' (cubierto por 'hechizos_de_elune.csv')."
                 )
                 continue
-            meta = await catalog_store.import_csv_file(file_path)
+            meta = await catalog_store.import_csv_file(
+                file_path,
+                manifest_entry=manifest_by_file.get(file_path.name),
+            )
             csv_record = DocumentRecord(
                 doc_id=doc_id,
                 filename=file_path.name,

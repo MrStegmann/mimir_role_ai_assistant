@@ -30,7 +30,8 @@ def test_derive_csv_collection_name_matches_filename_and_protects_reserved() -> 
     assert derive_csv_collection_name("hechizos_de_elune.csv") == "spells"
     assert derive_csv_collection_name("elemental_spells.csv") == "spells"
     assert derive_csv_collection_name("heroics-examples.csv") == "heroics_examples"
-    assert derive_csv_collection_name("Rasgos Positivos.csv") == "rasgos_positivos"
+    assert derive_csv_collection_name("Rasgos Positivos.csv") == "rasgos"
+    assert derive_csv_collection_name("rasgos_negativos.csv") == "rasgos"
     # Reserved system collection names get a safe csv_ prefix
     assert derive_csv_collection_name("users.csv") == "csv_users"
     assert derive_csv_collection_name("documents.csv") == "csv_documents"
@@ -109,13 +110,13 @@ async def test_mongo_csv_tool_list_and_query_actions(
     list_json, list_evidence = await tool.execute("list_csv_collections", {})
     list_data = json.loads(list_json)
     assert len(list_data["collections"]) == 1
-    assert list_data["collections"][0]["collection_name"] == "rasgos_positivos"
+    assert list_data["collections"][0]["collection_name"] == "rasgos"
     assert list_evidence == []
 
     # query_csv_collection with specific collection
     res_json, evidence = await tool.execute(
         "query_csv_collection",
-        {"collection": "rasgos_positivos", "search_text": "agil"},
+        {"collection": "rasgos", "search_text": "agil"},
     )
     res_data = json.loads(res_json)
     assert res_data["total_returned"] == 1
@@ -337,9 +338,9 @@ async def test_ingest_csv_directory_imports_real_manual_csvs(
         registry=registry,
     )
     expected_csv_count = len(list(manual_dir.glob("*.csv")))
-    # grimorio_de_hechizos_de_elune.csv is deduplicated against hechizos_de_elune.csv
-    assert len(records) == expected_csv_count - 1
-    assert expected_csv_count > 0
+    # grimorio_de_hechizos_de_elune.csv is excluded inside archive/
+    assert len(records) == expected_csv_count
+    assert expected_csv_count == 18
     assert all(r.file_type == "csv" and r.status == "indexed" and r.chunk_count > 0 for r in records)
 
     collections = await csv_store.list_collections()
@@ -347,12 +348,34 @@ async def test_ingest_csv_directory_imports_real_manual_csvs(
     assert "spells" in names
     assert "arcane_spells" not in names
     assert "shadow_spells" not in names
-    assert "rasgos_positivos" in names
+    assert "rasgos" in names
+    assert "rasgos_positivos" not in names
+    assert "rasgos_negativos" not in names
     assert "cat_logo_de_habilidades_de_fuerza" in names
 
     # Verify Elune spells were not duplicated in 'spells'
     _, elune_rows = await csv_store.query_collection("spells", search_text="Fuego Estelar Menor")
     assert len(elune_rows) == 1
+
+    # Verify draft isolation (AC-08): heroics_examples is draft in _manifest.csv_meta.yaml
+    _, hero_active = await csv_store.query_collection("heroics_examples")
+    assert hero_active == []
+    _, hero_draft = await csv_store.query_collection("heroics_examples", include_draft=True, limit=50)
+    assert len(hero_draft) == 17
+    assert hero_draft[0]["_status"] == "draft"
+    assert hero_draft[0]["_row_hash"].startswith("sha256:")
+    assert hero_draft[0]["_batch_hash"].startswith("sha256:")
+    assert hero_draft[0]["_checksum_file"].startswith("sha256:")
+
+    # Verify rasgos unification and verified incompatible_ids_list (AC-05)
+    rasgos_meta = next(c for c in collections if c["collection_name"] == "rasgos")
+    assert rasgos_meta["row_count"] == 70
+    _, rasgos_rows = await csv_store.query_collection("rasgos", filters={"id": "trait:neg:adefesio"})
+    assert len(rasgos_rows) == 1
+    adefesio = rasgos_rows[0]
+    assert adefesio["id"] == "trait:neg:adefesio"
+    assert adefesio["incompatible_ids_list"] == ["trait:pos:bello_a"]
+    assert adefesio["_category"] == "rasgos"
 
 
 @pytest.mark.asyncio

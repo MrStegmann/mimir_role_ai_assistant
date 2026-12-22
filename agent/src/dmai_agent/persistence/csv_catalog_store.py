@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
 import re
 import unicodedata
+import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import yaml
 from loguru import logger
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ASCENDING
@@ -21,8 +25,13 @@ from dmai_agent.rag.chunkers import normalize_doc_id
 from dmai_agent.rag.metadata import infer_categoria, infer_tipo
 
 CSV_METADATA_COLLECTION = "csv_catalog_metadata"
+CSV_MANIFEST_NAME = "_manifest.csv_meta.yaml"
 UNIFIED_SPELLS_COLLECTION = "spells"
+UNIFIED_RASGOS_COLLECTION = "rasgos"
+UNIFIED_RASGOS_DOC_IDS = frozenset({"rasgos_positivos", "rasgos_negativos"})
 DUPLICATE_SPELL_DOC_IDS = frozenset({"grimorio_de_hechizos_de_elune"})
+EXCLUDED_CSV_DIRS = frozenset({"archive"})
+NON_ACTIVE_STATUSES = frozenset({"draft", "superseded", "quarantined"})
 
 CATEGORIA_ESCUELA_LABELS: dict[str, str] = {
     "magia_arcana": "Magia Arcana",
@@ -140,15 +149,66 @@ def build_accent_insensitive_regex(term: str, *, word_boundary: bool = False) ->
     return body
 
 
+def load_csv_manifest(manual_dir: Path) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    """Load sidecar _manifest.csv_meta.yaml returning (entries_by_filename, excluded_paths)."""
+    manifest_path = manual_dir / CSV_MANIFEST_NAME
+    if not manifest_path.exists():
+        return {}, set(EXCLUDED_CSV_DIRS)
+    try:
+        raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        logger.warning(f"No se pudo parsear {CSV_MANIFEST_NAME}: {exc}")
+        return {}, set(EXCLUDED_CSV_DIRS)
+    if not isinstance(raw, dict):
+        return {}, set(EXCLUDED_CSV_DIRS)
+    by_file: dict[str, dict[str, Any]] = {}
+    for entry in raw.get("catalogs") or []:
+        if isinstance(entry, dict) and entry.get("file"):
+            by_file[str(entry["file"])] = entry
+    excluded: set[str] = set(EXCLUDED_CSV_DIRS)
+    for item in raw.get("excluded_paths") or []:
+        if item:
+            excluded.add(str(item).strip("/\\").lower())
+    return by_file, excluded
+
+
+def compute_row_hash(row: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 hash over normalized business fields (excluding _* metadata)."""
+    business = {
+        str(k): str(v).strip() if v is not None else ""
+        for k, v in sorted(row.items())
+        if not str(k).startswith("_")
+    }
+    canonical = json.dumps(business, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return f"sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+
+
+def _canonicalize_utilidad_tags(raw_value: Any) -> list[str]:
+    text = str(raw_value or "").strip()
+    if not text:
+        return []
+    parts = [re.sub(r"\s+", " ", _strip_accents(p.strip().lower())) for p in text.split("/")]
+    return sorted({p for p in parts if p})
+
+
+def _split_semicolon_list(raw_value: Any) -> list[str]:
+    text = str(raw_value or "").strip()
+    if not text:
+        return []
+    return [item.strip() for item in text.split(";") if item.strip()]
+
+
 def derive_csv_collection_name(
     filename: str,
     sample_row: Mapping[str, Any] | None = None,
 ) -> str:
-    """Derive the MongoDB collection name for a CSV file, unifying all spell CSVs into 'spells'."""
+    """Derive the MongoDB collection name for a CSV file, unifying spells and rasgos."""
     base = normalize_doc_id(filename)
     str_row = {str(k): str(v) for k, v in sample_row.items()} if sample_row else None
     if infer_tipo(base, row=str_row) == "hechizo":
         return UNIFIED_SPELLS_COLLECTION
+    if base in UNIFIED_RASGOS_DOC_IDS or infer_tipo(base, row=str_row) == "rasgo":
+        return UNIFIED_RASGOS_COLLECTION
     if base in RESERVED_COLLECTIONS:
         return f"csv_{base}"
     return base
@@ -242,25 +302,59 @@ class CsvCatalogStore:
         self.metadata_col = self._db[CSV_METADATA_COLLECTION]
 
     async def ensure_indexes(self) -> bool:
-        """Idempotently ensure unique index on csv_catalog_metadata.doc_id."""
+        """Idempotently ensure unique metadata index and composite query indexes on unified collections."""
         try:
             await self.metadata_col.create_index(
                 [("doc_id", ASCENDING)],
                 unique=True,
                 name="uq_csv_doc_id",
             )
+            for cname, key_field in (
+                (UNIFIED_SPELLS_COLLECTION, "escuela"),
+                (UNIFIED_RASGOS_COLLECTION, "polaridad"),
+            ):
+                target_col = self._db[cname]
+                if hasattr(target_col, "create_index"):
+                    await target_col.create_index(
+                        [
+                            ("_status", ASCENDING),
+                            ("_dataset_version", ASCENDING),
+                            (key_field, ASCENDING),
+                            ("id", ASCENDING),
+                        ],
+                        name=f"ix_{cname}_status_ver_{key_field}_id",
+                    )
             self._indexes_ensured = True
             return True
         except PyMongoError as exc:
             logger.warning(f"No se pudo asegurar índice en '{CSV_METADATA_COLLECTION}': {exc}")
             return False
 
-    async def import_csv_file(self, file_path: Path) -> dict[str, Any]:
+    async def import_csv_file(
+        self,
+        file_path: Path,
+        *,
+        manifest_entry: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Read a CSV file from disk and replace its corresponding MongoDB collection atomically."""
-        raw_text = file_path.read_text(encoding="utf-8-sig")
-        return await self.import_csv_text(filename=file_path.name, raw_text=raw_text)
+        raw_bytes = file_path.read_bytes()
+        checksum_file = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+        raw_text = raw_bytes.decode("utf-8-sig")
+        return await self.import_csv_text(
+            filename=file_path.name,
+            raw_text=raw_text,
+            manifest_entry=manifest_entry,
+            checksum_file=checksum_file,
+        )
 
-    async def import_csv_text(self, *, filename: str, raw_text: str) -> dict[str, Any]:
+    async def import_csv_text(
+        self,
+        *,
+        filename: str,
+        raw_text: str,
+        manifest_entry: Mapping[str, Any] | None = None,
+        checksum_file: str | None = None,
+    ) -> dict[str, Any]:
         """Parse CSV text and replace its MongoDB rows (by _doc_id) + metadata entry."""
         doc_id = normalize_doc_id(filename)
         columns, rows = parse_csv_rows(raw_text, filename)
@@ -274,6 +368,18 @@ class CsvCatalogStore:
                     f"CSV duplicado '{filename}' omitido porque 'hechizos_de_elune' ya está cargado en '{UNIFIED_SPELLS_COLLECTION}'."
                 )
                 return {k: v for k, v in dict(existing_elune).items() if k != "_id"}
+
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        entry = manifest_entry or {}
+        source_id = str(entry.get("doc_id") or doc_id)
+        dataset_version = str(entry.get("version") or "1.0")
+        status = str(entry.get("status") or "active")
+        effective_from = entry.get("effective_from")
+        effective_until = entry.get("effective_until")
+        category = str(entry.get("category") or infer_categoria(doc_id, row=sample_row))
+        resolved_checksum = checksum_file or f"sha256:{hashlib.sha256(raw_text.encode('utf-8')).hexdigest()}"
+        batch_id = uuid.uuid4().hex
 
         if collection_name == UNIFIED_SPELLS_COLLECTION:
             categoria = infer_categoria(doc_id, row=sample_row)
@@ -293,6 +399,31 @@ class CsvCatalogStore:
             for row in rows:
                 row["_doc_id"] = doc_id
 
+        row_hashes: list[str] = []
+        for row in rows:
+            if "utilidad" in row:
+                row["utilidad_tags"] = _canonicalize_utilidad_tags(row.get("utilidad"))
+            if "incompatible_ids" in row:
+                row["incompatible_ids_list"] = _split_semicolon_list(row.get("incompatible_ids"))
+            if "iconos_trp3" in row:
+                row["iconos_trp3_list"] = _split_semicolon_list(row.get("iconos_trp3"))
+            rh = compute_row_hash(row)
+            row_hashes.append(rh)
+            row["_source_id"] = source_id
+            row["_batch_id"] = batch_id
+            row["_checksum_file"] = resolved_checksum
+            row["_row_hash"] = rh
+            row["_dataset_version"] = dataset_version
+            row["_status"] = status
+            row["_effective_from"] = effective_from
+            row["_effective_until"] = effective_until
+            row["_ingested_at"] = now_iso
+            row["_category"] = category
+
+        batch_hash = f"sha256:{hashlib.sha256('|'.join(row_hashes).encode('utf-8')).hexdigest()}"
+        for row in rows:
+            row["_batch_hash"] = batch_hash
+
         sample_names: list[str] = []
         if columns:
             primary_col = next(
@@ -304,11 +435,19 @@ class CsvCatalogStore:
                 if val:
                     sample_names.append(val)
 
-        now = datetime.now(timezone.utc)
         meta_doc: dict[str, Any] = {
             "doc_id": doc_id,
+            "source_id": source_id,
             "collection_name": collection_name,
             "filename": filename,
+            "category": category,
+            "status": status,
+            "dataset_version": dataset_version,
+            "checksum_file": resolved_checksum,
+            "batch_id": batch_id,
+            "batch_hash": batch_hash,
+            "effective_from": effective_from,
+            "effective_until": effective_until,
             "columns": columns,
             "row_count": len(rows),
             "sample_entries": sample_names,
@@ -510,6 +649,7 @@ class CsvCatalogStore:
         sort_by: str | None = None,
         sort_order: str = "desc",
         limit: int = 15,
+        include_draft: bool = False,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         """Query rows from a CSV collection using accent/case-insensitive matching and optional tier/numeric sorting."""
         meta = await self.resolve_collection_metadata(collection_name)
@@ -527,6 +667,7 @@ class CsvCatalogStore:
                 columns=columns,
                 search_text=search_text,
                 filters=filters,
+                include_draft=include_draft,
             )
 
             # Fetch full matching set when sorting (CSV collections are small, typically <200 rows)
@@ -542,6 +683,7 @@ class CsvCatalogStore:
                     columns=columns,
                     search_text=search_text,
                     filters=filters,
+                    include_draft=include_draft,
                 )[:fetch_limit]
 
             clean_rows = [{k: v for k, v in dict(doc).items() if k != "_id"} for doc in raw_docs]
@@ -627,8 +769,12 @@ class CsvCatalogStore:
         columns: list[str],
         search_text: str | None,
         filters: dict[str, str] | None,
+        include_draft: bool = False,
     ) -> dict[str, Any]:
         clauses: list[dict[str, Any]] = []
+
+        if not include_draft:
+            clauses.append({"_status": {"$nin": list(NON_ACTIVE_STATUSES)}})
 
         allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
         for target_col, val in allowed_filters.items():
@@ -656,6 +802,7 @@ class CsvCatalogStore:
         columns: list[str],
         search_text: str | None,
         filters: dict[str, str] | None,
+        include_draft: bool = False,
     ) -> list[dict[str, Any]]:
         allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
         compiled_filters: list[tuple[str, re.Pattern[str]]] = [
@@ -680,6 +827,8 @@ class CsvCatalogStore:
 
         matched: list[dict[str, Any]] = []
         for row in rows:
+            if not include_draft and str(row.get("_status") or "active") in NON_ACTIVE_STATUSES:
+                continue
             ok = True
             for target_col, pat in compiled_filters:
                 val = str(row.get(target_col, ""))

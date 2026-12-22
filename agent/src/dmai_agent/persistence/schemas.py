@@ -50,6 +50,72 @@ class ConversationTurn(BaseModel):
         return cleaned
 
 
+DisambiguationCategory = Literal["rules", "spell_ability"]
+
+
+class DisambiguationOption(BaseModel):
+    """Concrete alternative presented to the user during HITL disambiguation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    option_id: int = Field(..., ge=1, le=5)
+    category: DisambiguationCategory
+    label: str = Field(..., min_length=1, max_length=160)
+    target_ref: str = Field(..., min_length=1, max_length=200)
+    collection_name: str | None = None
+    source_hint: str | None = None
+
+    @field_validator("label", "target_ref", mode="before")
+    @classmethod
+    def _validate_non_empty_trimmed(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("label y target_ref deben ser cadenas de texto.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("label y target_ref no pueden estar vacíos.")
+        return cleaned
+
+
+class PendingDisambiguation(BaseModel):
+    """Temporary session-scoped state representing a query awaiting user clarification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    original_query: str = Field(..., min_length=1, max_length=4000)
+    search_term: str = Field(..., min_length=1, max_length=200)
+    options: list[DisambiguationOption] = Field(..., min_length=2, max_length=5)
+    additional_matches_count: int = Field(default=0, ge=0)
+    retry_count: int = Field(default=0, ge=0, le=1)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("original_query", "search_term", mode="before")
+    @classmethod
+    def _validate_non_empty_query(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("original_query y search_term deben ser cadenas de texto.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("original_query y search_term no pueden estar vacíos.")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_options_contract(self) -> PendingDisambiguation:
+        count = len(self.options)
+        if count < 2 or count > 5:
+            raise ValueError("options debe contener entre 2 y 5 elementos.")
+        categories = {opt.category for opt in self.options}
+        if "rules" not in categories or "spell_ability" not in categories:
+            raise ValueError(
+                "options debe incluir al menos una opción 'rules' y al menos una opción 'spell_ability'."
+            )
+        ids = [opt.option_id for opt in self.options]
+        if ids != list(range(1, count + 1)):
+            raise ValueError(
+                f"option_id debe ser único y secuencial (1..{count}); recibido {ids}."
+            )
+        return self
+
+
 class CharacterSession(BaseModel):
     """Conversational session stored in MongoDB collection 'character_sessions'."""
 
@@ -60,6 +126,7 @@ class CharacterSession(BaseModel):
     recent_messages: list[ConversationTurn] = Field(default_factory=list)
     active_character_id: str | None = None
     pending_reset_confirmation: bool = False
+    pending_disambiguation: PendingDisambiguation | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

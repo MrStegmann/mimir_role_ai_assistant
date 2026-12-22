@@ -31,7 +31,7 @@ description: "Task list for Desambiguación Interactiva de Consultas (Reglas vs.
 
 **Purpose**: Verify baseline test runner and project structure before implementing feature modules.
 
-- [ ] T001 Verify `uv` environment and baseline regression tests pass from `agent/` (`tests/unit/test_langgraph_flow.py`, `tests/unit/test_mongo_store.py`, `tests/unit/test_rules_rag_subgraph.py`) without introducing new `.env` variables or dependencies per `specs/008-intent-disambiguation-hitl/plan.md`.
+- [X] T001 Verify `uv` environment and baseline regression tests pass from `agent/` (`tests/unit/test_langgraph_flow.py`, `tests/unit/test_mongo_store.py`, `tests/unit/test_rules_rag_subgraph.py`) without introducing new `.env` variables or dependencies per `specs/008-intent-disambiguation-hitl/plan.md`.
 
 ---
 
@@ -41,10 +41,10 @@ description: "Task list for Desambiguación Interactiva de Consultas (Reglas vs.
 
 **⚠️ CRITICAL**: No user story work can begin until this phase is complete.
 
-- [ ] T002 [P] Add `DisambiguationCategory`, `DisambiguationOption`, `PendingDisambiguation` (with `ConfigDict(extra="forbid")` and validators enforcing `data-model.md` constraints for `DisambiguationOption.option_id`, `DisambiguationOption.category`, `DisambiguationOption.label`, `DisambiguationOption.target_ref`, `DisambiguationOption.collection_name`, `DisambiguationOption.source_hint`, `PendingDisambiguation.original_query`, `PendingDisambiguation.search_term`, `PendingDisambiguation.options`, `PendingDisambiguation.additional_matches_count`, `PendingDisambiguation.retry_count`, and `PendingDisambiguation.created_at`), and optional field `CharacterSession.pending_disambiguation` in `agent/src/dmai_agent/persistence/schemas.py`.
-- [ ] T003 [P] Extend `DecisionType` with `"disambiguation_requested"` and `"disambiguation_cancelled"` and add optional fields `pending_disambiguation`, `disambiguation_source_mode`, and `disambiguation_selected_options` to `AgentGraphState` in `agent/src/dmai_agent/graph/state.py`.
-- [ ] T004 Extend `MongoPersistenceService` in `agent/src/dmai_agent/persistence/mongo_store.py` to add `get_pending_disambiguation(session_key)` and support an `_UNSET`-defaulted `pending_disambiguation` parameter in `save_turn()` (clearing it on reset inside `archive_and_reset_character()`), keeping `load_session_context()`'s existing 4-tuple return signature intact and strictly scoped by `session_key` for `data-model.md` `CharacterSession.pending_disambiguation`.
-- [ ] T005 Create `agent/src/dmai_agent/graph/disambiguation.py` defining the `DisambiguationResolution` Pydantic v2 model (citing `data-model.md` `DisambiguationResolution.action`, `DisambiguationResolution.selected_option`, `DisambiguationResolution.rules_query`, `DisambiguationResolution.spell_options`, and `DisambiguationResolution.reason`) and the internal function signatures specified in `specs/008-intent-disambiguation-hitl/contracts/disambiguation-contract.md`.
+- [X] T002 [P] Add `DisambiguationCategory`, `DisambiguationOption`, `PendingDisambiguation` (with `ConfigDict(extra="forbid")` and validators enforcing `data-model.md` constraints for `DisambiguationOption.option_id`, `DisambiguationOption.category`, `DisambiguationOption.label`, `DisambiguationOption.target_ref`, `DisambiguationOption.collection_name`, `DisambiguationOption.source_hint`, `PendingDisambiguation.original_query`, `PendingDisambiguation.search_term`, `PendingDisambiguation.options`, `PendingDisambiguation.additional_matches_count`, `PendingDisambiguation.retry_count`, and `PendingDisambiguation.created_at`), and optional field `CharacterSession.pending_disambiguation` in `agent/src/dmai_agent/persistence/schemas.py`.
+- [X] T003 [P] Extend `DecisionType` with `"disambiguation_requested"` and `"disambiguation_cancelled"` and add optional fields `pending_disambiguation`, `disambiguation_source_mode`, and `disambiguation_selected_options` to `AgentGraphState` in `agent/src/dmai_agent/graph/state.py`.
+- [X] T004 Extend `MongoPersistenceService` in `agent/src/dmai_agent/persistence/mongo_store.py` to add `get_pending_disambiguation(session_key)` and support an `_UNSET`-defaulted `pending_disambiguation` parameter in `save_turn()` (clearing it on reset inside `archive_and_reset_character()`), keeping `load_session_context()`'s existing 4-tuple return signature intact and strictly scoped by `session_key` for `data-model.md` `CharacterSession.pending_disambiguation`.
+- [X] T005 Create `agent/src/dmai_agent/graph/disambiguation.py` defining the `DisambiguationResolution` Pydantic v2 model (citing `data-model.md` `DisambiguationResolution.action`, `DisambiguationResolution.selected_option`, `DisambiguationResolution.rules_query`, `DisambiguationResolution.spell_options`, and `DisambiguationResolution.reason`) and the internal function signatures specified in `specs/008-intent-disambiguation-hitl/contracts/disambiguation-contract.md`.
 
 **Checkpoint**: Foundation ready — typed schemas, graph state, and isolated session persistence are in place; user story implementation can begin.
 
@@ -58,14 +58,14 @@ description: "Task list for Desambiguación Interactiva de Consultas (Reglas vs.
 
 ### Implementation for User Story 1
 
-- [ ] T006 [P] [US1] Implement `extract_search_term()` (stripping conversational Spanish prefixes/punctuation) and `build_disambiguation_options()` (enforcing 1 `rules` option + up to 4 `spell_ability` options and computing `additional_matches_count` per `data-model.md` `DisambiguationOption.option_id`, `DisambiguationOption.category`, `DisambiguationOption.label`, `DisambiguationOption.target_ref`, `PendingDisambiguation.options`, and `PendingDisambiguation.additional_matches_count`) in `agent/src/dmai_agent/graph/disambiguation.py`.
-- [ ] T007 [US1] Implement `format_disambiguation_question()` in `agent/src/dmai_agent/graph/disambiguation.py` (conversational Spanish, no emojis, direct phrasing for 2 options, numbered list for 3–5 options with brief note when `additional_matches_count > 0`, and zero leaked stats/effects per FR-003 and FR-004).
-- [ ] T008 [US1] Implement parallel cross-source ambiguity probe helper `_probe_disambiguation_sources()` in `agent/src/dmai_agent/graph/workflow.py` running Qdrant search filtered by `score >= score_threshold` (excluding CSV-origin chunks such as `.csv ::` or `mongodb_csv_`) and `self.csv_tool` / MongoDB CSV search concurrently via `asyncio.gather(..., return_exceptions=True)`, reporting probe failures cleanly instead of masking exceptions.
-- [ ] T009 [US1] Wire cross-source ambiguity detection and interruption into both `ainvoke()` and `prepare_context()` in `agent/src/dmai_agent/graph/workflow.py` to persist `PendingDisambiguation` via `MongoPersistenceService`, emit structured `loguru` event (`event="disambiguation"`, `phase="detected"`, `option_count`, `additional_matches_count`, `retry_count=0`), and return `decision="disambiguation_requested"`, `sources=[]`, `llm_invoked=False` (and `allow_llm=False`, `cutoff_message=<question>` in `prepare_context()`).
+- [X] T006 [P] [US1] Implement `extract_search_term()` (stripping conversational Spanish prefixes/punctuation) and `build_disambiguation_options()` (enforcing 1 `rules` option + up to 4 `spell_ability` options and computing `additional_matches_count` per `data-model.md` `DisambiguationOption.option_id`, `DisambiguationOption.category`, `DisambiguationOption.label`, `DisambiguationOption.target_ref`, `PendingDisambiguation.options`, and `PendingDisambiguation.additional_matches_count`) in `agent/src/dmai_agent/graph/disambiguation.py`.
+- [X] T007 [US1] Implement `format_disambiguation_question()` in `agent/src/dmai_agent/graph/disambiguation.py` (conversational Spanish, no emojis, direct phrasing for 2 options, numbered list for 3–5 options with brief note when `additional_matches_count > 0`, and zero leaked stats/effects per FR-003 and FR-004).
+- [X] T008 [US1] Implement parallel cross-source ambiguity probe helper `_probe_disambiguation_sources()` in `agent/src/dmai_agent/graph/workflow.py` running Qdrant search filtered by `score >= score_threshold` (excluding CSV-origin chunks such as `.csv ::` or `mongodb_csv_`) and `self.csv_tool` / MongoDB CSV search concurrently via `asyncio.gather(..., return_exceptions=True)`, reporting probe failures cleanly instead of masking exceptions.
+- [X] T009 [US1] Wire cross-source ambiguity detection and interruption into both `ainvoke()` and `prepare_context()` in `agent/src/dmai_agent/graph/workflow.py` to persist `PendingDisambiguation` via `MongoPersistenceService`, emit structured `loguru` event (`event="disambiguation"`, `phase="detected"`, `option_count`, `additional_matches_count`, `retry_count=0`), and return `decision="disambiguation_requested"`, `sources=[]`, `llm_invoked=False` (and `allow_llm=False`, `cutoff_message=<question>` in `prepare_context()`).
 
 ### Tests for User Story 1
 
-- [ ] T010 [P] [US1] Add unit tests for `extract_search_term()`, `build_disambiguation_options()` (2 options, cap at 5 with `additional_matches_count`), and `format_disambiguation_question()` (no emojis, no leaked stats/numbers) in `agent/tests/unit/test_disambiguation.py`.
+- [X] T010 [P] [US1] Add unit tests for `extract_search_term()`, `build_disambiguation_options()` (2 options, cap at 5 with `additional_matches_count`), and `format_disambiguation_question()` (no emojis, no leaked stats/numbers) in `agent/tests/unit/test_disambiguation.py`.
 
 **Checkpoint**: User Story 1 is independently functional and testable — ambiguous cross-source queries interrupt cleanly with persisted state and zero leaked content.
 
@@ -79,14 +79,14 @@ description: "Task list for Desambiguación Interactiva de Consultas (Reglas vs.
 
 ### Implementation for User Story 2
 
-- [ ] T011 [P] [US2] Implement `resolve_disambiguation_reply()` in `agent/src/dmai_agent/graph/disambiguation.py` with accent/case-insensitive Spanish matching for ordinals (`"la primera"`, `"el 2"`), exact/partial option labels, category keywords (`"reglas"`, `"mecánica"`, `"manual"` vs. `"hechizo"`, `"habilidad"`), and `"ambas"`/`"ambos"`/`"las dos"`, returning `DisambiguationResolution` per `data-model.md` `DisambiguationResolution.action`, `DisambiguationResolution.selected_option`, `DisambiguationResolution.rules_query`, `DisambiguationResolution.spell_options`, and `DisambiguationResolution.reason`.
-- [ ] T012 [US2] Add routed single-source and dual-section execution helpers in `agent/src/dmai_agent/graph/workflow.py`: rules-only path (Qdrant excluding CSV chunks, no CSV lookup), spell-only path (MongoDB CSV lookup for selected `target_ref` formatted via `try_format_spell_response()`), and both-sources path separated under `### Reglas y mecánicas del manual` and `### Hechizo / habilidad` per `contracts/disambiguation-contract.md`.
-- [ ] T013 [US2] Integrate pending disambiguation check **before** `DomainPreFilter` and standard routing in both `ainvoke()` and `prepare_context()` in `agent/src/dmai_agent/graph/workflow.py`, clearing `pending_disambiguation=None` in `character_sessions` upon resolution, emitting structured `loguru` event (`event="disambiguation"`, `phase="resolved"`, `resolution_action`), and dispatching `select_rules`, `select_spell`, or `select_both` without re-running disambiguation.
+- [X] T011 [P] [US2] Implement `resolve_disambiguation_reply()` in `agent/src/dmai_agent/graph/disambiguation.py` with accent/case-insensitive Spanish matching for ordinals (`"la primera"`, `"el 2"`), exact/partial option labels, category keywords (`"reglas"`, `"mecánica"`, `"manual"` vs. `"hechizo"`, `"habilidad"`), and `"ambas"`/`"ambos"`/`"las dos"`, returning `DisambiguationResolution` per `data-model.md` `DisambiguationResolution.action`, `DisambiguationResolution.selected_option`, `DisambiguationResolution.rules_query`, `DisambiguationResolution.spell_options`, and `DisambiguationResolution.reason`.
+- [X] T012 [US2] Add routed single-source and dual-section execution helpers in `agent/src/dmai_agent/graph/workflow.py`: rules-only path (Qdrant excluding CSV chunks, no CSV lookup), spell-only path (MongoDB CSV lookup for selected `target_ref` formatted via `try_format_spell_response()`), and both-sources path separated under `### Reglas y mecánicas del manual` and `### Hechizo / habilidad` per `contracts/disambiguation-contract.md`.
+- [X] T013 [US2] Integrate pending disambiguation check **before** `DomainPreFilter` and standard routing in both `ainvoke()` and `prepare_context()` in `agent/src/dmai_agent/graph/workflow.py`, clearing `pending_disambiguation=None` in `character_sessions` upon resolution, emitting structured `loguru` event (`event="disambiguation"`, `phase="resolved"`, `resolution_action`), and dispatching `select_rules`, `select_spell`, or `select_both` without re-running disambiguation.
 
 ### Tests for User Story 2
 
-- [ ] T014 [P] [US2] Add unit tests for `resolve_disambiguation_reply()` covering rules keywords, spell keywords, option names, ordinals, colloquial/unaccented variations, and `select_both` in `agent/tests/unit/test_disambiguation.py`.
-- [ ] T015 [P] [US2] Add integration tests for the 2-turn HITL happy path (`"explícame el karma"` → rules-only, → spell-only, → both separated, and Turn 3 clean state) in `agent/tests/integration/test_disambiguation_flow.py`.
+- [X] T014 [P] [US2] Add unit tests for `resolve_disambiguation_reply()` covering rules keywords, spell keywords, option names, ordinals, colloquial/unaccented variations, and `select_both` in `agent/tests/unit/test_disambiguation.py`.
+- [X] T015 [P] [US2] Add integration tests for the 2-turn HITL happy path (`"explícame el karma"` → rules-only, → spell-only, → both separated, and Turn 3 clean state) in `agent/tests/integration/test_disambiguation_flow.py`.
 
 **Checkpoint**: User Stories 1 and 2 together deliver the complete end-to-end 2-turn HITL disambiguation cycle.
 
@@ -100,12 +100,12 @@ description: "Task list for Desambiguación Interactiva de Consultas (Reglas vs.
 
 ### Implementation for User Story 3
 
-- [ ] T016 [P] [US3] Implement `detect_explicit_source()` returning `"rules" | "spells" | None` in `agent/src/dmai_agent/graph/disambiguation.py` to detect queries explicitly scoped to rules/mechanics/manual or spells/abilities/conjuros.
-- [ ] T017 [US3] Guard the ambiguity probe in `agent/src/dmai_agent/graph/workflow.py` so disambiguation is skipped when `intent` is `greeting`, `out_of_domain`, or `character_creation`, when `detect_explicit_source()` is non-`None`, when only one source returns matches, or when neither source matches (`no_data_cutoff`).
+- [X] T016 [P] [US3] Implement `detect_explicit_source()` returning `"rules" | "spells" | None` in `agent/src/dmai_agent/graph/disambiguation.py` to detect queries explicitly scoped to rules/mechanics/manual or spells/abilities/conjuros.
+- [X] T017 [US3] Guard the ambiguity probe in `agent/src/dmai_agent/graph/workflow.py` so disambiguation is skipped when `intent` is `greeting`, `out_of_domain`, or `character_creation`, when `detect_explicit_source()` is non-`None`, when only one source returns matches, or when neither source matches (`no_data_cutoff`).
 
 ### Tests for User Story 3
 
-- [ ] T018 [P] [US3] Add unit tests for `detect_explicit_source()` in `agent/tests/unit/test_disambiguation.py` and integration tests confirming explicit-source, single-source (including multiple spells with no rule match), zero-match (`no_data_cutoff`), greeting, and out-of-domain queries bypass disambiguation in `agent/tests/integration/test_disambiguation_flow.py`.
+- [X] T018 [P] [US3] Add unit tests for `detect_explicit_source()` in `agent/tests/unit/test_disambiguation.py` and integration tests confirming explicit-source, single-source (including multiple spells with no rule match), zero-match (`no_data_cutoff`), greeting, and out-of-domain queries bypass disambiguation in `agent/tests/integration/test_disambiguation_flow.py`.
 
 **Checkpoint**: All unambiguous queries flow directly with zero unnecessary interruptions.
 
@@ -119,12 +119,12 @@ description: "Task list for Desambiguación Interactiva de Consultas (Reglas vs.
 
 ### Implementation for User Story 4
 
-- [ ] T019 [P] [US4] Implement `format_disambiguation_retry()` and extend `resolve_disambiguation_reply()` in `agent/src/dmai_agent/graph/disambiguation.py` to classify `cancel`, `ambiguous_reply` (including generic affirmations, indecisive replies, or bare `"el hechizo"` when multiple `spell_ability` options exist), and `new_query` (topic change).
-- [ ] T020 [US4] Handle `cancel`, `ambiguous_reply` (single retry incrementing `PendingDisambiguation.retry_count` from `0` to `1` per `data-model.md`, then clearing and returning `decision="disambiguation_cancelled"` on the second failure), `new_query` (clearing pending state and executing full normal flow including disambiguation if the new query is ambiguous), session reset/archived-session cleanup (treating stale pending state as cleared without re-prompting), and probe failure (`decision="temporary_unavailable"`) in `agent/src/dmai_agent/graph/workflow.py`, emitting `loguru` phases `"retry"`, `"cancelled"`, `"expired"` (on reset/stale session cleanup), `"new_query_override"`, and `"probe_unavailable"`.
+- [X] T019 [P] [US4] Implement `format_disambiguation_retry()` and extend `resolve_disambiguation_reply()` in `agent/src/dmai_agent/graph/disambiguation.py` to classify `cancel`, `ambiguous_reply` (including generic affirmations, indecisive replies, or bare `"el hechizo"` when multiple `spell_ability` options exist), and `new_query` (topic change).
+- [X] T020 [US4] Handle `cancel`, `ambiguous_reply` (single retry incrementing `PendingDisambiguation.retry_count` from `0` to `1` per `data-model.md`, then clearing and returning `decision="disambiguation_cancelled"` on the second failure), `new_query` (clearing pending state and executing full normal flow including disambiguation if the new query is ambiguous), session reset/archived-session cleanup (treating stale pending state as cleared without re-prompting), and probe failure (`decision="temporary_unavailable"`) in `agent/src/dmai_agent/graph/workflow.py`, emitting `loguru` phases `"retry"`, `"cancelled"`, `"expired"` (on reset/stale session cleanup), `"new_query_override"`, and `"probe_unavailable"`.
 
 ### Tests for User Story 4
 
-- [ ] T021 [P] [US4] Add integration tests for cross-session isolation (`session_key` A vs. B), cancellation, retry limit (`retry_count` 0 → 1 → cleared), new-topic override, session reset cleanup (`archive_and_reset_character()` clearing `pending_disambiguation`), and source probe unavailability (`temporary_unavailable`) in `agent/tests/integration/test_disambiguation_flow.py`.
+- [X] T021 [P] [US4] Add integration tests for cross-session isolation (`session_key` A vs. B), cancellation, retry limit (`retry_count` 0 → 1 → cleared), new-topic override, session reset cleanup (`archive_and_reset_character()` clearing `pending_disambiguation`), and source probe unavailability (`temporary_unavailable`) in `agent/tests/integration/test_disambiguation_flow.py`.
 
 **Checkpoint**: All 4 user stories are independently functional, isolated, and resilient to unexpected replies and source failures.
 
@@ -134,8 +134,8 @@ description: "Task list for Desambiguación Interactiva de Consultas (Reglas vs.
 
 **Purpose**: Final regression validation, contract verification, and clean-up across all stories.
 
-- [ ] T022 Run the targeted disambiguation tests and regression suite from `specs/008-intent-disambiguation-hitl/quickstart.md` (`uv run pytest tests/unit/test_disambiguation.py tests/integration/test_disambiguation_flow.py tests/unit/test_langgraph_flow.py tests/unit/test_mongo_store.py tests/unit/test_rules_rag_subgraph.py -v`) from `agent/` and resolve any failures.
-- [ ] T023 [P] Verify structured `loguru` events (`event="disambiguation"`), HTTP contract invariants (`sources=[]`, `llm_invoked=False`, `allow_llm=False` in `prepare_context()`), and absence of hardcoded secrets or URIs across modified files against `specs/008-intent-disambiguation-hitl/contracts/disambiguation-contract.md`.
+- [X] T022 Run the targeted disambiguation tests and regression suite from `specs/008-intent-disambiguation-hitl/quickstart.md` (`uv run pytest tests/unit/test_disambiguation.py tests/integration/test_disambiguation_flow.py tests/unit/test_langgraph_flow.py tests/unit/test_mongo_store.py tests/unit/test_rules_rag_subgraph.py -v`) from `agent/` and resolve any failures.
+- [X] T023 [P] Verify structured `loguru` events (`event="disambiguation"`), HTTP contract invariants (`sources=[]`, `llm_invoked=False`, `allow_llm=False` in `prepare_context()`), and absence of hardcoded secrets or URIs across modified files against `specs/008-intent-disambiguation-hitl/contracts/disambiguation-contract.md`.
 
 ---
 

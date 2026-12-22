@@ -12,7 +12,16 @@ from loguru import logger
 
 from dmai_agent.concurrency.inference_gate import InferenceBusyError, InferenceGate
 from dmai_agent.graph.character_flow import format_character_sheet_summary, resolve_character_turn
+from dmai_agent.graph.disambiguation import (
+    build_disambiguation_options,
+    detect_explicit_source,
+    extract_search_term,
+    format_disambiguation_question,
+    format_disambiguation_retry,
+    resolve_disambiguation_reply,
+)
 from dmai_agent.graph.spell_formatter import try_format_spell_response
+from dmai_agent.tools.csv_mongo_tool import build_csv_row_search_result
 from dmai_agent.tools.history_search_tool import HistorySearchTool, should_search_history
 from dmai_agent.graph.prefilter import (
     NO_DATA_MESSAGE,
@@ -39,10 +48,26 @@ from dmai_agent.observability.query_log import (
     build_query_record,
     evaluate_timeout_proximity,
 )
-from dmai_agent.persistence.schemas import ConversationTurn, compute_next_suggested_step
+from dmai_agent.persistence.schemas import (
+    ConversationTurn,
+    DisambiguationOption,
+    PendingDisambiguation,
+    compute_next_suggested_step,
+)
 from dmai_agent.security.output_guard import verify_output
 
 SYSTEM_BUSY_MESSAGE = "El sistema está ocupado, inténtalo de nuevo en unos momentos."
+DISAMBIGUATION_CANCELLED_MESSAGE = (
+    "De acuerdo, cancelé la aclaración. Cuando quieras, dime qué necesitas consultar."
+)
+DISAMBIGUATION_EXHAUSTED_MESSAGE = (
+    "No logré identificar qué opción prefieres, así que cancelé la aclaración. "
+    "Por favor, reformula tu consulta indicando si buscas la regla del manual o el hechizo o habilidad concreta."
+)
+DISAMBIGUATION_UNAVAILABLE_MESSAGE = (
+    "No puedo comprobar las fuentes del manual y del catálogo de hechizos en este momento. "
+    "Inténtalo de nuevo en unos instantes."
+)
 DEFAULT_LLM_GENERATION_TIMEOUT_SECONDS = 90.0
 DEFAULT_INFERENCE_QUEUE_TIMEOUT_SECONDS = 60.0
 DEFAULT_REWRITE_TIMEOUT_SECONDS = 8.0
@@ -432,7 +457,477 @@ class AgentWorkflow:
     def _is_csv_doc(doc: Any) -> bool:
         payload = getattr(doc, "payload", None)
         fuente = str(getattr(payload, "fuente", "") or "")
-        return ".csv ::" in fuente
+        doc_id = str(getattr(payload, "doc_id", "") or "")
+        return (
+            ".csv ::" in fuente
+            or fuente.startswith("mongodb_csv_")
+            or doc_id.startswith("mongodb_csv_")
+        )
+
+    @staticmethod
+    def _log_disambiguation_event(
+        *,
+        session_key: str,
+        phase: str,
+        option_count: int = 0,
+        additional_matches_count: int = 0,
+        resolution_action: str | None = None,
+        retry_count: int = 0,
+    ) -> None:
+        logger.bind(
+            event="disambiguation",
+            session_key=session_key,
+            phase=phase,
+            option_count=option_count,
+            additional_matches_count=additional_matches_count,
+            resolution_action=resolution_action,
+            retry_count=retry_count,
+        ).info("disambiguation")
+
+    async def _save_pending_disambiguation_turn(
+        self,
+        *,
+        session_key: str,
+        user_query: str,
+        assistant_response: str,
+        sources: list[str],
+        pending_disambiguation: PendingDisambiguation | None,
+    ) -> bool:
+        if self.persistence is None:
+            return True
+        try:
+            return bool(
+                await self.persistence.save_turn(
+                    session_key=session_key,
+                    user_query=user_query,
+                    assistant_response=assistant_response,
+                    sources=sources,
+                    character_sheet=None,
+                    pending_disambiguation=pending_disambiguation,
+                )
+            )
+        except TypeError:
+            # Compatibility with lightweight test doubles that omit pending_disambiguation kwarg
+            return bool(
+                await self.persistence.save_turn(
+                    session_key=session_key,
+                    user_query=user_query,
+                    assistant_response=assistant_response,
+                    sources=sources,
+                    character_sheet=None,
+                )
+            )
+
+    async def _probe_disambiguation_sources(
+        self,
+        search_term: str,
+    ) -> tuple[list[Any], list[tuple[dict[str, Any], dict[str, Any]]], bool]:
+        """Probe Qdrant manual rules and MongoDB CSV catalogs concurrently.
+
+        Returns (rules_docs, spell_rows, probe_failed).
+        """
+        if self.csv_tool is None or not search_term.strip():
+            return [], [], False
+
+        store = getattr(self.csv_tool, "store", None)
+        if store is None or not hasattr(store, "search_all_collections"):
+            return [], [], False
+
+        qdrant_coro = asyncio.to_thread(
+            self.retriever.search,
+            query=search_term,
+            filters=None,
+            limit=self.top_k,
+            score_threshold=None,
+        )
+        csv_coro = store.search_all_collections(
+            search_text=search_term,
+            limit_per_collection=5,
+            max_total=15,
+        )
+        qdrant_res, csv_res = await asyncio.gather(
+            qdrant_coro,
+            csv_coro,
+            return_exceptions=True,
+        )
+
+        if isinstance(qdrant_res, BaseException) or isinstance(csv_res, BaseException):
+            logger.warning(
+                "Sonda de desambiguación falló en al menos una fuente",
+                qdrant_error=str(qdrant_res) if isinstance(qdrant_res, BaseException) else None,
+                csv_error=str(csv_res) if isinstance(csv_res, BaseException) else None,
+            )
+            return [], [], True
+
+        rules_docs = [
+            doc
+            for doc in (qdrant_res or [])
+            if float(getattr(doc, "score", 0.0)) >= self.score_threshold
+            and not self._is_csv_doc(doc)
+        ]
+
+        spell_rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for meta, rows in (csv_res or []):
+            for row in rows or []:
+                spell_rows.append((meta, row))
+
+        return rules_docs, spell_rows, False
+
+    async def _fetch_csv_results_for_options(
+        self,
+        spell_options: list[DisambiguationOption],
+    ) -> list[Any]:
+        """Fetch deterministic SearchResult objects from MongoDB CSV for selected options."""
+        if self.csv_tool is None or not spell_options:
+            return []
+        store = getattr(self.csv_tool, "store", None)
+        if store is None or not hasattr(store, "query_collection"):
+            return []
+
+        collected: list[Any] = []
+        seen_ids: set[str] = set()
+        for opt in spell_options:
+            col_name = (opt.collection_name or "spells").strip()
+            meta, rows = await store.query_collection(
+                col_name,
+                search_text=opt.target_ref,
+                limit=5,
+            )
+            if meta is None or not rows:
+                continue
+            target_norm = _normalize(opt.target_ref)
+            exact_rows = [
+                row
+                for row in rows
+                if _normalize(str(row.get("Nombre") or row.get("nombre") or row.get("Habilidad") or "")) == target_norm
+            ]
+            chosen_rows = exact_rows[:1] if exact_rows else rows[:1]
+            for row in chosen_rows:
+                sr = build_csv_row_search_result(
+                    meta=meta,
+                    row=row,
+                    score=1.0,
+                )
+                if sr.chunk_id not in seen_ids:
+                    seen_ids.add(sr.chunk_id)
+                    collected.append(sr)
+        return collected
+
+    async def _execute_disambiguation_rules(
+        self,
+        *,
+        session_key: str,
+        rules_query: str,
+        history: list[ConversationTurn],
+    ) -> tuple[str, list[str], str, bool, float | None]:
+        """Execute a Qdrant-only rules lookup excluding CSV chunks."""
+        raw_docs = list(
+            await asyncio.to_thread(
+                self.retriever.search,
+                query=rules_query,
+                filters=None,
+                limit=self.top_k,
+                score_threshold=None,
+            )
+        )
+        valid_docs = [
+            doc
+            for doc in raw_docs
+            if float(getattr(doc, "score", 0.0)) >= self.score_threshold
+            and not self._is_csv_doc(doc)
+        ]
+        max_score = max((float(d.score) for d in raw_docs), default=None)
+        if not valid_docs:
+            return NO_DATA_MESSAGE, [], "no_data_cutoff", False, max_score
+
+        prompt_docs = self._truncate_docs(valid_docs)
+        prompt_sources = extract_unique_sources(prompt_docs)
+        user_prompt = build_user_context_prompt(
+            query=rules_query,
+            valid_docs=prompt_docs,
+            history=None,
+        )
+        try:
+            async with self.inference_gate.slot():
+                raw_llm_output = await asyncio.wait_for(
+                    call_llm_generate(
+                        self.llm_client,
+                        ANTI_CONTAMINATION_SYSTEM_PROMPT,
+                        user_prompt,
+                        think=False,
+                        options={"repeat_penalty": 1.1, "top_k": 40, "top_p": 0.9},
+                    ),
+                    timeout=self.generation_timeout_seconds,
+                )
+        except InferenceBusyError:
+            return SYSTEM_BUSY_MESSAGE, [], "system_busy", False, max_score
+        except asyncio.TimeoutError:
+            fallback_body = self._build_timeout_fallback(prompt_docs)
+            timeout_sources = extract_unique_sources(prompt_docs[:2])
+            if timeout_sources:
+                fallback_body = (
+                    f"{fallback_body}\n\nFuentes del manual:\n"
+                    + "\n".join(f"- {source}" for source in timeout_sources)
+                )
+            return fallback_body, timeout_sources, "llm_timeout_fallback", True, max_score
+
+        cleaned = raw_llm_output.strip()
+        if "Fuentes del manual:" in cleaned:
+            cleaned = cleaned.split("Fuentes del manual:", 1)[0].rstrip()
+        if prompt_sources:
+            cleaned = (
+                f"{cleaned}\n\nFuentes del manual:\n"
+                + "\n".join(f"- {source}" for source in prompt_sources)
+            )
+        return cleaned, prompt_sources, "llm_generated", True, max_score
+
+    async def _execute_disambiguation_spell(
+        self,
+        *,
+        spell_options: list[DisambiguationOption],
+    ) -> tuple[str, list[str], str, bool]:
+        """Execute a MongoDB CSV-only lookup and format deterministically."""
+        csv_docs = await self._fetch_csv_results_for_options(spell_options)
+        if not csv_docs:
+            return NO_DATA_MESSAGE, [], "no_data_cutoff", False
+
+        sources = extract_unique_sources(csv_docs)
+        if len(spell_options) == 1 and len(csv_docs) == 1:
+            formatted = try_format_spell_response(
+                f"hechizo {spell_options[0].target_ref}",
+                csv_docs,
+            )
+            if formatted is not None:
+                return formatted, sources, "llm_generated", False
+
+        blocks: list[str] = []
+        for doc in csv_docs:
+            title, body = self._extract_chunk_title_and_excerpt(doc, index=1, max_chars=1200)
+            blocks.append(f"**{title}**\n{body}")
+        return "\n\n".join(blocks), sources, "llm_generated", False
+
+    async def _handle_disambiguation_resolution_ainvoke(
+        self,
+        *,
+        session_key: str,
+        query: str,
+        pending: PendingDisambiguation,
+        resolution: Any,
+        history: list[ConversationTurn],
+        persistence_available: bool,
+        start_perf: float,
+    ) -> AgentGraphState:
+        """Execute cancel / retry / select_rules / select_spell / select_both for a pending disambiguation."""
+        action = resolution.action
+        if action == "cancel":
+            saved_ok = await self._save_pending_disambiguation_turn(
+                session_key=session_key,
+                user_query=query,
+                assistant_response=DISAMBIGUATION_CANCELLED_MESSAGE,
+                sources=[],
+                pending_disambiguation=None,
+            )
+            persistence_available = persistence_available and saved_ok
+            self._log_disambiguation_event(
+                session_key=session_key,
+                phase="cancelled",
+                option_count=len(pending.options),
+                additional_matches_count=pending.additional_matches_count,
+                resolution_action=action,
+                retry_count=pending.retry_count,
+            )
+            self._log_turn(
+                session_key=session_key,
+                start_perf=start_perf,
+                evaluated_scores=[],
+                decision="disambiguation_cancelled",
+                intent="rules_query",
+                sources=[],
+                llm_invoked=False,
+                persistence_available=persistence_available,
+            )
+            return {
+                "session_key": session_key,
+                "query": query,
+                "intent": "rules_query",
+                "decision": "disambiguation_cancelled",
+                "response": DISAMBIGUATION_CANCELLED_MESSAGE,
+                "sources": [],
+                "max_score": None,
+                "llm_invoked": False,
+                "persistence_available": persistence_available,
+                "pending_disambiguation": None,
+            }
+
+        if action == "ambiguous_reply":
+            if pending.retry_count < 1:
+                updated_pending = pending.model_copy(update={"retry_count": 1})
+                retry_text = format_disambiguation_retry(updated_pending.options)
+                saved_ok = await self._save_pending_disambiguation_turn(
+                    session_key=session_key,
+                    user_query=query,
+                    assistant_response=retry_text,
+                    sources=[],
+                    pending_disambiguation=updated_pending,
+                )
+                persistence_available = persistence_available and saved_ok
+                self._log_disambiguation_event(
+                    session_key=session_key,
+                    phase="retry",
+                    option_count=len(updated_pending.options),
+                    additional_matches_count=updated_pending.additional_matches_count,
+                    resolution_action=action,
+                    retry_count=updated_pending.retry_count,
+                )
+                self._log_turn(
+                    session_key=session_key,
+                    start_perf=start_perf,
+                    evaluated_scores=[],
+                    decision="disambiguation_requested",
+                    intent="rules_query",
+                    sources=[],
+                    llm_invoked=False,
+                    persistence_available=persistence_available,
+                )
+                return {
+                    "session_key": session_key,
+                    "query": query,
+                    "intent": "rules_query",
+                    "decision": "disambiguation_requested",
+                    "response": retry_text,
+                    "sources": [],
+                    "max_score": None,
+                    "llm_invoked": False,
+                    "persistence_available": persistence_available,
+                    "pending_disambiguation": updated_pending,
+                }
+
+            saved_ok = await self._save_pending_disambiguation_turn(
+                session_key=session_key,
+                user_query=query,
+                assistant_response=DISAMBIGUATION_EXHAUSTED_MESSAGE,
+                sources=[],
+                pending_disambiguation=None,
+            )
+            persistence_available = persistence_available and saved_ok
+            self._log_disambiguation_event(
+                session_key=session_key,
+                phase="cancelled",
+                option_count=len(pending.options),
+                additional_matches_count=pending.additional_matches_count,
+                resolution_action="retry_exhausted",
+                retry_count=pending.retry_count,
+            )
+            self._log_turn(
+                session_key=session_key,
+                start_perf=start_perf,
+                evaluated_scores=[],
+                decision="disambiguation_cancelled",
+                intent="rules_query",
+                sources=[],
+                llm_invoked=False,
+                persistence_available=persistence_available,
+            )
+            return {
+                "session_key": session_key,
+                "query": query,
+                "intent": "rules_query",
+                "decision": "disambiguation_cancelled",
+                "response": DISAMBIGUATION_EXHAUSTED_MESSAGE,
+                "sources": [],
+                "max_score": None,
+                "llm_invoked": False,
+                "persistence_available": persistence_available,
+                "pending_disambiguation": None,
+            }
+
+        self._log_disambiguation_event(
+            session_key=session_key,
+            phase="resolved",
+            option_count=len(pending.options),
+            additional_matches_count=pending.additional_matches_count,
+            resolution_action=action,
+            retry_count=pending.retry_count,
+        )
+
+        if action == "select_rules":
+            rules_query = (resolution.rules_query or pending.search_term or pending.original_query).strip()
+            response_text, sources, decision, llm_invoked, max_score = await self._execute_disambiguation_rules(
+                session_key=session_key,
+                rules_query=rules_query,
+                history=history,
+            )
+            source_mode: Literal["rules_only", "spells_only", "both"] = "rules_only"
+            selected_opts = [resolution.selected_option] if resolution.selected_option else []
+        elif action == "select_spell":
+            selected_opts = list(resolution.spell_options) or (
+                [resolution.selected_option] if resolution.selected_option else []
+            )
+            response_text, sources, decision, llm_invoked = await self._execute_disambiguation_spell(
+                spell_options=selected_opts,
+            )
+            max_score = 1.0 if sources else None
+            source_mode = "spells_only"
+        else:  # select_both
+            rules_query = (resolution.rules_query or pending.search_term or pending.original_query).strip()
+            selected_opts = list(resolution.spell_options)
+            rules_text, rules_sources, rules_decision, rules_llm, max_score = (
+                await self._execute_disambiguation_rules(
+                    session_key=session_key,
+                    rules_query=rules_query,
+                    history=history,
+                )
+            )
+            spell_text, spell_sources, spell_decision, spell_llm = (
+                await self._execute_disambiguation_spell(
+                    spell_options=selected_opts,
+                )
+            )
+            response_text = (
+                f"### Reglas y mecánicas del manual\n{rules_text}\n\n"
+                f"### Hechizo / habilidad\n{spell_text}"
+            )
+            sources = list(dict.fromkeys(rules_sources + spell_sources))
+            llm_invoked = rules_llm or spell_llm
+            decision = (
+                rules_decision
+                if rules_decision in ("llm_generated", "llm_timeout_fallback")
+                else spell_decision
+            )
+            source_mode = "both"
+
+        saved_ok = await self._save_pending_disambiguation_turn(
+            session_key=session_key,
+            user_query=query,
+            assistant_response=response_text,
+            sources=sources,
+            pending_disambiguation=None,
+        )
+        persistence_available = persistence_available and saved_ok
+        self._log_turn(
+            session_key=session_key,
+            start_perf=start_perf,
+            evaluated_scores=[max_score] if max_score is not None else [],
+            decision=decision,
+            intent="rules_query",
+            sources=sources,
+            llm_invoked=llm_invoked,
+            persistence_available=persistence_available,
+        )
+        return {
+            "session_key": session_key,
+            "query": query,
+            "intent": "rules_query",
+            "decision": decision,
+            "response": response_text,
+            "sources": sources,
+            "max_score": max_score,
+            "llm_invoked": llm_invoked,
+            "persistence_available": persistence_available,
+            "pending_disambiguation": None,
+            "disambiguation_source_mode": source_mode,
+            "disambiguation_selected_options": selected_opts,
+        }
 
     @staticmethod
     def _take_within_budget(docs: list[Any], budget: int) -> tuple[list[Any], int, list[Any]]:
@@ -778,6 +1273,67 @@ class AgentWorkflow:
             "generation_ms": generation_ms,
         }
 
+    async def _try_detect_disambiguation(
+        self,
+        *,
+        session_key: str,
+        query: str,
+        intent: str,
+    ) -> tuple[PendingDisambiguation | None, str | None, bool]:
+        """Run cross-source ambiguity probe for rules queries without an explicit source cue.
+
+        Returns (pending_disambiguation, question_text, probe_failed).
+        """
+        if intent in ("greeting", "out_of_domain", "character_creation"):
+            return None, None, False
+        if self.csv_tool is None:
+            return None, None, False
+        if detect_explicit_source(query) is not None:
+            return None, None, False
+
+        search_term = extract_search_term(query)
+        if not search_term:
+            return None, None, False
+
+        rules_docs, spell_rows, probe_failed = await self._probe_disambiguation_sources(search_term)
+        if probe_failed:
+            self._log_disambiguation_event(
+                session_key=session_key,
+                phase="probe_unavailable",
+                option_count=0,
+                additional_matches_count=0,
+                resolution_action=None,
+                retry_count=0,
+            )
+            return None, None, True
+
+        options, additional_count = build_disambiguation_options(
+            rules_docs=rules_docs,
+            spell_rows=spell_rows,
+            search_term=search_term,
+            max_total=5,
+        )
+        if len(options) < 2:
+            return None, None, False
+
+        pending = PendingDisambiguation(
+            original_query=query,
+            search_term=search_term,
+            options=options,
+            additional_matches_count=additional_count,
+            retry_count=0,
+        )
+        question = format_disambiguation_question(options, additional_matches_count=additional_count)
+        self._log_disambiguation_event(
+            session_key=session_key,
+            phase="detected",
+            option_count=len(options),
+            additional_matches_count=additional_count,
+            resolution_action=None,
+            retry_count=0,
+        )
+        return pending, question, False
+
     async def prepare_context(
         self,
         session_key: str,
@@ -786,6 +1342,283 @@ class AgentWorkflow:
     ) -> dict[str, Any]:
         """Dual-mode FR-001 preparation: execute pre-filter, standalone rewrite, Qdrant retrieval, and MongoDB scope."""
         start_perf = time.perf_counter()
+
+        # Check pending HITL disambiguation BEFORE DomainPreFilter and standard routing.
+        if self.persistence is not None and hasattr(self.persistence, "get_pending_disambiguation"):
+            pending_disamb, pending_ok = await self.persistence.get_pending_disambiguation(session_key)
+            if pending_ok and pending_disamb is not None:
+                resolution = resolve_disambiguation_reply(query, pending_disamb)
+                if resolution.action == "new_query":
+                    await self._save_pending_disambiguation_turn(
+                        session_key=session_key,
+                        user_query=query,
+                        assistant_response="Aclaración anterior descartada por nueva consulta.",
+                        sources=[],
+                        pending_disambiguation=None,
+                    )
+                    self._log_disambiguation_event(
+                        session_key=session_key,
+                        phase="new_query_override",
+                        option_count=len(pending_disamb.options),
+                        additional_matches_count=pending_disamb.additional_matches_count,
+                        resolution_action=resolution.action,
+                        retry_count=pending_disamb.retry_count,
+                    )
+                elif resolution.action == "cancel":
+                    saved_ok = await self._save_pending_disambiguation_turn(
+                        session_key=session_key,
+                        user_query=query,
+                        assistant_response=DISAMBIGUATION_CANCELLED_MESSAGE,
+                        sources=[],
+                        pending_disambiguation=None,
+                    )
+                    self._log_disambiguation_event(
+                        session_key=session_key,
+                        phase="cancelled",
+                        option_count=len(pending_disamb.options),
+                        additional_matches_count=pending_disamb.additional_matches_count,
+                        resolution_action=resolution.action,
+                        retry_count=pending_disamb.retry_count,
+                    )
+                    return {
+                        "session_key": session_key,
+                        "intent": "rules_query",
+                        "decision": "disambiguation_cancelled",
+                        "allow_llm": False,
+                        "cutoff_message": DISAMBIGUATION_CANCELLED_MESSAGE,
+                        "system_prompt": None,
+                        "user_prompt": None,
+                        "rewritten_query": None,
+                        "sources": [],
+                        "max_score": None,
+                        "persistence_available": pending_ok and saved_ok,
+                        "character_sheet": None,
+                        "next_suggested_step": None,
+                    }
+                elif resolution.action == "ambiguous_reply":
+                    if pending_disamb.retry_count < 1:
+                        updated_pending = pending_disamb.model_copy(update={"retry_count": 1})
+                        retry_text = format_disambiguation_retry(updated_pending.options)
+                        saved_ok = await self._save_pending_disambiguation_turn(
+                            session_key=session_key,
+                            user_query=query,
+                            assistant_response=retry_text,
+                            sources=[],
+                            pending_disambiguation=updated_pending,
+                        )
+                        self._log_disambiguation_event(
+                            session_key=session_key,
+                            phase="retry",
+                            option_count=len(updated_pending.options),
+                            additional_matches_count=updated_pending.additional_matches_count,
+                            resolution_action=resolution.action,
+                            retry_count=updated_pending.retry_count,
+                        )
+                        return {
+                            "session_key": session_key,
+                            "intent": "rules_query",
+                            "decision": "disambiguation_requested",
+                            "allow_llm": False,
+                            "cutoff_message": retry_text,
+                            "system_prompt": None,
+                            "user_prompt": None,
+                            "rewritten_query": None,
+                            "sources": [],
+                            "max_score": None,
+                            "persistence_available": pending_ok and saved_ok,
+                            "character_sheet": None,
+                            "next_suggested_step": None,
+                        }
+                    saved_ok = await self._save_pending_disambiguation_turn(
+                        session_key=session_key,
+                        user_query=query,
+                        assistant_response=DISAMBIGUATION_EXHAUSTED_MESSAGE,
+                        sources=[],
+                        pending_disambiguation=None,
+                    )
+                    self._log_disambiguation_event(
+                        session_key=session_key,
+                        phase="cancelled",
+                        option_count=len(pending_disamb.options),
+                        additional_matches_count=pending_disamb.additional_matches_count,
+                        resolution_action="retry_exhausted",
+                        retry_count=pending_disamb.retry_count,
+                    )
+                    return {
+                        "session_key": session_key,
+                        "intent": "rules_query",
+                        "decision": "disambiguation_cancelled",
+                        "allow_llm": False,
+                        "cutoff_message": DISAMBIGUATION_EXHAUSTED_MESSAGE,
+                        "system_prompt": None,
+                        "user_prompt": None,
+                        "rewritten_query": None,
+                        "sources": [],
+                        "max_score": None,
+                        "persistence_available": pending_ok and saved_ok,
+                        "character_sheet": None,
+                        "next_suggested_step": None,
+                    }
+                else:
+                    self._log_disambiguation_event(
+                        session_key=session_key,
+                        phase="resolved",
+                        option_count=len(pending_disamb.options),
+                        additional_matches_count=pending_disamb.additional_matches_count,
+                        resolution_action=resolution.action,
+                        retry_count=pending_disamb.retry_count,
+                    )
+                    if resolution.action == "select_spell":
+                        selected_opts = list(resolution.spell_options) or (
+                            [resolution.selected_option] if resolution.selected_option else []
+                        )
+                        spell_text, spell_sources, spell_decision, _ = await self._execute_disambiguation_spell(
+                            spell_options=selected_opts,
+                        )
+                        saved_ok = await self._save_pending_disambiguation_turn(
+                            session_key=session_key,
+                            user_query=query,
+                            assistant_response=spell_text,
+                            sources=spell_sources,
+                            pending_disambiguation=None,
+                        )
+                        return {
+                            "session_key": session_key,
+                            "intent": "rules_query",
+                            "decision": spell_decision,
+                            "allow_llm": False,
+                            "cutoff_message": spell_text,
+                            "system_prompt": None,
+                            "user_prompt": None,
+                            "rewritten_query": None,
+                            "sources": spell_sources,
+                            "max_score": 1.0 if spell_sources else None,
+                            "persistence_available": pending_ok and saved_ok,
+                            "character_sheet": None,
+                            "next_suggested_step": None,
+                        }
+                    if resolution.action == "select_rules":
+                        rules_query = (
+                            resolution.rules_query or pending_disamb.search_term or pending_disamb.original_query
+                        ).strip()
+                        raw_docs = list(
+                            await asyncio.to_thread(
+                                self.retriever.search,
+                                query=rules_query,
+                                filters=None,
+                                limit=self.top_k,
+                                score_threshold=None,
+                            )
+                        )
+                        valid_docs = [
+                            d
+                            for d in raw_docs
+                            if float(getattr(d, "score", 0.0)) >= self.score_threshold
+                            and not self._is_csv_doc(d)
+                        ]
+                        max_score = max((float(d.score) for d in raw_docs), default=None)
+                        saved_ok = await self._save_pending_disambiguation_turn(
+                            session_key=session_key,
+                            user_query=query,
+                            assistant_response="Aclaración resuelta hacia reglas del manual.",
+                            sources=[],
+                            pending_disambiguation=None,
+                        )
+                        if not valid_docs:
+                            return {
+                                "session_key": session_key,
+                                "intent": "rules_query",
+                                "decision": "no_data_cutoff",
+                                "allow_llm": False,
+                                "cutoff_message": NO_DATA_MESSAGE,
+                                "system_prompt": None,
+                                "user_prompt": None,
+                                "rewritten_query": rules_query,
+                                "sources": [],
+                                "max_score": max_score,
+                                "persistence_available": pending_ok and saved_ok,
+                                "character_sheet": None,
+                                "next_suggested_step": None,
+                            }
+                        prompt_docs = self._truncate_docs(valid_docs)
+                        prompt_sources = extract_unique_sources(prompt_docs)
+                        return {
+                            "session_key": session_key,
+                            "intent": "rules_query",
+                            "decision": "ready_for_ollama",
+                            "allow_llm": True,
+                            "cutoff_message": None,
+                            "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
+                            "user_prompt": build_user_context_prompt(query=rules_query, valid_docs=prompt_docs),
+                            "rewritten_query": rules_query,
+                            "sources": prompt_sources,
+                            "max_score": max_score,
+                            "persistence_available": pending_ok and saved_ok,
+                            "character_sheet": None,
+                            "next_suggested_step": None,
+                        }
+                    # select_both
+                    rules_query = (
+                        resolution.rules_query or pending_disamb.search_term or pending_disamb.original_query
+                    ).strip()
+                    raw_docs = list(
+                        await asyncio.to_thread(
+                            self.retriever.search,
+                            query=rules_query,
+                            filters=None,
+                            limit=self.top_k,
+                            score_threshold=None,
+                        )
+                    )
+                    rules_docs = [
+                        d
+                        for d in raw_docs
+                        if float(getattr(d, "score", 0.0)) >= self.score_threshold
+                        and not self._is_csv_doc(d)
+                    ]
+                    csv_docs = await self._fetch_csv_results_for_options(list(resolution.spell_options))
+                    combined_docs = self._truncate_docs(rules_docs + csv_docs)
+                    prompt_sources = extract_unique_sources(combined_docs)
+                    max_score = max((float(d.score) for d in raw_docs), default=None)
+                    saved_ok = await self._save_pending_disambiguation_turn(
+                        session_key=session_key,
+                        user_query=query,
+                        assistant_response="Aclaración resuelta hacia ambas fuentes.",
+                        sources=prompt_sources,
+                        pending_disambiguation=None,
+                    )
+                    if not combined_docs:
+                        return {
+                            "session_key": session_key,
+                            "intent": "rules_query",
+                            "decision": "no_data_cutoff",
+                            "allow_llm": False,
+                            "cutoff_message": NO_DATA_MESSAGE,
+                            "system_prompt": None,
+                            "user_prompt": None,
+                            "rewritten_query": rules_query,
+                            "sources": [],
+                            "max_score": max_score,
+                            "persistence_available": pending_ok and saved_ok,
+                            "character_sheet": None,
+                            "next_suggested_step": None,
+                        }
+                    return {
+                        "session_key": session_key,
+                        "intent": "rules_query",
+                        "decision": "ready_for_ollama",
+                        "allow_llm": True,
+                        "cutoff_message": None,
+                        "system_prompt": ANTI_CONTAMINATION_SYSTEM_PROMPT,
+                        "user_prompt": build_user_context_prompt(query=rules_query, valid_docs=combined_docs),
+                        "rewritten_query": rules_query,
+                        "sources": prompt_sources,
+                        "max_score": max_score,
+                        "persistence_available": pending_ok and saved_ok,
+                        "character_sheet": None,
+                        "next_suggested_step": None,
+                    }
+
         state: AgentGraphState = {
             "session_key": session_key,
             "query": query,
@@ -798,6 +1631,68 @@ class AgentWorkflow:
         current_sheet = state.get("character_sheet")
         pending_reset = bool(state.get("pending_reset_confirmation", False))
         document_catalog = list(state.get("document_catalog") or [])
+
+        # Detect cross-source ambiguity (rules vs. spells/abilities) before rewriting/generating.
+        if intent == "rules_query":
+            pending_disamb, question_text, probe_failed = await self._try_detect_disambiguation(
+                session_key=session_key,
+                query=state["query"],
+                intent=intent,
+            )
+            if probe_failed:
+                return {
+                    "session_key": session_key,
+                    "intent": intent,
+                    "decision": "temporary_unavailable",
+                    "allow_llm": False,
+                    "cutoff_message": DISAMBIGUATION_UNAVAILABLE_MESSAGE,
+                    "system_prompt": None,
+                    "user_prompt": None,
+                    "rewritten_query": None,
+                    "sources": [],
+                    "max_score": None,
+                    "persistence_available": persistence_available,
+                    "character_sheet": current_sheet,
+                    "next_suggested_step": (
+                        compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                    ),
+                }
+            if pending_disamb is not None and question_text is not None:
+                saved_ok = await self._save_pending_disambiguation_turn(
+                    session_key=session_key,
+                    user_query=state["query"],
+                    assistant_response=question_text,
+                    sources=[],
+                    pending_disambiguation=pending_disamb,
+                )
+                persistence_available = persistence_available and saved_ok
+                self._log_turn(
+                    session_key=session_key,
+                    start_perf=start_perf,
+                    evaluated_scores=[],
+                    decision="disambiguation_requested",
+                    intent=intent,
+                    sources=[],
+                    llm_invoked=False,
+                    persistence_available=persistence_available,
+                )
+                return {
+                    "session_key": session_key,
+                    "intent": intent,
+                    "decision": "disambiguation_requested",
+                    "allow_llm": False,
+                    "cutoff_message": question_text,
+                    "system_prompt": None,
+                    "user_prompt": None,
+                    "rewritten_query": None,
+                    "sources": [],
+                    "max_score": None,
+                    "persistence_available": persistence_available,
+                    "character_sheet": current_sheet,
+                    "next_suggested_step": (
+                        compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                    ),
+                }
 
         result: dict[str, Any]
         if intent == "greeting":
@@ -1036,20 +1931,127 @@ class AgentWorkflow:
     async def ainvoke(self, session_key: str, query: str) -> AgentGraphState:
         """Execute the deterministic workflow, persist turn if available, and emit structured loguru trace."""
         start_perf = time.perf_counter()
-        if self.rules_rag_subgraph is not None:
-            intent, _mixed = self.prefilter.classify_with_flags(query)
-            pending_reset = False
-            if self.persistence is not None and intent not in ("greeting", "character_creation"):
-                _h, _s, loaded_pending, ok = await self.persistence.load_session_context(
-                    session_key,
-                    window=self.session_history_window,
+
+        # 1. Check pending HITL disambiguation BEFORE DomainPreFilter and standard routing.
+        if self.persistence is not None and hasattr(self.persistence, "get_pending_disambiguation"):
+            pending_disamb, pending_ok = await self.persistence.get_pending_disambiguation(session_key)
+            if pending_ok and pending_disamb is not None:
+                resolution = resolve_disambiguation_reply(query, pending_disamb)
+                if resolution.action == "new_query":
+                    # Clear stale pending state and continue into full normal flow (including re-detecting ambiguity).
+                    await self._save_pending_disambiguation_turn(
+                        session_key=session_key,
+                        user_query=query,
+                        assistant_response="Aclaración anterior descartada por nueva consulta.",
+                        sources=[],
+                        pending_disambiguation=None,
+                    )
+                    self._log_disambiguation_event(
+                        session_key=session_key,
+                        phase="new_query_override",
+                        option_count=len(pending_disamb.options),
+                        additional_matches_count=pending_disamb.additional_matches_count,
+                        resolution_action=resolution.action,
+                        retry_count=pending_disamb.retry_count,
+                    )
+                else:
+                    loaded_hist: list[ConversationTurn] = []
+                    if hasattr(self.persistence, "load_session_context"):
+                        lh, _s, _p, _ok = await self.persistence.load_session_context(
+                            session_key,
+                            window=self.session_history_window,
+                        )
+                        if _ok:
+                            loaded_hist = lh
+                    return await self._handle_disambiguation_resolution_ainvoke(
+                        session_key=session_key,
+                        query=query,
+                        pending=pending_disamb,
+                        resolution=resolution,
+                        history=loaded_hist,
+                        persistence_available=pending_ok,
+                        start_perf=start_perf,
+                    )
+
+        intent_hint, _mixed_hint = self.prefilter.classify_with_flags(query)
+        pending_reset = False
+        persistence_ok_hint = True
+        if self.persistence is not None and intent_hint not in ("greeting", "character_creation"):
+            _h, _s, loaded_pending, ok = await self.persistence.load_session_context(
+                session_key,
+                window=self.session_history_window,
+            )
+            persistence_ok_hint = ok
+            if ok:
+                pending_reset = bool(loaded_pending)
+
+        # 2. Cross-source ambiguity probe (Qdrant rules vs. MongoDB CSV spells/abilities)
+        if not pending_reset and intent_hint == "rules_query":
+            pending_disamb, question_text, probe_failed = await self._try_detect_disambiguation(
+                session_key=session_key,
+                query=query,
+                intent=intent_hint,
+            )
+            if probe_failed:
+                self._log_turn(
+                    session_key=session_key,
+                    start_perf=start_perf,
+                    evaluated_scores=[],
+                    decision="temporary_unavailable",
+                    intent=intent_hint,
+                    sources=[],
+                    llm_invoked=False,
+                    persistence_available=persistence_ok_hint,
                 )
-                if ok:
-                    pending_reset = bool(loaded_pending)
+                return {
+                    "session_key": session_key,
+                    "query": query,
+                    "intent": intent_hint,
+                    "decision": "temporary_unavailable",
+                    "response": DISAMBIGUATION_UNAVAILABLE_MESSAGE,
+                    "sources": [],
+                    "max_score": None,
+                    "llm_invoked": False,
+                    "persistence_available": persistence_ok_hint,
+                    "pending_disambiguation": None,
+                }
+            if pending_disamb is not None and question_text is not None:
+                saved_ok = await self._save_pending_disambiguation_turn(
+                    session_key=session_key,
+                    user_query=query,
+                    assistant_response=question_text,
+                    sources=[],
+                    pending_disambiguation=pending_disamb,
+                )
+                persistence_available = persistence_ok_hint and saved_ok
+                self._log_turn(
+                    session_key=session_key,
+                    start_perf=start_perf,
+                    evaluated_scores=[],
+                    decision="disambiguation_requested",
+                    intent=intent_hint,
+                    sources=[],
+                    llm_invoked=False,
+                    persistence_available=persistence_available,
+                )
+                return {
+                    "session_key": session_key,
+                    "query": query,
+                    "intent": intent_hint,
+                    "decision": "disambiguation_requested",
+                    "response": question_text,
+                    "sources": [],
+                    "max_score": None,
+                    "llm_invoked": False,
+                    "persistence_available": persistence_available,
+                    "pending_disambiguation": pending_disamb,
+                }
+
+        if self.rules_rag_subgraph is not None:
             # Always evaluate pending human confirmation (e.g., "cancelar") before delegating to rules_rag.
-            if not pending_reset and intent not in ("greeting", "character_creation"):
+            if not pending_reset and intent_hint not in ("greeting", "character_creation"):
                 return await self._ainvoke_rules_rag(
-                    session_key=session_key, query=query, intent=intent
+                    session_key=session_key, query=query, intent=intent_hint
                 )
         initial_state: AgentGraphState = {
             "session_key": session_key,

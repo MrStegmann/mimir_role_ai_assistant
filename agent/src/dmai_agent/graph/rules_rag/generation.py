@@ -131,7 +131,6 @@ async def generate_draft(
     timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
     context_max_chars: int | None = None,
-    temperature: float = 0.0,
 ) -> str:
     """Generate the first draft using ONLY the current query and retrieved evidence (no history)."""
     prompt = build_generation_user_prompt(
@@ -145,9 +144,9 @@ async def generate_draft(
         prompt,
         inference_gate=inference_gate,
         timeout_seconds=timeout_seconds,
-        temperature=temperature,
+        temperature=0.25,
         think=False,
-        options={"num_predict": 1024, "repeat_penalty": 1.08},
+        options={"num_predict": 1024, "repeat_penalty": 1.08, "top_k": 40, "top_p": 0.9},
     )
     return truncate_answer(_strip_latex_math(str(raw)), max_answer_chars)
 

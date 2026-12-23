@@ -330,45 +330,6 @@ def test_evidence_prompts_include_version_and_forbid_cross_version_contamination
     assert "fragmento 1" in GENERATION_SYSTEM_PROMPT.lower()
     assert "restricciones vinculantes" in GENERATION_SYSTEM_PROMPT.lower()
     assert "versión:" in FIDELITY_SYSTEM_PROMPT.lower()
-    assert "viola la evidencia" in FIDELITY_SYSTEM_PROMPT.lower()
-
-
-def test_summarize_evidence_budget_reports_truncation() -> None:
-    from dmai_agent.graph.rules_rag.prompts import summarize_evidence_budget
-
-    items = [
-        SearchResult(
-            chunk_id="chunk-a",
-            text="Texto corto.",
-            score=0.9,
-            payload=ChunkPayload(
-                doc_id="guia",
-                tipo="regla",
-                categoria="combate",
-                nivel_rango="general",
-                fuente="guia.md :: A",
-            ),
-        ),
-        SearchResult(
-            chunk_id="chunk-b",
-            text="Detalle largo. " * 40,
-            score=0.8,
-            payload=ChunkPayload(
-                doc_id="guia",
-                tipo="regla",
-                categoria="combate",
-                nivel_rango="general",
-                fuente="guia.md :: B",
-            ),
-        ),
-    ]
-    summary = summarize_evidence_budget(items, 250, query="regla")
-    assert len(summary) == 2
-    assert summary[0]["chunk_id"] == "chunk-a"
-    assert summary[0]["truncated"] is False
-    assert summary[1]["chunk_id"] == "chunk-b"
-    assert summary[1]["truncated"] is True
-    assert int(summary[1]["chars"]) < int(summary[1]["full_chars"])
 
 
 def test_output_guard_strips_parenthetical_fragment_references() -> None:

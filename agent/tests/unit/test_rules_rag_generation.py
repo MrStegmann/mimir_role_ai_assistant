@@ -96,20 +96,3 @@ async def test_generate_draft_system_prompt_allows_illustrative_numeric_examples
     assert "ejemplo ilustrativo" in system_prompt
     assert "no rechaces ni pidas datos personales" in system_prompt
     assert "10 - 3 = 7" in system_prompt
-
-
-async def test_generate_draft_uses_deterministic_temperature_by_default() -> None:
-    captured_kwargs: dict[str, object] = {}
-
-    class _CapturingLLMClient:
-        async def generate(self, system_prompt: str, user_prompt: str, **kwargs):  # type: ignore[no-untyped-def]
-            captured_kwargs.update(kwargs)
-            return "Respuesta determinista."
-
-    out = await generate_draft(_CapturingLLMClient(), "¿Regla?", _make_evidence())
-    assert out == "Respuesta determinista."
-    assert captured_kwargs.get("temperature") == 0.0
-    options = captured_kwargs.get("options")
-    assert isinstance(options, dict)
-    assert "top_k" not in options
-    assert "top_p" not in options

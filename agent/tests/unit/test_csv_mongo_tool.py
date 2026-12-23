@@ -1007,3 +1007,145 @@ async def test_redesigned_snake_case_spell_csv_no_duplicate_escuela_and_ranks_by
         limit=3,
     )
     assert [r["nombre"] for r in rows_legacy_alias] == ["Meteoro", "Bola de fuego", "Afiladura mágica"]
+
+
+@pytest.mark.asyncio
+async def test_count_catalog_stats_totals_breakdown_filters_distinct_and_validation(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="arcane_spells.csv",
+        raw_text=(
+            "Nombre,Escuela,Tipo de hechizo\n"
+            "Bola de Fuego,Magia Arcana,Básico\n"
+            "Meteoro,Magia Arcana,Cataclismo\n"
+            "Escudo Arcano,Magia Arcana,Rápido\n"
+        ),
+    )
+    await store.import_csv_text(
+        filename="holy_light_spells.csv",
+        raw_text=(
+            "Nombre,Escuela,Tipo de hechizo\n"
+            "Destello Sagrado,Luz Sagrada,Básico\n"
+            "Imposición de Manos,Luz Sagrada,Potente\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+
+    # Tool definition present
+    names = [d["function"]["name"] for d in tool.get_tool_definitions()]
+    assert "count_catalog_stats" in names
+
+    # Ungrouped total count
+    raw_total, ev_total = await tool.execute("count_catalog_stats", {"collection": "spells"})
+    data_total = json.loads(raw_total)
+    assert data_total["error"] is None
+    assert data_total["total_count"] == 5
+    assert data_total["breakdown"] == {}
+    assert len(ev_total) == 1
+
+    # Grouped breakdown + distinct values
+    raw_group, _ = await tool.execute(
+        "count_catalog_stats",
+        {
+            "collection": "spells",
+            "group_by_column": "Escuela",
+            "include_distinct": True,
+        },
+    )
+    data_group = json.loads(raw_group)
+    assert data_group["error"] is None
+    assert data_group["total_count"] == 5
+    assert data_group["breakdown"] == {"Magia Arcana": 3, "Luz Sagrada": 2}
+    assert data_group["distinct_values"] == ["Luz Sagrada", "Magia Arcana"]
+
+    # Filtered aggregation
+    raw_filt, _ = await tool.execute(
+        "count_catalog_stats",
+        {
+            "collection": "spells",
+            "group_by_column": "Tipo de hechizo",
+            "filters": {"Escuela": "Magia Arcana"},
+        },
+    )
+    data_filt = json.loads(raw_filt)
+    assert data_filt["error"] is None
+    assert data_filt["total_count"] == 3
+    assert set(data_filt["breakdown"].keys()) == {"Básico", "Cataclismo", "Rápido"}
+
+    # Zero-match query
+    raw_zero, _ = await tool.execute(
+        "count_catalog_stats",
+        {"collection": "spells", "filters": {"Escuela": "Inexistente"}},
+    )
+    data_zero = json.loads(raw_zero)
+    assert data_zero["error"] is None
+    assert data_zero["total_count"] == 0
+    assert data_zero["breakdown"] == {}
+
+    # Missing collection
+    raw_missing, _ = await tool.execute(
+        "count_catalog_stats",
+        {"collection": "no_existe_esta_tabla"},
+    )
+    data_missing = json.loads(raw_missing)
+    assert data_missing["error"] == "collection_not_found"
+    assert "spells" in data_missing["available_collections"]
+
+    # Rejected unknown and reserved columns (group_by_column & filters)
+    for bad_args in (
+        {"collection": "spells", "group_by_column": "columna_inventada"},
+        {"collection": "spells", "group_by_column": "_status"},
+        {"collection": "spells", "group_by_column": "$where"},
+        {"collection": "spells", "filters": {"columna_inventada": "x"}},
+        {"collection": "spells", "filters": {"_doc_id": "arcane_spells"}},
+    ):
+        raw_bad, ev_bad = await tool.execute("count_catalog_stats", bad_args)
+        data_bad = json.loads(raw_bad)
+        assert data_bad["error"] == "invalid_column"
+        assert ev_bad == []
+
+
+def test_has_csv_planner_signal_includes_stats_keywords() -> None:
+    assert MongoCsvTool._has_csv_planner_signal("¿Cuántos hechizos hay en total y por escuela?") is True
+    assert MongoCsvTool._has_csv_planner_signal("Dame el desglose de rasgos positivos") is True
+
+
+def test_csv_json_fallback_prompt_and_signal_exclude_attribute_talentos_tc_f01() -> None:
+    from dmai_agent.tools.csv_mongo_tool import CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT
+
+    assert "talentos" in CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT.lower()
+    assert '{"tool_calls": []}' in CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT
+    assert MongoCsvTool._has_csv_planner_signal("¿Cuántos talentos tiene el sistema?") is False
+    assert MongoCsvTool._has_csv_planner_signal("¿Cuántos talentos y rasgos positivos existen?") is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_query_with_status_skips_rasgos_csv_for_talent_count_tc_f01(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="rasgos_positivos.csv",
+        raw_text="Rasgo,Descripcion\nÁgil,Mejora Def. Ágil\n",
+    )
+    tool = MongoCsvTool(store=store)
+
+    class _FailIfCalledLLM:
+        supports_tools = True
+
+        async def generate_with_tools(self, **kwargs: Any) -> str:
+            raise AssertionError("Native tool planner must be bypassed for pure talent-count queries")
+
+        async def generate(self, **kwargs: Any) -> str:
+            raise AssertionError("JSON fallback must be bypassed for pure talent-count queries")
+
+    items, status = await tool.resolve_query_with_status(
+        _FailIfCalledLLM(),
+        "¿Cuántos talentos tiene el sistema?",
+    )
+    assert items == []
+    assert status is None
+    assert tool.last_planner_status == "no_csv_needed"
+

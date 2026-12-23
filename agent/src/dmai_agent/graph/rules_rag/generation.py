@@ -38,8 +38,13 @@ _LATEX_SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 _LATEX_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _LATEX_CMD_INLINE_RE = re.compile(r"\$([^$\n]*\\[a-zA-Z]+[^$\n]*)\$")
 _LATEX_ASSIGN_TERM = r"[A-Za-z_]{1,4}\s*[=<>≤≥]\s*[+-]?\d+(?:[.,]\d+)?"
+_LATEX_SYMBOLIC_EQ = r"[A-Za-z_]{1,6}(?:\s*[=<>≤≥+\-×·/]\s*[+-]?[A-Za-z0-9_.,]+)+"
+_LATEX_SYMBOLIC_VAR = r"[A-Z][A-Za-z0-9_]{0,3}"
 _LATEX_SIMPLE_INLINE_RE = re.compile(
-    rf"\$([+-]?\d+(?:[.,]\d+)?(?:[dD]\d+)?(?:\s*[+\-×=<>≤≥]\s*[+-]?[\w.,]+)*|{_LATEX_ASSIGN_TERM}(?:\s*,\s*{_LATEX_ASSIGN_TERM})*)\$"
+    rf"\$([+-]?\d+(?:[.,]\d+)?(?:[dD]\d+)?(?:\s*[+\-×=<>≤≥]\s*[+-]?[\w.,]+)*"
+    rf"|{_LATEX_ASSIGN_TERM}(?:\s*,\s*{_LATEX_ASSIGN_TERM})*"
+    rf"|{_LATEX_SYMBOLIC_EQ}"
+    rf"|{_LATEX_SYMBOLIC_VAR})\$"
 )
 
 
@@ -126,6 +131,7 @@ async def generate_draft(
     timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
     context_max_chars: int | None = None,
+    temperature: float = 0.0,
 ) -> str:
     """Generate the first draft using ONLY the current query and retrieved evidence (no history)."""
     prompt = build_generation_user_prompt(
@@ -139,9 +145,9 @@ async def generate_draft(
         prompt,
         inference_gate=inference_gate,
         timeout_seconds=timeout_seconds,
-        temperature=0.25,
+        temperature=temperature,
         think=False,
-        options={"num_predict": 1024, "repeat_penalty": 1.08, "top_k": 40, "top_p": 0.9},
+        options={"num_predict": 1024, "repeat_penalty": 1.08},
     )
     return truncate_answer(_strip_latex_math(str(raw)), max_answer_chars)
 

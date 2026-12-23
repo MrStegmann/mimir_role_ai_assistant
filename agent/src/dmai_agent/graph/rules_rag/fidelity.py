@@ -22,7 +22,7 @@ from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, 
 from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
 
-_FIDELITY_NUM_PREDICT = 1024
+_FIDELITY_NUM_PREDICT = 1536
 _RAW_PREVIEW_MAX_CHARS = 300
 _MIN_REPAIR_TIMEOUT_SECONDS = 15.0
 

@@ -131,12 +131,21 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
     assert "cálculo aritmético" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "desigualdad invertida" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "no exime errores matemáticos" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "abstención o datos faltantes" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "debe marcarse `\"status\": \"supported\"`" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "se puede inferir" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "no figura en el contexto" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "nunca inmediatamente ni duplicado" in GENERATION_SYSTEM_PROMPT.lower()
     assert "clase de dificultad" in GENERATION_SYSTEM_PROMPT.lower()
     assert "premisas restringidas" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "abre la respuesta" in GENERATION_SYSTEM_PROMPT.lower()
     assert "ejemplos vs. reglas normativas" in GENERATION_SYSTEM_PROMPT.lower()
     assert "ejemplo ilustrativo" in GENERATION_SYSTEM_PROMPT.lower()
     assert "no rechaces ni pidas datos personales" in GENERATION_SYSTEM_PROMPT.lower()
     assert "comparación explícita paso a paso" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "ipb = m + ac + n" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "parámetros que faltan" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "1 frase breve" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "des" in GENERATION_SYSTEM_PROMPT.lower()
     assert "sab" in GENERATION_SYSTEM_PROMPT.lower()
     assert "car" in GENERATION_SYSTEM_PROMPT.lower()
@@ -184,7 +193,7 @@ async def test_verify_fidelity_passes_json_schema_format_and_repairs_once() -> N
     assert "violations" not in llm.calls[0]["format"].get("properties", {})
     assert "supported" not in llm.calls[0]["format"].get("properties", {})
     assert llm.calls[0]["format"]["properties"]["checks"]["maxItems"] == 8
-    assert llm.calls[0]["options"] == {"num_predict": 1024}
+    assert llm.calls[0]["options"] == {"num_predict": 1536}
     assert isinstance(llm.calls[1]["format"], dict)
     assert "salida anterior" in str(llm.calls[1]["user_prompt"]).lower()
 
@@ -272,3 +281,103 @@ def test_evidence_prompts_respect_context_max_chars() -> None:
     assert "Regla 3." not in gen_prompt
     assert "Regla 0." in fid_prompt
     assert "Regla 3." not in fid_prompt
+
+
+def test_evidence_prompts_include_version_and_forbid_cross_version_contamination() -> None:
+    from dmai_agent.graph.rules_rag.prompts import (
+        FIDELITY_SYSTEM_PROMPT,
+        GENERATION_SYSTEM_PROMPT,
+        build_fidelity_user_prompt,
+        build_generation_user_prompt,
+    )
+
+    items = [
+        SearchResult(
+            chunk_id="chunk-v10",
+            text="Los Jefes tienen protección contra emboscada en Supercrítico.",
+            score=0.88,
+            payload=ChunkPayload(
+                doc_id="guia_reglas",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente="gu_a_oficial_de_reglas_del_sistema_versi_n_1_0.md :: Jefes",
+                version="v1.0",
+            ),
+        ),
+        SearchResult(
+            chunk_id="chunk-v12",
+            text="Las runas se graban antes del combate.",
+            score=0.82,
+            payload=ChunkPayload(
+                doc_id="guia_runas",
+                tipo="regla",
+                categoria="reglas_sistema",
+                nivel_rango="general",
+                fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Grabado",
+                version="v1.2",
+            ),
+        ),
+    ]
+    gen_prompt = build_generation_user_prompt("Compara v1.0 y v1.2", items)
+    fid_prompt = build_fidelity_user_prompt("Compara v1.0 y v1.2", items, "borrador")
+
+    assert "Versión: v1.0" in gen_prompt
+    assert "Versión: v1.2" in gen_prompt
+    assert "(Versión: v1.0)" in fid_prompt
+    assert "(Versión: v1.2)" in fid_prompt
+    assert "misma mecánica" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "fragmento 1" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "restricciones vinculantes" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "versión:" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "viola la evidencia" in FIDELITY_SYSTEM_PROMPT.lower()
+
+
+def test_summarize_evidence_budget_reports_truncation() -> None:
+    from dmai_agent.graph.rules_rag.prompts import summarize_evidence_budget
+
+    items = [
+        SearchResult(
+            chunk_id="chunk-a",
+            text="Texto corto.",
+            score=0.9,
+            payload=ChunkPayload(
+                doc_id="guia",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente="guia.md :: A",
+            ),
+        ),
+        SearchResult(
+            chunk_id="chunk-b",
+            text="Detalle largo. " * 40,
+            score=0.8,
+            payload=ChunkPayload(
+                doc_id="guia",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente="guia.md :: B",
+            ),
+        ),
+    ]
+    summary = summarize_evidence_budget(items, 250, query="regla")
+    assert len(summary) == 2
+    assert summary[0]["chunk_id"] == "chunk-a"
+    assert summary[0]["truncated"] is False
+    assert summary[1]["chunk_id"] == "chunk-b"
+    assert summary[1]["truncated"] is True
+    assert int(summary[1]["chars"]) < int(summary[1]["full_chars"])
+
+
+def test_output_guard_strips_parenthetical_fragment_references() -> None:
+    from dmai_agent.security.output_guard import verify_output
+
+    result = verify_output(
+        "El enfriamiento debe superar la duración (Fragmento 2). No es acumulable [Fragmento 1]."
+    )
+    assert result.action == "sanitized"
+    assert "Fragmento 2" not in result.final_text
+    assert "Fragmento 1" not in result.final_text
+    assert "fragment_label_stripped" in result.redacted_reasons

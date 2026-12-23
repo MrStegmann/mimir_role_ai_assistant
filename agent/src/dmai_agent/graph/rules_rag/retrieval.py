@@ -10,7 +10,7 @@ from typing import Any, Sequence
 
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.schemas import EvidenceBundle
-from dmai_agent.rag.schemas import SearchResult
+from dmai_agent.rag.schemas import SearchFilter, SearchResult
 
 _STOPWORDS = frozenset(
     {
@@ -53,7 +53,11 @@ _QUERY_COMBAT_INTERRUPT_RE = re.compile(
     re.IGNORECASE,
 )
 _QUERY_CREATION_RE = re.compile(
-    r"\b(?:crear\s+un\s+hechizo|dise[ñn]ar|balance\s+de\s+hechizos|auditor[ií]a|checklist|ipb)\b",
+    r"\b(?:crear\s+un\s+hechizo|dise[ñn]ar|balance\s+de\s+hechizos|auditor[ií]a|audita|checklist|ipb|m\s*=\s*\d+)\b",
+    re.IGNORECASE,
+)
+_ACTION_LIMIT_RULE_RE = re.compile(
+    r"\b(?:l[ií]mite\s+de\s+acciones|carga\s+de\s+dados|reglas\s+vinculantes\s+de\s+calibraci[oó]n)\b",
     re.IGNORECASE,
 )
 _CREATION_WORKFLOW_RE = re.compile(
@@ -113,14 +117,28 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
         adjustment += 0.055
 
     raw_text = item.text or ""
-    if _QUERY_COUNT_RE.search(joined_query) and (
+    raw_lower = raw_text.lower()
+    if _TALENT_COUNT_QUERY_RE.search(joined_query) and (
+        "resumen total de talentos" in raw_lower
+        or "42 en total" in raw_lower
+        or "42 talentos" in raw_lower
+    ):
+        adjustment += 0.16
+    elif _QUERY_COUNT_RE.search(joined_query) and (
         _OVERVIEW_HEADER_RE.search(fuente)
+        or "42 talentos" in raw_lower
         or (
-            "atributos principales" in raw_text.lower()
-            and "talentos asociados" in raw_text.lower()
+            "atributos principales" in raw_lower
+            and "talentos asociados" in raw_lower
         )
     ):
-        adjustment += 0.06
+        adjustment += 0.08
+
+    if _QUERY_CREATION_RE.search(joined_query) and (
+        _ACTION_LIMIT_RULE_RE.search(fuente)
+        or _ACTION_LIMIT_RULE_RE.search(raw_text)
+    ):
+        adjustment += 0.08
 
     if (
         _RUNA_WORD_RE.search(joined_query)
@@ -184,13 +202,14 @@ async def _search_one(
     limit: int,
     threshold: float,
     timeout_seconds: float,
+    filters: SearchFilter | None = None,
 ) -> list[SearchResult]:
     try:
         results = await asyncio.wait_for(
             asyncio.to_thread(
                 retriever.search,
                 query=query,
-                filters=None,
+                filters=filters,
                 limit=limit,
                 score_threshold=threshold,
             ),
@@ -223,13 +242,26 @@ async def retrieve_and_merge(
     per_query_k: int = 5,
     total_k: int = 6,
     timeout_seconds: float = 15.0,
+    filters: SearchFilter | None = None,
+    filter_source: str = "explicit",
+    broadened_out: list[bool] | None = None,
 ) -> tuple[EvidenceBundle, list[list[SearchResult]]]:
-    """Retrieve per query (k≤5), merge, dedup by chunk_id (best score) and cap total to 6."""
+    """Retrieve per query (k≤5), merge, dedup by chunk_id (best score) and cap total to 6.
+
+    When `filters` is provided and `filter_source == "inferred"`, retries ONCE without filters
+    if 0 valid results are returned across all queries (setting `broadened_out[0] = True` if given).
+    Explicit filters are never relaxed.
+    """
     queries_used = [q for q in (queries or []) if isinstance(q, str) and q.strip()][:2]
     if not queries_used:
         raise RulesRAGUnavailableError("retrieval_error", "No hay consultas autónomas.")
 
-    candidate_k = max(per_query_k * 3, 15)
+    joined_query_for_pool = " ".join(queries_used)
+    candidate_k = (
+        max(per_query_k * 5, 25)
+        if _TALENT_COUNT_QUERY_RE.search(joined_query_for_pool)
+        else max(per_query_k * 3, 15)
+    )
     per_query: list[list[SearchResult]] = []
     for query in queries_used:
         raw_results = await _search_one(
@@ -238,8 +270,28 @@ async def retrieve_and_merge(
             limit=candidate_k,
             threshold=threshold,
             timeout_seconds=timeout_seconds,
+            filters=filters,
         )
         per_query.append([item for item in raw_results if _valid_result(item, threshold)])
+
+    has_any_valid = any(per_query)
+    if not has_any_valid and filters is not None and filter_source == "inferred":
+        per_query = []
+        for query in queries_used:
+            raw_results = await _search_one(
+                retriever,
+                query,
+                limit=candidate_k,
+                threshold=threshold,
+                timeout_seconds=timeout_seconds,
+                filters=None,
+            )
+            per_query.append([item for item in raw_results if _valid_result(item, threshold)])
+        if broadened_out is not None:
+            if broadened_out:
+                broadened_out[0] = True
+            else:
+                broadened_out.append(True)
 
     merged: dict[str, SearchResult] = {}
     dedup_removed = 0

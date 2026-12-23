@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import re
 import time
 from typing import Any, Literal
 
@@ -30,6 +31,7 @@ from dmai_agent.graph.rules_rag.prompts import (
     PROMPT_VERSION,
     QUERY_CONSTRUCTION_SYSTEM_PROMPT,
     STRICT_REGENERATION_SYSTEM_PROMPT,
+    summarize_evidence_budget,
 )
 from dmai_agent.security.output_guard import verify_output
 from dmai_agent.graph.rules_rag.query_rewriting import construct_autonomous_queries
@@ -53,8 +55,53 @@ from dmai_agent.graph.spell_formatter import (
     try_format_spell_response,
 )
 from dmai_agent.graph.rules_rag.state import RulesRAGState
-from dmai_agent.llm.ollama_client import DeterministicLLMClient
+from dmai_agent.llm.ollama_client import DeterministicLLMClient, call_llm_generate_with_tools
 from dmai_agent.persistence.schemas import SESSION_KEY_PATTERN
+from dmai_agent.tools.math_tool import has_math_signal
+from dmai_agent.tools.rules_search_tool import infer_rules_filter
+
+_CATALOG_QUERY_RE = re.compile(
+    r"\b(que|cuales|lista|listar|mostrar|muestrame|tienes|hay|disponibles)\b"
+    r".*\b(documentos|manuales|archivos|fuentes|catalogos|catálogos)\b",
+    re.IGNORECASE,
+)
+
+_CSV_ONLY_QUERY_RE = re.compile(
+    r"\bsolo\s+(?:tengo|tenemos|cuento\s+con|hay|disponible|tienes)\s+(?:un|el|la|este|ese)?\s*csv\b"
+    r"|\búnicamente\s+(?:en\s+)?(?:el|un)\s*csv\b"
+    r"|\bunicamente\s+(?:en\s+)?(?:el|un)\s*csv\b",
+    re.IGNORECASE,
+)
+
+_CSV_MISSING_NOTICE_RE = re.compile(
+    r"\b(?:no\s+(?:consta|figura|aparece|está|esta)\s+en\s+(?:el|ese|dicho)\s+csv"
+    r"|csv\s+no\s+(?:contiene|incluye|tiene|recoge)\b)",
+    re.IGNORECASE,
+)
+
+_CSV_MISSING_NOTICE = "Esa regla no consta en el CSV."
+
+
+def _apply_csv_restriction_notice(query: str, response_text: str, csv_rows_used: int) -> str:
+    """Deterministically prepend the missing-in-CSV notice for CSV-restricted queries."""
+    if csv_rows_used != 0:
+        return response_text
+    if not _CSV_ONLY_QUERY_RE.search(query or ""):
+        return response_text
+    cleaned = (response_text or "").strip()
+    if _CSV_MISSING_NOTICE_RE.search(cleaned):
+        return cleaned
+    if not cleaned:
+        return _CSV_MISSING_NOTICE
+    return f"{_CSV_MISSING_NOTICE}\n\n{cleaned}"
+
+_MATH_SYSTEM_PROMPT_SUFFIX = (
+    "\n\nTienes disponible la herramienta `math_eval` para cálculos aritméticos, "
+    "comparaciones numéricas, funciones (floor, ceil, round, min, max, abs) y valor esperado "
+    "de dados (ej. 3d6 -> 10.5). Úsala siempre que necesites calcular o comparar números. "
+    "En la respuesta final, incluye siempre los pasos concisos del cálculo en texto plano "
+    "junto al resultado final, sin usar sintaxis LaTeX (prohibido $, \\[, \\], \\()."
+)
 
 
 _INVOCATION_TRACKER: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
@@ -118,6 +165,9 @@ class RulesRAGSubgraph:
         generation_timeout_seconds: float = 90.0,
         domain_filter: RulesDomainFilter | None = None,
         csv_tool: Any | None = None,
+        rules_search_tool: Any | None = None,
+        catalog_info_tool: Any | None = None,
+        math_tool: Any | None = None,
     ) -> None:
         self.llm_client = (
             llm_client
@@ -139,6 +189,9 @@ class RulesRAGSubgraph:
         self.generation_timeout_seconds = float(generation_timeout_seconds)
         self.domain_filter = domain_filter or RulesDomainFilter()
         self.csv_tool = csv_tool
+        self.rules_search_tool = rules_search_tool
+        self.catalog_info_tool = catalog_info_tool
+        self.math_tool = math_tool
         self.graph = self._build_graph()
 
     # ------------------------------------------------------------------ graph
@@ -158,7 +211,7 @@ class RulesRAGSubgraph:
         builder.add_conditional_edges(
             "domain_filter",
             self._route_after_domain,
-            {"accept": "query_construction", "cutoff": END},
+            {"accept": "query_construction", "cutoff": END, "catalog": END},
         )
         builder.add_edge("query_construction", "retrieve_merge")
         builder.add_edge("retrieve_merge", "evidence_gate")
@@ -204,6 +257,25 @@ class RulesRAGSubgraph:
                     "response": OUT_OF_DOMAIN_MESSAGE,
                     "autonomous_queries": [],
                     "evidence_count": 0,
+                }
+            )
+            return base
+
+        raw_query = str(state.get("query", "")).strip()
+        if self.catalog_info_tool is not None and _CATALOG_QUERY_RE.search(raw_query):
+            _, catalog_md = await self.catalog_info_tool.render_markdown()
+            safe_md = self._sources_safe_response(
+                catalog_md,
+                session_key=state.get("session_key"),
+            )
+            base.update(
+                {
+                    "decision": "llm_generated",
+                    "response": safe_md,
+                    "autonomous_queries": [],
+                    "evidence_count": 0,
+                    "llm_invoked": False,
+                    "catalog_short_circuit": True,
                 }
             )
         return base
@@ -256,6 +328,13 @@ class RulesRAGSubgraph:
                 "max_score": None,
             }
         queries = list(state.get("autonomous_queries", []))
+        raw_query_for_filter = str(state.get("query", "")).strip()
+        inferred_filter = (
+            infer_rules_filter(raw_query_for_filter)
+            if self.rules_search_tool is not None
+            else None
+        )
+        broadened_flags: list[bool] = []
         bundle, per_query = await retrieve_and_merge(
             self.retriever,
             queries,
@@ -263,7 +342,11 @@ class RulesRAGSubgraph:
             per_query_k=self.per_query_k,
             total_k=self.total_k,
             timeout_seconds=self.retrieval_timeout_seconds,
+            filters=inferred_filter,
+            filter_source="inferred" if inferred_filter is not None else "explicit",
+            broadened_out=broadened_flags,
         )
+        broadened_fallback = bool(broadened_flags and broadened_flags[0])
         # Re-validate Qdrant bundle invariants
         qdrant_valid, qdrant_dropped, qdrant_dedup = validate_and_merge_evidence(
             bundle.items,
@@ -393,6 +476,7 @@ class RulesRAGSubgraph:
             "qdrant_chunks_used": qdrant_chunks_used,
             "csv_rows_used": csv_rows_used,
             "csv_planner_status": csv_planner_status,
+            "broadened_fallback": broadened_fallback,
         }
 
     async def _node_evidence_gate(self, state: RulesRAGState) -> dict[str, Any]:
@@ -440,6 +524,51 @@ class RulesRAGSubgraph:
                 "deterministic_spell_formatted": True,
             }
         _track_stage("generate_draft", llm_invoked=True)
+        if self.math_tool is not None and has_math_signal(query):
+            supports_tools = callable(getattr(self.llm_client, "generate_with_tools", None))
+            if supports_tools:
+                from dmai_agent.graph.rules_rag.generation import _strip_latex_math, truncate_answer
+                from dmai_agent.graph.rules_rag.prompts import build_generation_user_prompt
+
+                prompt = build_generation_user_prompt(
+                    query,
+                    items,
+                    context_max_chars=self.context_max_chars,
+                )
+
+                async def _math_executor(
+                    name: str,
+                    arguments: dict[str, Any],
+                    *,
+                    tool_call_id: str | None = None,
+                ) -> str:
+                    _ = tool_call_id
+                    if name == "math_eval":
+                        return await self.math_tool.execute(arguments)
+                    return '{"error": "unknown_tool"}'
+
+                try:
+                    raw = await call_llm_generate_with_tools(
+                        self.llm_client,
+                        GENERATION_SYSTEM_PROMPT + _MATH_SYSTEM_PROMPT_SUFFIX,
+                        prompt,
+                        tools=self.math_tool.get_tool_definitions(),
+                        tool_executor=_math_executor,
+                        max_tool_rounds=3,
+                        temperature=0.1,
+                        think=False,
+                        options={"num_predict": 1024, "repeat_penalty": 1.08},
+                    )
+                    draft = truncate_answer(_strip_latex_math(str(raw)), self.max_answer_chars)
+                    return {
+                        "draft": draft,
+                        "attempts": attempts,
+                        "llm_invoked": True,
+                        "deterministic_spell_formatted": False,
+                    }
+                except Exception as exc:  # noqa: BLE001 - fall back to standard draft
+                    logger.warning(f"math_eval tool-calling fallback to standard draft: {exc}")
+
         draft = await generate_draft(
             self.llm_client,
             query,
@@ -526,13 +655,25 @@ class RulesRAGSubgraph:
                 if fuente and fuente not in seen:
                     seen.add(fuente)
                     sources.append(fuente)
+        response_text = self._sources_safe_response(
+            state.get("draft", ""),
+            session_key=state.get("session_key"),
+        )
+        response_text = _apply_csv_restriction_notice(
+            str(state.get("query", "")),
+            response_text,
+            int(state.get("csv_rows_used", 0) or 0),
+        )
+        if state.get("broadened_fallback"):
+            note = (
+                "\n\n*Nota: No hubo coincidencias exactas con el filtro inferido; "
+                "se amplió la búsqueda una vez sin filtros para incluir resultados relacionados.*"
+            )
+            response_text = response_text + note
         return self._validated_result(
             state,
             decision="llm_generated",
-            response=self._sources_safe_response(
-                state.get("draft", ""),
-                session_key=state.get("session_key"),
-            ),
+            response=response_text,
             sources=sources,
         )
 
@@ -546,7 +687,9 @@ class RulesRAGSubgraph:
 
     # --------------------------------------------------------------- routing
     @staticmethod
-    def _route_after_domain(state: RulesRAGState) -> Literal["accept", "cutoff"]:
+    def _route_after_domain(state: RulesRAGState) -> Literal["accept", "cutoff", "catalog"]:
+        if state.get("catalog_short_circuit"):
+            return "catalog"
         domain = state.get("domain")
         return "accept" if domain is not None and domain.accepted else "cutoff"
 
@@ -776,6 +919,15 @@ class RulesRAGSubgraph:
             qdrant_chunks_used=int(result.get("qdrant_chunks_used", 0)),
             csv_rows_used=int(result.get("csv_rows_used", 0)),
             csv_planner_status=result.get("csv_planner_status"),
+            evidence_budget_chunks=(
+                summarize_evidence_budget(
+                    bundle.items,
+                    self.context_max_chars,
+                    query=str(result.get("query", "")),
+                )
+                if bundle is not None and bundle.items
+                else []
+            ),
             attempts=validated.get("attempts", 0),
             supported=getattr(result.get("fidelity"), "supported", None),
             unsupported_count=len(result.get("unsupported_claims", [])),
@@ -821,10 +973,21 @@ def _sanitize_unsupported_claims_preview(
 def build_rules_rag_subgraph(
     llm_client: Any,
     retriever: Any,
+    *,
+    rules_search_tool: Any | None = None,
+    catalog_info_tool: Any | None = None,
+    math_tool: Any | None = None,
     **kwargs: Any,
 ) -> RulesRAGSubgraph:
     """Factory used by the top-level router and by tests."""
-    return RulesRAGSubgraph(llm_client=llm_client, retriever=retriever, **kwargs)
+    return RulesRAGSubgraph(
+        llm_client=llm_client,
+        retriever=retriever,
+        rules_search_tool=rules_search_tool,
+        catalog_info_tool=catalog_info_tool,
+        math_tool=math_tool,
+        **kwargs,
+    )
 
 
 __all__ = ["RulesRAGSubgraph", "build_rules_rag_subgraph"]

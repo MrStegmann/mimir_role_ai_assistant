@@ -502,3 +502,106 @@ async def test_tc_d01_surfaces_vulnerability_rule_with_tipos_1_a_4_above_example
     )
     assert "vuln-runica" in [item.chunk_id for item in bundle.items]
 
+
+async def test_tc_c01_boosts_action_limit_rule_on_spell_audit_query() -> None:
+    """TC-C01 boost surfaces 'Límite de Acciones según Carga de Dados' on IPB/M=4 audit queries."""
+    query = "Calcula el IPB y audita un hechizo de 1 acción con M=4 y sin compensación."
+    examples = [
+        make_result(
+            f"ipb-ejemplo-{i}",
+            0.62 - i * 0.02,
+            fuente=f"gu_a_de_creaci_n_y_balance_de_hechizos_v1_0.md :: Ejemplo {i}",
+            text="Cálculo de IPB = M + AC + N.",
+        )
+        for i in range(6)
+    ]
+    action_limit = make_result(
+        "limite-acciones",
+        0.54,
+        fuente="gu_a_de_creaci_n_y_balance_de_hechizos_v1_0.md :: Reglas Vinculantes de Calibración",
+        text="Límite de Acciones según Carga de Dados: M = 3 máximo en 1 acción; M = 4 o M = 5 requiere 2 o 3 acciones.",
+    )
+    bundle, _ = await retrieve_and_merge(
+        _StaticRetriever([*examples, action_limit]),
+        [query],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    assert "limite-acciones" in [item.chunk_id for item in bundle.items]
+
+
+async def test_tc_f01_boosts_42_talentos_chunk_over_rasgos_csv() -> None:
+    """TC-F01 boost ranks the 42 talentos summary chunk ahead of rasgos CSV rows and FUE Part 2/3."""
+    query = "¿Cuántos talentos tiene el sistema?"
+    items = [
+        make_result(
+            "mongodb_csv_rasgos_neg",
+            0.56,
+            fuente="rasgos_negativos.csv :: Fila 1",
+            text="Rasgo negativo de ejemplo.",
+        ),
+        make_result(
+            "fue-parte-2",
+            0.55,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: FUE (Parte 2/3)",
+            text="Atletismo y Brutalidad.",
+        ),
+        make_result(
+            "resumen-42-talentos",
+            0.49,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: 1. Arquitectura General",
+            text="Resumen total de talentos (42 en total): FUE (6), DES (7), CON (6), INT (6), VOL (6), SAB (4), CAR (7).",
+        ),
+    ]
+    bundle, _ = await retrieve_and_merge(
+        _StaticRetriever(items),
+        [query],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["resumen-42-talentos"]
+
+
+async def test_tc_f01_uses_wider_candidate_pool_and_keeps_42_talentos_in_top_6() -> None:
+    """TC-F01 fetches candidate_k >= 25 and keeps the 42 talentos chunk in top-6 even when ranked low."""
+
+    class _LimitingRetriever:
+        def __init__(self, items: list[SearchResult]) -> None:
+            self.items = items
+            self.limits: list[int] = []
+
+        def search(self, query, filters=None, limit=None, score_threshold=None):  # type: ignore[no-untyped-def]
+            assert limit is not None
+            self.limits.append(int(limit))
+            return list(self.items[: int(limit)])
+
+    candidates = [
+        make_result(
+            f"noise-{i}",
+            0.65 - i * 0.005,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: FUE (Parte 2/3)",
+            text=f"Detalle de talento {i}.",
+        )
+        for i in range(18)
+    ]
+    candidates.append(
+        make_result(
+            "resumen-42-talentos-rank-19",
+            0.50,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: 1. Arquitectura General",
+            text="Resumen total de talentos (42 en total): FUE (6), DES (7), CON (6), INT (6), VOL (6), SAB (4), CAR (7).",
+        )
+    )
+    retriever = _LimitingRetriever(candidates)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["¿Cuántos talentos tiene el sistema?", "Resumen total de talentos atributos principales 42"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    assert retriever.limits == [25, 25]
+    assert "resumen-42-talentos-rank-19" in [item.chunk_id for item in bundle.items]
+

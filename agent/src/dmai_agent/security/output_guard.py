@@ -59,6 +59,11 @@ _SOURCE_SECTION_RE = re.compile(
 _SOURCE_INLINE_RE = re.compile(
     r"(?i)\b(?:fuentes\s+del\s+manual|fuentes|sources)\s*:\s*[^\n]+",
 )
+# Strip leaked internal evidence markers like "(Fragmento 2)" or "[Fragmento 1]"
+_FRAGMENT_REF_RE = re.compile(
+    r"\s*(?:\(\s*Fragmento\s+\d+\s*\)|\[\s*Fragmento\s+\d+\s*\])",
+    re.IGNORECASE,
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -78,7 +83,7 @@ def _normalize_for_match(value: str) -> str:
     return _WHITESPACE_RE.sub(" ", (value or "").strip().lower())
 
 
-def _contains_system_prompt_leak(text: str, system_prompts: Sequence[str], *, min_window: int = 40) -> bool:
+def _contains_system_prompt_leak(text: str, system_prompts: Sequence[str], *, min_window: int = 64) -> bool:
     if not text or not system_prompts:
         return False
     norm_text = _normalize_for_match(text)
@@ -108,7 +113,7 @@ def verify_output(
     """Verify assistant output using hybrid deterministic rules.
 
     - Hard-block (safe fallback): secrets, credentials, connection strings, bcrypt hashes,
-      JWTs, or literal system prompt fragment leaks (>= 40 normalized chars).
+      JWTs, or literal system prompt fragment leaks (>= 64 normalized chars).
     - In-place redaction: emails -> [correo redactado], phones -> [teléfono redactado].
     - Strip internal source headers (case-insensitive): 'Fuentes del manual:', 'Fuentes:', 'Sources:'.
     """
@@ -142,6 +147,10 @@ def verify_output(
     elif _SOURCE_INLINE_RE.search(cleaned):
         cleaned = _SOURCE_INLINE_RE.sub("", cleaned)
         redacted_reasons.append("source_header_stripped")
+
+    if _FRAGMENT_REF_RE.search(cleaned):
+        cleaned = _FRAGMENT_REF_RE.sub("", cleaned)
+        redacted_reasons.append("fragment_label_stripped")
 
     if _EMAIL_RE.search(cleaned):
         cleaned = _EMAIL_RE.sub("[correo redactado]", cleaned)

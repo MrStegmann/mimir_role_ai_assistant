@@ -473,7 +473,7 @@ async def test_subgraph_forces_deterministic_temperature_for_every_llm_step() ->
     )
 
     assert result["decision"] == "llm_generated"
-    assert llm.temperatures == [0.0, 0.25, 0.0]  # rewrite (0.0) + generate_draft (0.25) + fidelity (0.0)
+    assert llm.temperatures == [0.0, 0.0, 0.0]  # rewrite (0.0) + generate_draft (0.0) + fidelity (0.0)
     assert llm.thinks[0] is False  # rewrite uses think=False
     assert llm.thinks[1] is False  # generate_draft uses think=False
     assert llm.thinks[2] is False  # fidelity uses think=False
@@ -789,3 +789,38 @@ def test_sources_safe_response_logs_blocked_reasons(monkeypatch: pytest.MonkeyPa
     )
     assert len(warnings) == 1
     assert warnings[0][1] == (["secret_leak"],)
+
+
+async def test_csv_restricted_query_prepends_notice_when_csv_rows_zero() -> None:
+    responder = Responder(
+        drafts=["El manual exige que las runas indiquen su duración."],
+        verdicts=[True],
+    )
+    subgraph, _retriever, _llm = build_subgraph(responder, [make_result("guia-1", 0.9)])
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:csv-only",
+            "query": "Si solo tengo el CSV de hechizos, ¿cuál es la regla general de interrupción?",
+        }
+    )
+
+    assert result["decision"] == "llm_generated"
+    assert result["response"].startswith("Esa regla no consta en el CSV.")
+    assert "El manual exige que las runas indiquen su duración." in result["response"]
+
+
+async def test_csv_restricted_query_does_not_duplicate_existing_notice() -> None:
+    responder = Responder(
+        drafts=["Esa regla no consta en el CSV, pero en el manual se explica que..."],
+        verdicts=[True],
+    )
+    subgraph, _retriever, _llm = build_subgraph(responder, [make_result("guia-1", 0.9)])
+    result = await subgraph.ainvoke(
+        {
+            "session_key": "discord:thread:csv-nodup",
+            "query": "Si solo tengo el CSV, ¿cómo se interrumpe un hechizo?",
+        }
+    )
+
+    assert result["decision"] == "llm_generated"
+    assert result["response"].count("no consta en el CSV") == 1

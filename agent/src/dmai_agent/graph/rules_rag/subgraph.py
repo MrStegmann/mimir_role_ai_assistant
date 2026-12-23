@@ -31,6 +31,7 @@ from dmai_agent.graph.rules_rag.prompts import (
     PROMPT_VERSION,
     QUERY_CONSTRUCTION_SYSTEM_PROMPT,
     STRICT_REGENERATION_SYSTEM_PROMPT,
+    summarize_evidence_budget,
 )
 from dmai_agent.security.output_guard import verify_output
 from dmai_agent.graph.rules_rag.query_rewriting import construct_autonomous_queries
@@ -64,6 +65,35 @@ _CATALOG_QUERY_RE = re.compile(
     r".*\b(documentos|manuales|archivos|fuentes|catalogos|catálogos)\b",
     re.IGNORECASE,
 )
+
+_CSV_ONLY_QUERY_RE = re.compile(
+    r"\bsolo\s+(?:tengo|tenemos|cuento\s+con|hay|disponible|tienes)\s+(?:un|el|la|este|ese)?\s*csv\b"
+    r"|\búnicamente\s+(?:en\s+)?(?:el|un)\s*csv\b"
+    r"|\bunicamente\s+(?:en\s+)?(?:el|un)\s*csv\b",
+    re.IGNORECASE,
+)
+
+_CSV_MISSING_NOTICE_RE = re.compile(
+    r"\b(?:no\s+(?:consta|figura|aparece|está|esta)\s+en\s+(?:el|ese|dicho)\s+csv"
+    r"|csv\s+no\s+(?:contiene|incluye|tiene|recoge)\b)",
+    re.IGNORECASE,
+)
+
+_CSV_MISSING_NOTICE = "Esa regla no consta en el CSV."
+
+
+def _apply_csv_restriction_notice(query: str, response_text: str, csv_rows_used: int) -> str:
+    """Deterministically prepend the missing-in-CSV notice for CSV-restricted queries."""
+    if csv_rows_used != 0:
+        return response_text
+    if not _CSV_ONLY_QUERY_RE.search(query or ""):
+        return response_text
+    cleaned = (response_text or "").strip()
+    if _CSV_MISSING_NOTICE_RE.search(cleaned):
+        return cleaned
+    if not cleaned:
+        return _CSV_MISSING_NOTICE
+    return f"{_CSV_MISSING_NOTICE}\n\n{cleaned}"
 
 _MATH_SYSTEM_PROMPT_SUFFIX = (
     "\n\nTienes disponible la herramienta `math_eval` para cálculos aritméticos, "
@@ -629,6 +659,11 @@ class RulesRAGSubgraph:
             state.get("draft", ""),
             session_key=state.get("session_key"),
         )
+        response_text = _apply_csv_restriction_notice(
+            str(state.get("query", "")),
+            response_text,
+            int(state.get("csv_rows_used", 0) or 0),
+        )
         if state.get("broadened_fallback"):
             note = (
                 "\n\n*Nota: No hubo coincidencias exactas con el filtro inferido; "
@@ -884,6 +919,15 @@ class RulesRAGSubgraph:
             qdrant_chunks_used=int(result.get("qdrant_chunks_used", 0)),
             csv_rows_used=int(result.get("csv_rows_used", 0)),
             csv_planner_status=result.get("csv_planner_status"),
+            evidence_budget_chunks=(
+                summarize_evidence_budget(
+                    bundle.items,
+                    self.context_max_chars,
+                    query=str(result.get("query", "")),
+                )
+                if bundle is not None and bundle.items
+                else []
+            ),
             attempts=validated.get("attempts", 0),
             supported=getattr(result.get("fidelity"), "supported", None),
             unsupported_count=len(result.get("unsupported_claims", [])),

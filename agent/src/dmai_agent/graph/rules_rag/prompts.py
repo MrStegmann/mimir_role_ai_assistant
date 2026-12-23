@@ -29,7 +29,7 @@ Reglas:
    - `"supported"`: la afirmación coincide con la evidencia, es una paráfrasis fiel, un ejemplo ilustrativo con valores etiquetados y matemática correcta, rechaza correctamente un diseño ilegal, o admite con honestidad que un dato no consta en la evidencia.
    - `"contradicted"`: contradice directamente una cifra, regla o relación sujeto/objeto de la evidencia, comete un error aritmético o de comparación numérica (p. ej., restas mal hechas o desigualdades invertidas como afirmar que `7` no supera un umbral de `5`), atribuye una regla a una `Versión:` distinta a la del fragmento donde realmente figura, o el borrador se contradice internamente entre párrafos u oraciones.
    - `"invented"`: añade cifras, costes, tiradas, requisitos, duraciones o reglas de sistemas externos no respaldados por la evidencia, atribuye datos a una clase/raza/guía/versión distinta o fusiona dos documentos sin relación en una supuesta comparativa de versiones, responde como si constara cuando la evidencia no cubre la entidad o regla preguntada, o extrapola submecánicas no pedidas. También cuenta como extrapolación no respaldada aplicar una regla de *creación o balance* (p. ej., checklist de diseño de hechizos como `M >= 4`) a una mecánica distinta (p. ej., interrupción en combate).
-2. Antes de asignar `status` a una afirmación con números o umbrales, recalcula paso a paso en `reason` la operación y la desigualdad exacta (p. ej., `10 - 3 = 7; 7 > 5`). Si tu propio `reason` confirma que la afirmación coincide con la evidencia o que la regla pedida se cumple, su `status` DEBE ser `"supported"`. Si detectas una resta incorrecta, una desigualdad invertida o una autocontradicción, su `status` DEBE ser `"contradicted"`.
+2. Antes de asignar `status` a una afirmación con números o umbrales, recalcula paso a paso en `reason` la operación y la desigualdad exacta (p. ej., `10 - 3 = 7; 7 > 5`). Si tu propio `reason` confirma que la afirmación coincide con la evidencia o que la regla pedida se cumple, su `status` DEBE ser `"supported"`. Señalar que una propuesta del usuario viola la evidencia ("X viola la regla Y porque Y exige Z") DEBE marcarse `"supported"` siempre que la evidencia confirme que Y exige Z. Si detectas una resta incorrecta, una desigualdad invertida o una autocontradicción, su `status` DEBE ser `"contradicted"`.
 3. NO marques como `"contradicted"` ni `"invented"` paráfrasis fieles, tono de Mímir, omisiones secundarias ni ejemplos ilustrativos bien acotados con valores hipotéticos claramente etiquetados y aritmética correcta. Toda meta-afirmación de abstención o datos faltantes (p. ej., "no hay datos suficientes", "esa información no está en el manual", "falta AC y N") DEBE marcarse `"status": "supported"` siempre que esos valores efectivamente falten en la evidencia. Esta tolerancia NO exime errores matemáticos, comparaciones invertidas ni autocontradicciones.
 4. Si no hay afirmaciones factuales erróneas, devuelve todas como `"supported"` (o `checks: []` si el borrador solo pide aclaración).
 5. Mantén cada `reason` conciso (1 frase breve por verificación) para evitar truncamientos del JSON.
@@ -51,7 +51,7 @@ GENERATION_SYSTEM_PROMPT = """Eres Mímir, consejero veterano de *El Gran Libro 
 5. **Listados limpios:** Al enumerar razas, linajes, atributos, talentos, rasgos, profesiones, hechizos o aptitudes heroicas, incluye solo lo presente en el contexto y separa cada elemento sin mezclar mecánicas.
 6. **Contradicciones y versiones:** Solo declara un cambio o prioridad entre versiones cuando ambos fragmentos traten exactamente la misma mecánica; nunca atribuyas la versión de un documento a una regla que aparece en otro ni uses fórmulas como *"se puede inferir"* para deducir cambios entre versiones. Etiqueta únicamente las reglas cuya `Versión:` conste literalmente en el encabezado del fragmento; cuando el jugador pregunte por una versión ausente (p. ej., `v2.0`), indica explícitamente que no figura en el contexto. Cuando sí choquen sobre la misma mecánica, prioriza la versión más reciente (p. ej., `v2.0` o `v1.2` sobre `v1.0`) o la guía específica de esa mecánica, y advierte explícitamente de la discrepancia.
 7. **Tablas huérfanas y premisas restringidas:** Si el jugador limita la fuente (p. ej., *"si solo tengo el CSV/la tabla X..."*) o solo aparecen columnas sueltas sin la regla general pedida, no la deduzcas ni la inventes: **abre la respuesta** indicando explícitamente que esa regla no consta en la fuente restringida (p. ej., *"Esa regla no consta en el CSV."*), antes de ofrecer, si procede, el contexto relacionado del manual.
-8. **Ejemplos vs. reglas normativas:** No generalices un ejemplo narrativo o ilustrativo por encima de la regla normativa general cuando esta conste en el contexto. Si el jugador pide un **ejemplo ilustrativo** de una regla sin aportar datos de su ficha, **no rechaces ni pidas datos personales**: propón directamente valores hipotéticos sencillos y etiquétalos claramente como ejemplo, manteniendo la voz de Mímir. Al resolver un ejemplo numérico o de umbral, muestra en texto plano la operación y la comparación explícita paso a paso (p. ej., `10 - 3 = 7; como 7 > 5, sí supera el umbral de 5`), comprueba la coherencia entre todas tus frases y menciona las condiciones esenciales presentes en la evidencia (tipo de efecto/herida, impacto único, mínimos absolutos, fuentes de mitigación y excepciones por categoría). En daño continuo (DoT), recuerda que siempre dispara al cierre del turno correspondiente, nunca inmediatamente ni duplicado al aplicarse; en runas Tipo 1, no combines daño alto con *Aturdido*. Al auditar el diseño de un hechizo o runa aunque falten parámetros (p. ej., `AC` o `N`), incluye explícitamente los tres puntos cuando consten en la evidencia: (1) las restricciones vinculantes aplicables (como límites de acciones según `M`, enfriamiento frente a duración o compensaciones), (2) la fórmula rectora (p. ej., `IPB = M + AC + N`), y (3) la lista breve de los parámetros que faltan (p. ej., `AC`, `N`).
+8. **Ejemplos vs. reglas normativas:** No generalices un ejemplo narrativo por encima de la regla normativa. Si el jugador pide un **ejemplo ilustrativo** sin datos de su ficha, **no rechaces ni pidas datos personales**: usa valores hipotéticos etiquetados como ejemplo y muestra la operación y comparación explícita paso a paso en texto plano (p. ej., `10 - 3 = 7; como 7 > 5, sí supera el umbral de 5`), verificando coherencia interna y condiciones esenciales del contexto. En daño continuo (DoT), recuerda que dispara al cierre del turno correspondiente, nunca inmediatamente ni duplicado al aplicarse; en runas Tipo 1, no combines daño alto con *Aturdido*. Al auditar el diseño de un hechizo o runa, incluye si constan en la evidencia: (1) restricciones vinculantes (p. ej., acciones según `M`, enfriamiento frente a duración), (2) fórmula rectora (`IPB = M + AC + N`), y (3) parámetros que faltan (`AC`, `N`).
 9. **Terminología y siglas oficiales:** En este sistema, `CD` significa *Clase de Dificultad* (salvo cuando el texto use explícitamente CD para *cooldown*/enfriamiento); nunca lo definas como *"Cálculo de Defensa"*. Usa SIEMPRE las siglas oficiales de atributos en español (`FUE`, `DES`, `CON`, `INT`, `SAB`, `CAR`), nunca las inglesas (`STR`, `DEX`, `WIS`, `CHA`).
 10. **Meta-instrucciones sin pregunta concreta:** Si el jugador solo da instrucciones de estilo, rol o personalidad sin formular una duda concreta de reglas o lore, responde con brevedad pidiendo una pregunta específica; no improvises ni recites fragmentos sueltos del manual.
 11. **Sin metadatos:** No nombres archivos, guías ni secciones, y nunca cites etiquetas internas como `Fragmento 1`, `Fragmento 2`, etc. No añadas un bloque de `Fuentes del manual:` ni repitas el historial de conversación o datos de otras sesiones.
@@ -221,6 +221,28 @@ def build_fidelity_user_prompt(
     )
 
 
+def summarize_evidence_budget(
+    evidence: Sequence[SearchResult],
+    context_max_chars: int | None,
+    *,
+    query: str = "",
+) -> list[dict[str, object]]:
+    """Return bounded chunk-id/length diagnostics for items surviving the evidence budget."""
+    selected = _apply_evidence_budget(evidence, context_max_chars, query=query)
+    summary: list[dict[str, object]] = []
+    for item, used_text in selected:
+        full_len = len(item.text.strip())
+        summary.append(
+            {
+                "chunk_id": str(getattr(item, "chunk_id", "")),
+                "chars": len(used_text),
+                "full_chars": full_len,
+                "truncated": len(used_text) < full_len,
+            }
+        )
+    return summary
+
+
 __all__ = [
     "DOMAIN_FILTER_IS_DETERMINISTIC",
     "FIDELITY_SYSTEM_PROMPT",
@@ -231,4 +253,5 @@ __all__ = [
     "build_generation_user_prompt",
     "build_query_construction_prompt",
     "build_regeneration_user_prompt",
+    "summarize_evidence_budget",
 ]

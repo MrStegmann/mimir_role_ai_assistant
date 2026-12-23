@@ -733,6 +733,171 @@ class CsvCatalogStore:
             logger.warning(f"Error de MongoDB al consultar colección CSV '{resolved_name}': {exc}")
             return meta, []
 
+    async def aggregate_collection(
+        self,
+        collection_name: str,
+        *,
+        group_by_column: str | None = None,
+        filters: dict[str, str] | None = None,
+        include_distinct: bool = False,
+        include_draft: bool = False,
+    ) -> dict[str, Any]:
+        """Compute exact total count, optional grouped breakdown, and distinct values.
+
+        Supports both Motor MongoDB aggregation pipelines ($match + $group + $sort) and
+        equivalent Python aggregation for lightweight Fake* test doubles.
+        """
+        meta = await self.resolve_collection_metadata(collection_name)
+        if meta is None:
+            return {
+                "meta": None,
+                "collection": collection_name,
+                "total_count": 0,
+                "group_by_column": None,
+                "filters": {},
+                "breakdown": {},
+                "distinct_values": None,
+                "rejected_columns": [],
+            }
+
+        resolved_name = str(meta["collection_name"])
+        columns: list[str] = list(meta.get("columns") or [])
+        col_lookup = {_strip_accents(c.lower()): c for c in columns}
+
+        rejected_columns: list[str] = []
+        allowed_filters: dict[str, str] = {}
+        if filters:
+            allowed_filters, filter_rejected = self.validate_filter_columns(columns, filters)
+            rejected_columns.extend(filter_rejected)
+
+        canonical_group_col: str | None = None
+        if group_by_column is not None and str(group_by_column).strip():
+            raw_group = str(group_by_column).strip()
+            if raw_group.startswith("_") or raw_group.startswith("$"):
+                rejected_columns.append(raw_group)
+            else:
+                matched_col = col_lookup.get(_strip_accents(raw_group.lower()))
+                if matched_col is None:
+                    rejected_columns.append(raw_group)
+                else:
+                    canonical_group_col = matched_col
+
+        if rejected_columns:
+            return {
+                "meta": meta,
+                "collection": resolved_name,
+                "total_count": 0,
+                "group_by_column": canonical_group_col,
+                "filters": allowed_filters,
+                "breakdown": {},
+                "distinct_values": None,
+                "rejected_columns": rejected_columns,
+            }
+
+        col = self._db[resolved_name]
+        mongo_filter = self._build_mongo_filter(
+            columns=columns,
+            search_text=None,
+            filters=allowed_filters or None,
+            include_draft=include_draft,
+        )
+
+        use_mongo_pipeline = self._collection_supports_regex(col) and hasattr(col, "aggregate")
+        total_count = 0
+        breakdown: dict[str, int] = {}
+        distinct_values: list[str] | None = None
+
+        if use_mongo_pipeline:
+            if canonical_group_col is None:
+                pipeline: list[dict[str, Any]] = []
+                if mongo_filter:
+                    pipeline.append({"$match": mongo_filter})
+                pipeline.append({"$count": "total"})
+                cursor = col.aggregate(pipeline)
+                docs = await cursor.to_list(length=1)
+                total_count = int(docs[0]["total"]) if docs else 0
+            else:
+                pipeline = []
+                if mongo_filter:
+                    pipeline.append({"$match": mongo_filter})
+                pipeline.extend(
+                    [
+                        {
+                            "$group": {
+                                "_id": f"${canonical_group_col}",
+                                "count": {"$sum": 1},
+                            }
+                        },
+                        {"$sort": {"count": -1, "_id": 1}},
+                    ]
+                )
+                cursor = col.aggregate(pipeline)
+                docs = await cursor.to_list(length=5000)
+                counts_list: list[tuple[str, int]] = []
+                for doc in docs:
+                    raw_key = doc.get("_id")
+                    label = (
+                        str(raw_key).strip()
+                        if raw_key is not None and str(raw_key).strip()
+                        else "(sin especificar)"
+                    )
+                    cnt = int(doc.get("count") or 0)
+                    counts_list.append((label, cnt))
+                    total_count += cnt
+                counts_list.sort(key=lambda pair: (-pair[1], _strip_accents(pair[0].lower())))
+                breakdown = {label: cnt for label, cnt in counts_list}
+                if include_distinct:
+                    distinct_values = sorted(
+                        {
+                            label
+                            for label in breakdown
+                            if label and label != "(sin especificar)"
+                        },
+                        key=lambda s: _strip_accents(s.lower()),
+                    )
+        else:
+            cursor = col.find({})
+            all_docs = await cursor.to_list(length=50000)
+            matched = self._filter_rows_in_python(
+                all_docs,
+                columns=columns,
+                search_text=None,
+                filters=allowed_filters or None,
+                include_draft=include_draft,
+            )
+            total_count = len(matched)
+            if canonical_group_col is not None:
+                counts: dict[str, int] = {}
+                distinct_map: dict[str, str] = {}
+                for row in matched:
+                    raw_val = row.get(canonical_group_col)
+                    cleaned = str(raw_val).strip() if raw_val is not None else ""
+                    label = cleaned if cleaned else "(sin especificar)"
+                    counts[label] = counts.get(label, 0) + 1
+                    if include_distinct and cleaned:
+                        distinct_map.setdefault(_strip_accents(cleaned.lower()), cleaned)
+                ordered_items = sorted(
+                    counts.items(),
+                    key=lambda pair: (-pair[1], _strip_accents(pair[0].lower())),
+                )
+                breakdown = {k: v for k, v in ordered_items}
+                if include_distinct:
+                    distinct_values = sorted(
+                        distinct_map.values(),
+                        key=lambda s: _strip_accents(s.lower()),
+                    )
+
+        return {
+            "meta": meta,
+            "collection": resolved_name,
+            "total_count": total_count,
+            "group_by_column": canonical_group_col,
+            "filters": allowed_filters,
+            "breakdown": breakdown,
+            "distinct_values": distinct_values,
+            "rejected_columns": [],
+        }
+
     async def search_all_collections(
         self,
         *,

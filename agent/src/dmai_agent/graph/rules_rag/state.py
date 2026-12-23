@@ -40,6 +40,8 @@ class RulesRAGState(TypedDict, total=False):
     qdrant_chunks_used: int
     csv_rows_used: int
     csv_planner_status: str | None
+    broadened_fallback: bool
+    catalog_short_circuit: bool
     error_code: str | None
 
 

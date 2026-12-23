@@ -97,6 +97,7 @@ class AgentWorkflow:
         inference_gate: InferenceGate | None = None,
         rules_rag_subgraph: Any | None = None,
         csv_tool: Any | None = None,
+        catalog_info_tool: Any | None = None,
     ) -> None:
         self.retriever = retriever
         self.llm_client = llm_client
@@ -113,6 +114,7 @@ class AgentWorkflow:
         self.inference_gate = inference_gate or InferenceGate()
         self.rules_rag_subgraph = rules_rag_subgraph
         self.csv_tool = csv_tool
+        self.catalog_info_tool = catalog_info_tool
         self._graph = self._build_graph()
 
     def _resolve_generation_budget_seconds(self) -> float:
@@ -1631,6 +1633,44 @@ class AgentWorkflow:
         current_sheet = state.get("character_sheet")
         pending_reset = bool(state.get("pending_reset_confirmation", False))
         document_catalog = list(state.get("document_catalog") or [])
+
+        # Detect deterministic public source-catalog queries before disambiguation/rewriting.
+        if (
+            intent == "rules_query"
+            and self.catalog_info_tool is not None
+            and self._is_document_catalog_query(state["query"])
+        ):
+            _, catalog_md = await self.catalog_info_tool.render_markdown()
+            guard_result = verify_output(catalog_md)
+            safe_text = guard_result.final_text.strip()
+            self._log_turn(
+                session_key=session_key,
+                start_perf=start_perf,
+                evaluated_scores=[],
+                decision="llm_generated",
+                intent=intent,
+                sources=[],
+                llm_invoked=False,
+                persistence_available=persistence_available,
+            )
+            return {
+                "session_key": session_key,
+                "intent": intent,
+                "decision": "llm_generated",
+                "allow_llm": False,
+                "cutoff_message": safe_text,
+                "system_prompt": None,
+                "user_prompt": None,
+                "rewritten_query": None,
+                "sources": [],
+                "max_score": None,
+                "llm_invoked": False,
+                "persistence_available": persistence_available,
+                "character_sheet": current_sheet,
+                "next_suggested_step": (
+                    compute_next_suggested_step(current_sheet) if current_sheet is not None else None
+                ),
+            }
 
         # Detect cross-source ambiguity (rules vs. spells/abilities) before rewriting/generating.
         if intent == "rules_query":

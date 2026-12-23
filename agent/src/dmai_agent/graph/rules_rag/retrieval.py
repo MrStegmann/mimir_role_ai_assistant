@@ -10,7 +10,7 @@ from typing import Any, Sequence
 
 from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.schemas import EvidenceBundle
-from dmai_agent.rag.schemas import SearchResult
+from dmai_agent.rag.schemas import SearchFilter, SearchResult
 
 _STOPWORDS = frozenset(
     {
@@ -184,13 +184,14 @@ async def _search_one(
     limit: int,
     threshold: float,
     timeout_seconds: float,
+    filters: SearchFilter | None = None,
 ) -> list[SearchResult]:
     try:
         results = await asyncio.wait_for(
             asyncio.to_thread(
                 retriever.search,
                 query=query,
-                filters=None,
+                filters=filters,
                 limit=limit,
                 score_threshold=threshold,
             ),
@@ -223,8 +224,16 @@ async def retrieve_and_merge(
     per_query_k: int = 5,
     total_k: int = 6,
     timeout_seconds: float = 15.0,
+    filters: SearchFilter | None = None,
+    filter_source: str = "explicit",
+    broadened_out: list[bool] | None = None,
 ) -> tuple[EvidenceBundle, list[list[SearchResult]]]:
-    """Retrieve per query (k≤5), merge, dedup by chunk_id (best score) and cap total to 6."""
+    """Retrieve per query (k≤5), merge, dedup by chunk_id (best score) and cap total to 6.
+
+    When `filters` is provided and `filter_source == "inferred"`, retries ONCE without filters
+    if 0 valid results are returned across all queries (setting `broadened_out[0] = True` if given).
+    Explicit filters are never relaxed.
+    """
     queries_used = [q for q in (queries or []) if isinstance(q, str) and q.strip()][:2]
     if not queries_used:
         raise RulesRAGUnavailableError("retrieval_error", "No hay consultas autónomas.")
@@ -238,8 +247,28 @@ async def retrieve_and_merge(
             limit=candidate_k,
             threshold=threshold,
             timeout_seconds=timeout_seconds,
+            filters=filters,
         )
         per_query.append([item for item in raw_results if _valid_result(item, threshold)])
+
+    has_any_valid = any(per_query)
+    if not has_any_valid and filters is not None and filter_source == "inferred":
+        per_query = []
+        for query in queries_used:
+            raw_results = await _search_one(
+                retriever,
+                query,
+                limit=candidate_k,
+                threshold=threshold,
+                timeout_seconds=timeout_seconds,
+                filters=None,
+            )
+            per_query.append([item for item in raw_results if _valid_result(item, threshold)])
+        if broadened_out is not None:
+            if broadened_out:
+                broadened_out[0] = True
+            else:
+                broadened_out.append(True)
 
     merged: dict[str, SearchResult] = {}
     dedup_removed = 0

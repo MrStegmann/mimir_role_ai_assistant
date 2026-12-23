@@ -54,7 +54,10 @@ from dmai_agent.rag.embeddings import BgeM3EmbeddingProvider
 from dmai_agent.rag.qdrant_store import QdrantCorpusStore, build_qdrant_client
 from dmai_agent.rag.retriever import HybridRetriever
 from dmai_agent.rag.sync_service import CorpusSyncService
+from dmai_agent.tools.catalog_info_tool import CatalogInfoTool
 from dmai_agent.tools.csv_mongo_tool import MongoCsvTool
+from dmai_agent.tools.math_tool import MathTool
+from dmai_agent.tools.rules_search_tool import RulesSearchTool
 
 
 @dataclass
@@ -75,6 +78,9 @@ class AgentRuntime:
     corpus_sync: CorpusSyncService | None = None
     csv_store: CsvCatalogStore | None = None
     csv_tool: MongoCsvTool | None = None
+    rules_search_tool: Any | None = None
+    catalog_info_tool: Any | None = None
+    math_tool: Any | None = None
     inference_gate: InferenceGate | None = None
     write_serializer: WriteSerializer | None = None
 
@@ -139,9 +145,28 @@ class AgentRuntime:
             self.csv_tool = MongoCsvTool(store=self.csv_store)
         if getattr(self.workflow, "csv_tool", None) is None:
             self.workflow.csv_tool = self.csv_tool
+        if self.rules_search_tool is None:
+            self.rules_search_tool = RulesSearchTool(
+                retriever=self.retriever,
+                timeout_seconds=self.settings.rules_rag_retrieval_timeout_seconds,
+                score_threshold=self.settings.effective_rules_rag_score_threshold,
+            )
+        if self.catalog_info_tool is None and self.corpus_sync is not None:
+            self.catalog_info_tool = CatalogInfoTool(registry=self.corpus_sync.registry)
+        if self.math_tool is None:
+            self.math_tool = MathTool()
+        if getattr(self.workflow, "catalog_info_tool", None) is None:
+            self.workflow.catalog_info_tool = self.catalog_info_tool
         subgraph = getattr(self.workflow, "rules_rag_subgraph", None)
-        if subgraph is not None and getattr(subgraph, "csv_tool", None) is None:
-            subgraph.csv_tool = self.csv_tool
+        if subgraph is not None:
+            if getattr(subgraph, "csv_tool", None) is None:
+                subgraph.csv_tool = self.csv_tool
+            if getattr(subgraph, "rules_search_tool", None) is None:
+                subgraph.rules_search_tool = self.rules_search_tool
+            if getattr(subgraph, "catalog_info_tool", None) is None:
+                subgraph.catalog_info_tool = self.catalog_info_tool
+            if getattr(subgraph, "math_tool", None) is None:
+                subgraph.math_tool = self.math_tool
 
     async def aclose(self) -> None:
         """Cleanly release async/sync resources."""
@@ -213,6 +238,19 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         write_serializer=write_serializer,
     )
     csv_tool = MongoCsvTool(store=csv_store)
+    rules_search_tool = RulesSearchTool(
+        retriever=retriever,
+        timeout_seconds=settings.rules_rag_retrieval_timeout_seconds,
+        score_threshold=settings.effective_rules_rag_score_threshold,
+    )
+    math_tool = MathTool()
+    registry = DocumentRegistry(
+        uri=settings.mongo_uri,
+        db_name=settings.mongodb_db,
+        client=persistence._client,
+        write_serializer=write_serializer,
+    )
+    catalog_info_tool = CatalogInfoTool(registry=registry)
 
     workflow = AgentWorkflow(
         retriever=retriever,
@@ -226,6 +264,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         context_max_chars=settings.rag_context_max_chars,
         inference_gate=inference_gate,
         csv_tool=csv_tool,
+        catalog_info_tool=catalog_info_tool,
     )
     rules_rag_subgraph = build_rules_rag_subgraph(
         llm_client=llm_client,
@@ -243,6 +282,9 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         retrieval_timeout_seconds=settings.rules_rag_retrieval_timeout_seconds,
         generation_timeout_seconds=settings.llm_generation_timeout_seconds,
         csv_tool=csv_tool,
+        rules_search_tool=rules_search_tool,
+        catalog_info_tool=catalog_info_tool,
+        math_tool=math_tool,
     )
     workflow.rules_rag_subgraph = rules_rag_subgraph
 
@@ -253,12 +295,6 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         write_serializer=write_serializer,
     )
     admin_auth = AdminAuthService(settings=settings)
-    registry = DocumentRegistry(
-        uri=settings.mongo_uri,
-        db_name=settings.mongodb_db,
-        client=persistence._client,
-        write_serializer=write_serializer,
-    )
     corpus_sync = CorpusSyncService(
         store=store,
         registry=registry,
@@ -281,6 +317,9 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         corpus_sync=corpus_sync,
         csv_store=csv_store,
         csv_tool=csv_tool,
+        rules_search_tool=rules_search_tool,
+        catalog_info_tool=catalog_info_tool,
+        math_tool=math_tool,
         inference_gate=inference_gate,
         write_serializer=write_serializer,
     )

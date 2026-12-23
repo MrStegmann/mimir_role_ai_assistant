@@ -10,6 +10,7 @@ import uuid
 from typing import Any
 
 from loguru import logger
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from dmai_agent.concurrency.inference_gate import InferenceGate, timed_inference_slot
 from dmai_agent.graph.spell_formatter import (
@@ -38,24 +39,77 @@ from dmai_agent.rag.schemas import SearchResult, build_chunk_id
 CSV_TOOL_PLANNER_SYSTEM_PROMPT = """Eres un asistente encargado de consultar datos exactos de las tablas CSV almacenadas en MongoDB (hechizos en la colección unificada `spells`, runas, habilidades, rasgos positivos/negativos, aptitudes heroicas, etc.).
 
 REGLAS IMPORTANTES:
-1. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos" o "top 5 hechizos de magia vil"), DEBES llamar a `query_csv_collection`.
-2. Todos los hechizos registrados están en la colección unificada `spells` (con columna `escuela` o `Escuela`). Usa EXCLUSIVAMENTE los valores de `escuela`/`Escuela` (o `tipo`/`Tipo`) y nombres de columnas listados en el resumen de colecciones MongoDB que acompaña a la consulta; no inventes escuelas ni omitas el filtro de escuela cuando el jugador pida una escuela concreta.
-3. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de `spells` (o de una escuela concreta):
+1. Si la pregunta pide CONTEOS TOTALES, DISTRIBUCIONES/DESGLOSES por columna (ej. "¿cuántos hechizos hay en total y por escuela?", "¿cuántos rasgos positivos/negativos existen?") o VALORES DISTINTOS de una columna en una colección CSV, DEBES llamar a `count_catalog_stats` (NO a `query_csv_collection`, porque esta tiene límite de filas).
+2. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos" o "top 5 hechizos de magia vil"), DEBES llamar a `query_csv_collection`.
+3. Todos los hechizos registrados están en la colección unificada `spells` (con columna `escuela` o `Escuela`). Usa EXCLUSIVAMENTE los valores de `escuela`/`Escuela` (o `tipo`/`Tipo`) y nombres de columnas listados en el resumen de colecciones MongoDB que acompaña a la consulta; no inventes escuelas ni omitas el filtro de escuela cuando el jugador pida una escuela concreta.
+4. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de `spells` (o de una escuela concreta):
    - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` ni `"magia vil"` en `search_text`).
    - Deja `search_text` vacío/omitido, usa `filters` con el valor EXACTO de escuela del catálogo (ej. `{"escuela": "arcano"}`, `{"escuela": "vil"}`, `{"Escuela": "Magia Arcana"}`) y usa `sort_by` con las columnas reales del catálogo (por ejemplo `"tipo_hechizo,coste_recurso"` o `"Tipo de hechizo,Maná"`) con `sort_order: "desc"` y `limit` acorde a la petición (por defecto 10).
-4. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`). Si una pregunta analítica o comparativa menciona un hechizo concreto por nombre dentro de una escuela (por ejemplo "¿qué distingue a Imposición de Manos en Luz Sagrada?"), busca ese nombre exacto con `search_text` en lugar de volcar 10 filas de toda la escuela.
-5. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre `spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
+5. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`). Si una pregunta analítica o comparativa menciona un hechizo concreto por nombre dentro de una escuela (por ejemplo "¿qué distingue a Imposición de Manos en Luz Sagrada?"), busca ese nombre exacto con `search_text` en lugar de volcar 10 filas de toda la escuela.
+6. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre `spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
 
 CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT = """Eres un selector de herramienta MongoDB para tablas CSV de un manual de rol.
 Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:
 {"tool_calls": [{"name": "query_csv_collection", "arguments": {"collection": "...", "search_text": "...", "filters": {}, "sort_by": "...", "sort_order": "desc", "limit": 10}}]}
+O para conteos exactos / desgloses agrupados / valores distintos:
+{"tool_calls": [{"name": "count_catalog_stats", "arguments": {"collection": "...", "group_by_column": "...", "filters": {}, "include_distinct": false}}]}
 Si la consulta NO requiere consultar ninguna tabla CSV de MongoDB, devuelve exactamente:
 {"tool_calls": []}
 Reglas:
-1. Usa `collection: "spells"` para cualquier consulta sobre hechizos, o el nombre exacto de otra colección disponible, o `"*"` para buscar en todas las colecciones CSV.
-2. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos o magia vil), omite `search_text`, filtra por `{"escuela": "<valor exacto listado>"}` (o `{"Escuela": "..."}` según el resumen) y usa `sort_by` con las columnas reales (ej. `"tipo_hechizo,coste_recurso"`) y `sort_order: "desc"`.
-3. Usa `search_text` solo con el nombre concreto a buscar (sin prefijos como `"Tipo:"`).
-4. No devuelvas texto fuera del JSON."""
+1. Para preguntas de conteo total, desglose por columna o valores únicos ("¿cuántos hechizos hay por escuela?"), usa `count_catalog_stats`.
+2. Usa `collection: "spells"` para cualquier consulta sobre hechizos, o el nombre exacto de otra colección disponible, o `"*"` para buscar en todas las colecciones CSV (solo en `query_csv_collection`).
+3. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos o magia vil), omite `search_text`, filtra por `{"escuela": "<valor exacto listado>"}` (o `{"Escuela": "..."}` según el resumen) y usa `sort_by` con las columnas reales (ej. `"tipo_hechizo,coste_recurso"`) y `sort_order: "desc"`.
+4. Usa `search_text` solo con el nombre concreto a buscar (sin prefijos como `"Tipo:"`).
+5. No devuelvas texto fuera del JSON."""
+
+
+class CatalogStatsRequest(BaseModel):
+    """Strict input schema for count_catalog_stats."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collection: str = Field(..., description="Nombre de colección CSV en MongoDB.")
+    group_by_column: str | None = Field(
+        default=None, description="Columna opcional permitida para agrupar."
+    )
+    filters: dict[str, str] | None = Field(
+        default=None, description="Filtros opcionales por columnas permitidas."
+    )
+    include_distinct: bool = Field(
+        default=False, description="Si es true, incluye valores distintos ordenados."
+    )
+
+    @field_validator("collection", mode="before")
+    @classmethod
+    def _validate_collection(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("collection es obligatorio.")
+        return value.strip()
+
+    @field_validator("group_by_column", mode="before")
+    @classmethod
+    def _clean_group_by(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("group_by_column debe ser una cadena.")
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class CatalogStatsResult(BaseModel):
+    """Structured response schema for count_catalog_stats."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    collection: str
+    total_count: int = Field(default=0, ge=0)
+    group_by_column: str | None = None
+    filters: dict[str, str] = Field(default_factory=dict)
+    breakdown: dict[str, int] = Field(default_factory=dict)
+    distinct_values: list[str] | None = None
+    error: str | None = None
+    message: str | None = None
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
 _RANKING_HINT_RE = re.compile(
@@ -436,6 +490,46 @@ class MongoCsvTool:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "count_catalog_stats",
+                    "description": (
+                        "Calcula conteos exactos totales, desgloses agrupados por una columna "
+                        "permitida y valores distintos sobre la colección completa en MongoDB."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "collection": {
+                                "type": "string",
+                                "description": (
+                                    "Nombre de colección CSV en MongoDB (ej. 'spells', 'rasgos')."
+                                ),
+                            },
+                            "group_by_column": {
+                                "type": "string",
+                                "description": (
+                                    "Columna opcional permitida para agrupar o listar valores distintos."
+                                ),
+                            },
+                            "filters": {
+                                "type": "object",
+                                "additionalProperties": {"type": "string"},
+                                "description": "Filtros opcionales por columnas permitidas.",
+                            },
+                            "include_distinct": {
+                                "type": "boolean",
+                                "description": (
+                                    "Si es true, incluye la lista ordenada y sin duplicados "
+                                    "de valores de group_by_column."
+                                ),
+                            },
+                        },
+                        "required": ["collection"],
+                    },
+                },
+            },
         ]
 
     async def execute(
@@ -486,6 +580,9 @@ class MongoCsvTool:
                 for c in collections
             ]
             return json.dumps({"collections": summary}, ensure_ascii=False), []
+
+        if tool_name == "count_catalog_stats":
+            return await self._execute_count_catalog_stats(args, tool_call_id=resolved_call_id)
 
         if tool_name == "query_csv_collection":
             collection = str(args.get("collection") or "*").strip() or "*"
@@ -741,6 +838,159 @@ class MongoCsvTool:
             [],
         )
 
+    async def _execute_count_catalog_stats(
+        self,
+        args: dict[str, Any],
+        *,
+        tool_call_id: str,
+    ) -> tuple[str, list[SearchResult]]:
+        try:
+            req = CatalogStatsRequest.model_validate(args)
+        except ValidationError as exc:
+            evt = build_harness_event(
+                event="tool_execution",
+                failure_type="structural",
+                layer="tool_guard",
+                reason="invalid_tool_args",
+                tool_call_id=tool_call_id,
+                tool_name="count_catalog_stats",
+            )
+            logger.bind(**evt).warning(f"count_catalog_stats rejected invalid args: {exc}")
+            return (
+                json.dumps(
+                    {
+                        "error": "invalid_arguments",
+                        "tool_call_id": tool_call_id,
+                        "tool_name": "count_catalog_stats",
+                        "message": "Los argumentos para count_catalog_stats no son válidos.",
+                        "total_count": 0,
+                        "breakdown": {},
+                    },
+                    ensure_ascii=False,
+                ),
+                [],
+            )
+
+        meta = await self.store.resolve_collection_metadata(req.collection)
+        if meta is None:
+            available = [c.get("collection_name") for c in await self.store.list_collections()]
+            return (
+                json.dumps(
+                    {
+                        "error": "collection_not_found",
+                        "tool_call_id": tool_call_id,
+                        "tool_name": "count_catalog_stats",
+                        "available_collections": available,
+                        "message": f"Colección '{req.collection}' no encontrada.",
+                        "total_count": 0,
+                        "breakdown": {},
+                    },
+                    ensure_ascii=False,
+                ),
+                [],
+            )
+
+        started_at = time.perf_counter()
+        try:
+            agg = await self.store.aggregate_collection(
+                req.collection,
+                group_by_column=req.group_by_column,
+                filters=req.filters,
+                include_distinct=req.include_distinct,
+            )
+        except Exception as exc:  # noqa: BLE001 - controlled service error
+            logger.bind(
+                event="csv_stats_tool",
+                error="service_unavailable",
+                tool_call_id=tool_call_id,
+            ).warning(f"count_catalog_stats failed: {exc}")
+            result = CatalogStatsResult(
+                collection=str(meta.get("collection_name") or req.collection),
+                total_count=0,
+                group_by_column=req.group_by_column,
+                filters=req.filters or {},
+                breakdown={},
+                distinct_values=None,
+                error="service_unavailable",
+                message="El servicio de catálogo tabular no está disponible en este momento.",
+            )
+            return json.dumps(result.model_dump(mode="json"), ensure_ascii=False), []
+
+        rejected_cols = list(agg.get("rejected_columns") or [])
+        if rejected_cols:
+            return (
+                json.dumps(
+                    {
+                        "error": "invalid_column",
+                        "rejected_columns": rejected_cols,
+                        "message": (
+                            f"Columna(s) no permitida(s) o desconocida(s): "
+                            f"{', '.join(rejected_cols)}."
+                        ),
+                        "collection": agg["collection"],
+                        "total_count": 0,
+                        "breakdown": {},
+                    },
+                    ensure_ascii=False,
+                ),
+                [],
+            )
+
+        execution_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+        result = CatalogStatsResult(
+            collection=str(agg["collection"]),
+            total_count=int(agg["total_count"]),
+            group_by_column=agg.get("group_by_column"),
+            filters=dict(agg.get("filters") or {}),
+            breakdown=dict(agg.get("breakdown") or {}),
+            distinct_values=agg.get("distinct_values"),
+            error=None,
+            message=None,
+        )
+        logger.bind(
+            event="csv_stats_tool",
+            tool_call_id=tool_call_id,
+            collection=result.collection,
+            total_count=result.total_count,
+            group_by_column=result.group_by_column,
+            execution_ms=execution_ms,
+        ).info("count_catalog_stats executed")
+
+        payload_json = json.dumps(result.model_dump(mode="json"), ensure_ascii=False)
+        evidence_lines = [
+            f"Estadísticas exactas de la colección '{result.collection}':",
+            f"- Total de registros coincidentes: {result.total_count}",
+        ]
+        if result.filters:
+            evidence_lines.append(f"- Filtros aplicados: {json.dumps(result.filters, ensure_ascii=False)}")
+        if result.group_by_column and result.breakdown:
+            evidence_lines.append(f"- Desglose por '{result.group_by_column}':")
+            for k, v in result.breakdown.items():
+                evidence_lines.append(f"  - {k}: {v}")
+        if result.distinct_values is not None:
+            evidence_lines.append(
+                f"- Valores distintos ({len(result.distinct_values)}): "
+                f"{', '.join(result.distinct_values)}"
+            )
+
+        doc_id = str(meta.get("doc_id") or result.collection)
+        filename = str(meta.get("filename") or f"{doc_id}.csv")
+        stats_payload = build_validated_payload(
+            doc_id=doc_id,
+            tipo=infer_tipo(doc_id),
+            categoria=infer_categoria(doc_id),
+            nivel_rango="general",
+            fuente=format_fuente(filename, "Estadísticas exactas del catálogo"),
+            version=infer_version(filename),
+        )
+        evidence_item = SearchResult(
+            chunk_id=f"mongodb_csv_stats_{result.collection}:{uuid.uuid4().hex[:8]}",
+            text="\n".join(evidence_lines),
+            score=1.0,
+            payload=stats_payload,
+        )
+        return payload_json, [evidence_item]
+
     async def build_catalog_summary_text(self) -> str:
         """Build a concise summary of available MongoDB CSV collections (and live spell schools)."""
         collections = await self.store.list_collections()
@@ -798,6 +1048,7 @@ class MongoCsvTool:
         return bool(
             re.search(
                 r"\b("
+                r"cuantos|cuantas|total|cantidad|conteo|distribucion|desglose|distintos|unicos|"
                 r"hechizo|hechizos|conjuro|conjuros|truco|trucos|sortilegio|sortilegios|"
                 r"spell|spells|tabla|csv|catalogo|archivo|fila|filas|columna|columnas|"
                 r"lista|listar|listame|listado|cuales\s+son|todos\s+los|top\s+\d+|"

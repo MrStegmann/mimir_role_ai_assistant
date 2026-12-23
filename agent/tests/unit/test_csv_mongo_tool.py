@@ -1111,3 +1111,41 @@ def test_has_csv_planner_signal_includes_stats_keywords() -> None:
     assert MongoCsvTool._has_csv_planner_signal("¿Cuántos hechizos hay en total y por escuela?") is True
     assert MongoCsvTool._has_csv_planner_signal("Dame el desglose de rasgos positivos") is True
 
+
+def test_csv_json_fallback_prompt_and_signal_exclude_attribute_talentos_tc_f01() -> None:
+    from dmai_agent.tools.csv_mongo_tool import CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT
+
+    assert "talentos" in CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT.lower()
+    assert '{"tool_calls": []}' in CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT
+    assert MongoCsvTool._has_csv_planner_signal("¿Cuántos talentos tiene el sistema?") is False
+    assert MongoCsvTool._has_csv_planner_signal("¿Cuántos talentos y rasgos positivos existen?") is True
+
+
+@pytest.mark.asyncio
+async def test_resolve_query_with_status_skips_rasgos_csv_for_talent_count_tc_f01(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="rasgos_positivos.csv",
+        raw_text="Rasgo,Descripcion\nÁgil,Mejora Def. Ágil\n",
+    )
+    tool = MongoCsvTool(store=store)
+
+    class _FailIfCalledLLM:
+        supports_tools = True
+
+        async def generate_with_tools(self, **kwargs: Any) -> str:
+            raise AssertionError("Native tool planner must be bypassed for pure talent-count queries")
+
+        async def generate(self, **kwargs: Any) -> str:
+            raise AssertionError("JSON fallback must be bypassed for pure talent-count queries")
+
+    items, status = await tool.resolve_query_with_status(
+        _FailIfCalledLLM(),
+        "¿Cuántos talentos tiene el sistema?",
+    )
+    assert items == []
+    assert status is None
+    assert tool.last_planner_status == "no_csv_needed"
+

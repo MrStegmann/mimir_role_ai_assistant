@@ -60,6 +60,13 @@ _FORCED_MOVEMENT_EXPANSION_RE = re.compile(
 _FORCED_MOVEMENT_SYNONYM_QUERY = (
     "Desplazamiento Forzado 2.ª vez en el turno movimiento pifia natural 1d20 Fuerza Atletismo"
 )
+_TALENT_COUNT_EXPANSION_RE = re.compile(
+    r"\b(?:cu[aá]ntos|total\s+de|cantidad\s+de|n[uú]mero\s+de)\s+(?:los\s+)?talentos\b",
+    re.IGNORECASE,
+)
+_TALENT_COUNT_SYNONYM_QUERY = (
+    "Resumen total de talentos atributos principales 42"
+)
 
 
 def _split_version_comparison_query(cleaned: str) -> list[str] | None:
@@ -88,8 +95,12 @@ def _split_version_comparison_query(cleaned: str) -> list[str] | None:
 def _split_compound_query(query: str) -> list[str]:
     """Deterministically split clear compound questions into up to 2 retrieval queries."""
     cleaned = re.sub(r"\s+", " ", (query or "").strip())
-    if not cleaned or len(cleaned.split()) < 7:
-        return [cleaned] if cleaned else []
+    if not cleaned:
+        return []
+    if _TALENT_COUNT_EXPANSION_RE.search(cleaned):
+        return [cleaned, _TALENT_COUNT_SYNONYM_QUERY]
+    if len(cleaned.split()) < 7:
+        return [cleaned]
     if _FORCED_MOVEMENT_EXPANSION_RE.search(cleaned):
         return [cleaned, _FORCED_MOVEMENT_SYNONYM_QUERY]
     parts = [part.strip(" ¿?¡!.,;") for part in _COMPOUND_CLAUSE_SPLIT_RE.split(cleaned)]

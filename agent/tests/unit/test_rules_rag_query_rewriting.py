@@ -230,3 +230,18 @@ async def test_forced_movement_query_adds_canonical_synonym_query_tc_b03() -> No
     assert len(queries) == 2
     assert "Desplazamiento Forzado" in queries[1]
     assert "Atletismo" in queries[1]
+
+
+async def test_talent_count_query_adds_summary_expansion_tc_f01() -> None:
+    llm = ScriptedLLMClient(lambda system, user: '{"queries": ["NO DEBE USARSE"]}')
+    queries, used_history = await construct_autonomous_queries(
+        llm,
+        "¿Cuántos talentos tiene el sistema?",
+        history=[],
+    )
+    assert used_history is False
+    assert llm.calls == []
+    assert len(queries) == 2
+    assert queries[0] == "¿Cuántos talentos tiene el sistema?"
+    assert "Resumen total de talentos" in queries[1]
+    assert "42" in queries[1]

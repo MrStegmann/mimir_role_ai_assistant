@@ -133,10 +133,14 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
     assert "no exime errores matemáticos" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "clase de dificultad" in GENERATION_SYSTEM_PROMPT.lower()
     assert "premisas restringidas" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "abre la respuesta" in GENERATION_SYSTEM_PROMPT.lower()
     assert "ejemplos vs. reglas normativas" in GENERATION_SYSTEM_PROMPT.lower()
     assert "ejemplo ilustrativo" in GENERATION_SYSTEM_PROMPT.lower()
     assert "no rechaces ni pidas datos personales" in GENERATION_SYSTEM_PROMPT.lower()
     assert "comparación explícita paso a paso" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "ipb = m + ac + n" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "parámetros que faltan" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "1 frase breve" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "des" in GENERATION_SYSTEM_PROMPT.lower()
     assert "sab" in GENERATION_SYSTEM_PROMPT.lower()
     assert "car" in GENERATION_SYSTEM_PROMPT.lower()
@@ -184,7 +188,7 @@ async def test_verify_fidelity_passes_json_schema_format_and_repairs_once() -> N
     assert "violations" not in llm.calls[0]["format"].get("properties", {})
     assert "supported" not in llm.calls[0]["format"].get("properties", {})
     assert llm.calls[0]["format"]["properties"]["checks"]["maxItems"] == 8
-    assert llm.calls[0]["options"] == {"num_predict": 1024}
+    assert llm.calls[0]["options"] == {"num_predict": 1536}
     assert isinstance(llm.calls[1]["format"], dict)
     assert "salida anterior" in str(llm.calls[1]["user_prompt"]).lower()
 

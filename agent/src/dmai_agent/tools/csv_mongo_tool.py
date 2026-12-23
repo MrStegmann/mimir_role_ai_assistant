@@ -60,7 +60,8 @@ Reglas:
 2. Usa `collection: "spells"` para cualquier consulta sobre hechizos, o el nombre exacto de otra colección disponible, o `"*"` para buscar en todas las colecciones CSV (solo en `query_csv_collection`).
 3. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos o magia vil), omite `search_text`, filtra por `{"escuela": "<valor exacto listado>"}` (o `{"Escuela": "..."}` según el resumen) y usa `sort_by` con las columnas reales (ej. `"tipo_hechizo,coste_recurso"`) y `sort_order: "desc"`.
 4. Usa `search_text` solo con el nombre concreto a buscar (sin prefijos como `"Tipo:"`).
-5. No devuelvas texto fuera del JSON."""
+5. Si la pregunta es sobre los **talentos** de atributos (los 42 talentos del manual NO están en las colecciones CSV de `rasgos_positivos`/`rasgos_negativos`), devuelve exactamente `{"tool_calls": []}`.
+6. No devuelvas texto fuera del JSON."""
 
 
 class CatalogStatsRequest(BaseModel):
@@ -1038,10 +1039,26 @@ class MongoCsvTool:
         return safe
 
     @staticmethod
+    def _is_pure_attribute_talent_query(query: str) -> bool:
+        """Return True for attribute-talent queries that do not explicitly target CSV entities."""
+        normalized = _strip_accents((query or "").lower())
+        if not normalized:
+            return False
+        if not re.search(r"\btalentos?\b", normalized):
+            return False
+        return not re.search(
+            r"\b(rasgo|rasgos|hechizo|hechizos|conjuro|conjuros|runa|runas|"
+            r"habilidad|habilidades|aptitud|aptitudes|csv|tabla|catalogo|archivo|fila|filas)\b",
+            normalized,
+        )
+
+    @staticmethod
     def _has_csv_planner_signal(query: str) -> bool:
         """Return True when the query has explicit spell, list, table, or catalog signals."""
         normalized = _strip_accents((query or "").lower())
         if not normalized:
+            return False
+        if MongoCsvTool._is_pure_attribute_talent_query(query):
             return False
         if is_spell_list_query(query):
             return True
@@ -1056,7 +1073,7 @@ class MongoCsvTool:
                 r"vil|runica|runico|elemental|sangre|sombras|luz|necromancia|nigromancia|"
                 r"ranura|ranuras|enfriamiento|cooldown|canalizable|coste|mana|espiritu|"
                 r"arma|armas|armadura|armaduras|equipo|objeto|objetos|item|items|"
-                r"profesion|profesiones|talento|talentos|dote|dotes|raza|razas|linaje|linajes|"
+                r"profesion|profesiones|dote|dotes|raza|razas|linaje|linajes|"
                 r"escuela|escuelas|tier|rango|nivel"
                 r")\b",
                 normalized,

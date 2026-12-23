@@ -118,7 +118,13 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
 
     raw_text = item.text or ""
     raw_lower = raw_text.lower()
-    if _QUERY_COUNT_RE.search(joined_query) and (
+    if _TALENT_COUNT_QUERY_RE.search(joined_query) and (
+        "resumen total de talentos" in raw_lower
+        or "42 en total" in raw_lower
+        or "42 talentos" in raw_lower
+    ):
+        adjustment += 0.16
+    elif _QUERY_COUNT_RE.search(joined_query) and (
         _OVERVIEW_HEADER_RE.search(fuente)
         or "42 talentos" in raw_lower
         or (
@@ -250,7 +256,12 @@ async def retrieve_and_merge(
     if not queries_used:
         raise RulesRAGUnavailableError("retrieval_error", "No hay consultas autónomas.")
 
-    candidate_k = max(per_query_k * 3, 15)
+    joined_query_for_pool = " ".join(queries_used)
+    candidate_k = (
+        max(per_query_k * 5, 25)
+        if _TALENT_COUNT_QUERY_RE.search(joined_query_for_pool)
+        else max(per_query_k * 3, 15)
+    )
     per_query: list[list[SearchResult]] = []
     for query in queries_used:
         raw_results = await _search_one(

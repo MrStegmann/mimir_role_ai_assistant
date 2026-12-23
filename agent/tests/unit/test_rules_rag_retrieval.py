@@ -563,3 +563,45 @@ async def test_tc_f01_boosts_42_talentos_chunk_over_rasgos_csv() -> None:
     )
     assert [item.chunk_id for item in bundle.items] == ["resumen-42-talentos"]
 
+
+async def test_tc_f01_uses_wider_candidate_pool_and_keeps_42_talentos_in_top_6() -> None:
+    """TC-F01 fetches candidate_k >= 25 and keeps the 42 talentos chunk in top-6 even when ranked low."""
+
+    class _LimitingRetriever:
+        def __init__(self, items: list[SearchResult]) -> None:
+            self.items = items
+            self.limits: list[int] = []
+
+        def search(self, query, filters=None, limit=None, score_threshold=None):  # type: ignore[no-untyped-def]
+            assert limit is not None
+            self.limits.append(int(limit))
+            return list(self.items[: int(limit)])
+
+    candidates = [
+        make_result(
+            f"noise-{i}",
+            0.65 - i * 0.005,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: FUE (Parte 2/3)",
+            text=f"Detalle de talento {i}.",
+        )
+        for i in range(18)
+    ]
+    candidates.append(
+        make_result(
+            "resumen-42-talentos-rank-19",
+            0.50,
+            fuente="gu_a_oficial_de_atributos_y_talentos_v1_0.md :: 1. Arquitectura General",
+            text="Resumen total de talentos (42 en total): FUE (6), DES (7), CON (6), INT (6), VOL (6), SAB (4), CAR (7).",
+        )
+    )
+    retriever = _LimitingRetriever(candidates)
+    bundle, _ = await retrieve_and_merge(
+        retriever,
+        ["¿Cuántos talentos tiene el sistema?", "Resumen total de talentos atributos principales 42"],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=6,
+    )
+    assert retriever.limits == [25, 25]
+    assert "resumen-42-talentos-rank-19" in [item.chunk_id for item in bundle.items]
+

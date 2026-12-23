@@ -125,12 +125,18 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
         PROMPT_VERSION,
     )
 
-    assert PROMPT_VERSION == "rules_rag_v2"
+    assert PROMPT_VERSION == "rules_rag_v3"
     assert "contradice internamente" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "no cubre la entidad o regla" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "cálculo aritmético" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "desigualdad invertida" in FIDELITY_SYSTEM_PROMPT.lower()
+    assert "no exime errores matemáticos" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "clase de dificultad" in GENERATION_SYSTEM_PROMPT.lower()
     assert "premisas restringidas" in GENERATION_SYSTEM_PROMPT.lower()
     assert "ejemplos vs. reglas normativas" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "ejemplo ilustrativo" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "no rechaces ni pidas datos personales" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "comparación explícita paso a paso" in GENERATION_SYSTEM_PROMPT.lower()
     assert "des" in GENERATION_SYSTEM_PROMPT.lower()
     assert "sab" in GENERATION_SYSTEM_PROMPT.lower()
     assert "car" in GENERATION_SYSTEM_PROMPT.lower()
@@ -177,9 +183,59 @@ async def test_verify_fidelity_passes_json_schema_format_and_repairs_once() -> N
     assert "checks" in llm.calls[0]["format"].get("properties", {})
     assert "violations" not in llm.calls[0]["format"].get("properties", {})
     assert "supported" not in llm.calls[0]["format"].get("properties", {})
-    assert llm.calls[0]["options"] == {"num_predict": 768}
+    assert llm.calls[0]["format"]["properties"]["checks"]["maxItems"] == 8
+    assert llm.calls[0]["options"] == {"num_predict": 1024}
     assert isinstance(llm.calls[1]["format"], dict)
     assert "salida anterior" in str(llm.calls[1]["user_prompt"]).lower()
+
+
+async def test_verify_fidelity_rejects_numeric_contradiction_in_massive_damage_example() -> None:
+    massive_damage_evidence = [
+        SearchResult(
+            chunk_id="chunk-dano-masivo",
+            text=(
+                "Daño Neto = Daño Entrante - Mitigación (Armadura / Escudo / Fortaleza / Red. Mágica). "
+                "Herida Leve en personajes: daño neto de un único impacto superior a CON, mínimo absoluto de 5."
+            ),
+            score=0.95,
+            payload=ChunkPayload(
+                doc_id="guia_heridas",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente="gu_a_oficial_de_heridas_y_sanaci_n_v1_0.md :: Daño Masivo",
+            ),
+        )
+    ]
+    bad_draft = (
+        "Con CON 5, daño entrante 10 y mitigación 3, el daño neto es 7. "
+        "No te causa herida, porque el umbral es 5 y el daño neto no alcanza ese umbral. "
+        "Si el daño neto fuera 6 o más, sí generaría una herida."
+    )
+    llm = ScriptedLLMClient(
+        lambda system, user: (
+            '{"checks": ['
+            '{"claim": "10 - 3 = 7", "status": "supported", '
+            '"reason": "La resta es correcta: 10 - 3 = 7.", "evidence_refs": ["chunk-dano-masivo"]},'
+            '{"claim": "Con umbral 5 y daño neto 7 no se produce herida", "status": "contradicted", '
+            '"reason": "7 > 5 supera el umbral de CON 5 (mín. 5), por lo que sí produce Herida Leve; '
+            'además contradice la frase siguiente que indica que 6 o más sí genera herida.", '
+            '"evidence_refs": ["chunk-dano-masivo"]}'
+            '], "notes": "Error de comparación numérica y autocontradicción"}'
+        )
+    )
+    verdict = await verify_fidelity(
+        llm,
+        "ponme un ejemplo de daño masivo",
+        massive_damage_evidence,
+        bad_draft,
+    )
+    assert verdict.supported is False
+    assert len(verdict.unsupported_claims) == 1
+    assert "7" in verdict.unsupported_claims[0].claim
+    assert "5" in verdict.unsupported_claims[0].claim
+    assert verdict.unsupported_claims[0].evidence_refs == ["chunk-dano-masivo"]
+    assert "cálculo aritmético" in llm.calls[0]["system_prompt"].lower()
 
 
 def test_min_repair_timeout_threshold_is_raised() -> None:

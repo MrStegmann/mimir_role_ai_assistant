@@ -53,10 +53,50 @@ _ANALYTICAL_QUERY_RE = re.compile(
 )
 
 
+_ESCUELA_DISPLAY_LABELS: dict[str, str] = {
+    "arcano": "Magia Arcana",
+    "magia_arcana": "Magia Arcana",
+    "vil": "Magia Vil",
+    "magia_vil": "Magia Vil",
+    "sombras": "Sombras",
+    "sombra": "Sombras",
+    "luz_sagrada": "Luz Sagrada",
+    "elune": "Elune",
+    "chi": "Chi",
+    "elemental": "Elemental",
+    "naturaleza": "Naturaleza",
+    "nigromancia": "Nigromancia",
+}
+
+
 def _strip_accents(text: str) -> str:
     return "".join(
         ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn"
     )
+
+
+def _norm_key(key: str) -> str:
+    return re.sub(r"[\s_]+", "_", _strip_accents(key.strip().lower())).strip("_")
+
+
+def _get_field(fields: dict[str, str], *aliases: str) -> str | None:
+    """Lookup a field by exact key first, then accent/case/underscore-normalized aliases."""
+    for alias in aliases:
+        if alias in fields and fields[alias].strip():
+            return fields[alias].strip()
+    norm_fields = {_norm_key(k): v.strip() for k, v in fields.items() if v and v.strip()}
+    for alias in aliases:
+        val = norm_fields.get(_norm_key(alias))
+        if val:
+            return val
+    return None
+
+
+def _humanize_escuela(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    norm = _norm_key(raw)
+    return _ESCUELA_DISPLAY_LABELS.get(norm, raw.strip())
 
 
 def parse_csv_result_fields(doc: SearchResult) -> dict[str, str]:
@@ -71,7 +111,7 @@ def parse_csv_result_fields(doc: SearchResult) -> dict[str, str]:
         v = value.strip()
         if k and v:
             fields[k] = v
-    if "Nombre" not in fields and parts and ":" not in parts[0]:
+    if not _get_field(fields, "nombre") and parts and ":" not in parts[0]:
         fields["Nombre"] = parts[0]
     return fields
 
@@ -110,9 +150,14 @@ def _cooldown_es(raw: str | None) -> str:
 
 
 def _detect_cost(fields: dict[str, str]) -> tuple[str, str]:
+    coste_recurso = _get_field(fields, "coste_recurso", "coste recurso")
+    recurso_tipo = _get_field(fields, "recurso_tipo", "recurso tipo", "recurso")
+    if coste_recurso:
+        return (recurso_tipo or "Coste"), coste_recurso
     for label in ("Maná", "Espíritu", "Cordura", "Chi", "Coste"):
-        if label in fields and fields[label].strip():
-            return label, fields[label].strip()
+        val = _get_field(fields, label)
+        if val:
+            return label, val
     return "Maná / Espíritu / Cordura", _MISSING
 
 
@@ -146,21 +191,23 @@ def _escape_md_block(value: str | None) -> str:
 def format_single_spell(doc: SearchResult) -> str:
     """Format a single spell SearchResult into the exact deterministic Markdown template."""
     fields = parse_csv_result_fields(doc)
-    nombre = _escape_md_inline(fields.get("Nombre") or fields.get("Hechizo"))
-    tipo = _escape_md_inline(fields.get("Tipo"))
-    categoria = _escape_md_inline(fields.get("Tipo de hechizo") or fields.get("Categoría"))
-    utilidad = _escape_md_inline(fields.get("Utilidad"))
-    ranuras = _escape_md_cell(fields.get("Ranuras de hechizo") or fields.get("Ranuras"))
+    nombre = _escape_md_inline(_get_field(fields, "Nombre", "Hechizo"))
+    tipo = _escape_md_inline(_get_field(fields, "Tipo"))
+    categoria = _escape_md_inline(_get_field(fields, "Tipo de hechizo", "tipo_hechizo", "Categoría"))
+    utilidad = _escape_md_inline(_get_field(fields, "Utilidad"))
+    ranuras = _escape_md_cell(_get_field(fields, "Ranuras de hechizo", "ranuras_hechizo", "Ranuras"))
     cost_label, cost_value = _detect_cost(fields)
     cost_label_esc = _escape_md_cell(cost_label)
     cost_value_esc = _escape_md_cell(cost_value)
-    acciones = _escape_md_cell(fields.get("Acciones"))
-    aoo = _escape_md_cell(_bool_es(fields.get("Ataque Oportunidad") or fields.get("Ataque de Oportunidad")))
-    canalizable = _escape_md_cell(_bool_es(fields.get("Canalizable")))
-    duracion = _escape_md_cell(_duration_es(fields.get("Turnos") or fields.get("Duración")))
-    enfriamiento = _escape_md_cell(_cooldown_es(fields.get("Enfriamiento")))
-    efecto = _escape_md_block(fields.get("Efecto") or fields.get("Efecto Principal"))
-    descripcion = _escape_md_inline(fields.get("Descripción") or fields.get("Descripcion"))
+    acciones = _escape_md_cell(_get_field(fields, "Acciones"))
+    aoo = _escape_md_cell(
+        _bool_es(_get_field(fields, "Ataque Oportunidad", "ataque_oportunidad", "Ataque de Oportunidad"))
+    )
+    canalizable = _escape_md_cell(_bool_es(_get_field(fields, "Canalizable")))
+    duracion = _escape_md_cell(_duration_es(_get_field(fields, "Turnos", "Duración", "duracion_turnos")))
+    enfriamiento = _escape_md_cell(_cooldown_es(_get_field(fields, "Enfriamiento")))
+    efecto = _escape_md_block(_get_field(fields, "Efecto", "Efecto Principal"))
+    descripcion = _escape_md_inline(_get_field(fields, "Descripción", "Descripcion"))
 
     rendered = (
         f"### {nombre}\n\n"
@@ -179,7 +226,7 @@ def format_single_spell(doc: SearchResult) -> str:
 def format_spell_list(docs: Sequence[SearchResult]) -> str:
     """Format multiple spells into a deterministic summary table with an offer for details."""
     parsed = [parse_csv_result_fields(doc) for doc in docs]
-    has_utilidad = any(bool(fields.get("Utilidad")) for fields in parsed)
+    has_utilidad = any(bool(_get_field(fields, "Utilidad")) for fields in parsed)
     if has_utilidad:
         lines = [
             "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
@@ -193,14 +240,14 @@ def format_spell_list(docs: Sequence[SearchResult]) -> str:
             "| --- | --- | --- | --- | --- |",
         ]
     for fields in parsed:
-        nombre = _escape_md_cell(fields.get("Nombre") or fields.get("Hechizo"))
-        escuela = _escape_md_cell(fields.get("Escuela"))
-        tipo = _escape_md_cell(fields.get("Tipo"))
-        categoria = _escape_md_cell(fields.get("Tipo de hechizo") or fields.get("Categoría"))
+        nombre = _escape_md_cell(_get_field(fields, "Nombre", "Hechizo"))
+        escuela = _escape_md_cell(_humanize_escuela(_get_field(fields, "Escuela")))
+        tipo = _escape_md_cell(_get_field(fields, "Tipo"))
+        categoria = _escape_md_cell(_get_field(fields, "Tipo de hechizo", "tipo_hechizo", "Categoría"))
         cost_label, cost_value = _detect_cost(fields)
         coste = _escape_md_cell(f"{cost_value} ({cost_label})" if cost_value != _MISSING else _MISSING)
         if has_utilidad:
-            utilidad = _escape_md_cell(fields.get("Utilidad"))
+            utilidad = _escape_md_cell(_get_field(fields, "Utilidad"))
             lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} | {utilidad} |")
         else:
             lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} |")

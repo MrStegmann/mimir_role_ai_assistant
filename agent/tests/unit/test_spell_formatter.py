@@ -239,3 +239,39 @@ def test_format_single_spell_cleans_dash_placeholder_effect() -> None:
     rendered = format_single_spell(doc)
     assert "`- (Espíritu)`" not in rendered
     assert "No especificado en el manual" in rendered
+
+
+def test_format_single_and_list_spell_support_redesigned_snake_case_schema() -> None:
+    from dmai_agent.graph.spell_formatter import format_single_spell, format_spell_list
+
+    doc = SearchResult(
+        chunk_id="mongodb_csv_spells:bola_fuego",
+        text=(
+            "Afiladura mágica | id: spell:arcano:afiladura_magica | nombre: Afiladura mágica | "
+            "escuela: arcano | tipo: Transmutación | utilidad: Ofensiva | tipo_hechizo: Truco | "
+            "efecto: +1 Daño | ranuras_hechizo: 1 | recurso_tipo: Maná | coste_recurso: 0 | "
+            "acciones: 1 | ataque_oportunidad: false | canalizable: true | turnos: 3 | "
+            "enfriamiento: 2 | descripcion: Encanta el arma temporalmente."
+        ),
+        score=0.9,
+        payload=ChunkPayload(
+            doc_id="arcane_spells",
+            tipo="hechizo",
+            categoria="magia_arcana",
+            nivel_rango="Truco",
+            fuente="arcane_spells.csv :: Afiladura mágica",
+        ),
+    )
+
+    rendered = format_single_spell(doc)
+    assert "### Afiladura mágica" in rendered
+    assert "**Tipo:** Transmutación · **Categoría:** Truco · **Utilidad:** Ofensiva" in rendered
+    assert "| Ranuras | Coste (Maná) | Acciones | Ataque de Oportunidad | Canalizable | Duración | Enfriamiento |" in rendered
+    assert "| 1 | 0 | 1 | No | Sí | 3 turnos | 2 turnos |" in rendered
+    assert "`+1 Daño`" in rendered
+    assert "Encanta el arma temporalmente." in rendered
+    assert "No especificado en el manual" not in rendered
+
+    table = format_spell_list([doc])
+    assert "| Afiladura mágica | Magia Arcana | Transmutación | Truco | 0 (Maná) | Ofensiva |" in table
+    assert "No especificado en el manual" not in table

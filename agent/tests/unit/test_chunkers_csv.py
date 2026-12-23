@@ -51,12 +51,32 @@ def test_real_manual_csv_files_complete_rows(manual_dir: Path) -> None:
 
     # Specific check for Bola de fuego in arcane_spells.csv
     arcane_chunks = chunk_csv_file(manual_dir / "arcane_spells.csv")
-    bola_chunks = [c for c in arcane_chunks if "Nombre: Bola de fuego" in c.text]
+    bola_chunks = [c for c in arcane_chunks if "nombre: Bola de fuego" in c.text]
     assert len(bola_chunks) == 1
-    assert "Tipo de hechizo: Básico" in bola_chunks[0].text
-    assert "Efecto: 1d8 + Arcano" in bola_chunks[0].text
+    assert "tipo_hechizo: Básico" in bola_chunks[0].text
+    assert "efecto: 1d8 + Arcano" in bola_chunks[0].text
 
     # Specific check for hechizos_de_nigromancia.csv
     nigro_chunks = chunk_csv_file(manual_dir / "hechizos_de_nigromancia.csv")
     assert len(nigro_chunks) >= 30
-    assert any("Nombre: Descarga Necrótica Menor" in c.text for c in nigro_chunks)
+    assert any("nombre: Descarga Necrótica Menor" in c.text for c in nigro_chunks)
+
+
+def test_csv_chunking_uses_lowercase_nombre_and_tipo_hechizo_for_redesigned_schema(
+    tmp_path: Path,
+) -> None:
+    csv_content = (
+        "id,nombre,escuela,tipo,utilidad,tipo_hechizo,efecto,ranuras_hechizo,recurso_tipo,coste_recurso\n"
+        "spell:arcano:explosion_de_fuego,Explosión de fuego,arcano,Evocación,Ofensiva,Cataclismo,4d10,4,Maná,12\n"
+    )
+    csv_file = tmp_path / "arcane_spells.csv"
+    csv_file.write_text(csv_content, encoding="utf-8")
+
+    chunks = chunk_csv_file(csv_file)
+    assert len(chunks) == 1
+    chunk = chunks[0]
+    assert "Entrada: Explosión de fuego" in chunk.text
+    assert "spell:arcano:explosion_de_fuego)" not in chunk.payload.fuente
+    assert "(Explosión de fuego)" in chunk.payload.fuente
+    assert chunk.payload.tipo == "hechizo"
+    assert chunk.payload.nivel_rango == "Cataclismo"

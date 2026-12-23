@@ -73,3 +73,24 @@ async def test_regenerate_once_sanitizes_latex() -> None:
         [UnsupportedClaim(claim="inventado", reason="no consta")],
     )
     assert out == "Coste de 2 maná y M ≥ 4."
+
+
+async def test_generate_draft_system_prompt_allows_illustrative_numeric_examples() -> None:
+    captured: dict[str, object] = {}
+
+    class _CapturingLLMClient:
+        async def generate(self, system_prompt: str, user_prompt: str, **kwargs):  # type: ignore[no-untyped-def]
+            captured["system_prompt"] = system_prompt
+            captured["user_prompt"] = user_prompt
+            return "Ejemplo: con CON 5, daño 10 y mitigación 3, 10 - 3 = 7; como 7 > 5, es Herida Leve."
+
+    out = await generate_draft(
+        _CapturingLLMClient(),
+        "ponme un ejemplo de daño masivo",
+        _make_evidence(),
+    )
+    assert "7 > 5" in out
+    system_prompt = str(captured["system_prompt"]).lower()
+    assert "ejemplo ilustrativo" in system_prompt
+    assert "no rechaces ni pidas datos personales" in system_prompt
+    assert "10 - 3 = 7" in system_prompt

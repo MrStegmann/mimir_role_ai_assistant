@@ -39,10 +39,10 @@ CSV_TOOL_PLANNER_SYSTEM_PROMPT = """Eres un asistente encargado de consultar dat
 
 REGLAS IMPORTANTES:
 1. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos" o "top 5 hechizos de magia vil"), DEBES llamar a `query_csv_collection`.
-2. Todos los hechizos registrados están en la colección unificada `spells` (con columna `Escuela`). Usa EXCLUSIVAMENTE los valores de `Escuela` (o `Tipo`) listados en el resumen de colecciones MongoDB que acompaña a la consulta; no inventes escuelas ni omitas el filtro `Escuela` cuando el jugador pida una escuela concreta.
+2. Todos los hechizos registrados están en la colección unificada `spells` (con columna `escuela` o `Escuela`). Usa EXCLUSIVAMENTE los valores de `escuela`/`Escuela` (o `tipo`/`Tipo`) y nombres de columnas listados en el resumen de colecciones MongoDB que acompaña a la consulta; no inventes escuelas ni omitas el filtro de escuela cuando el jugador pida una escuela concreta.
 3. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de `spells` (o de una escuela concreta):
    - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` ni `"magia vil"` en `search_text`).
-   - Deja `search_text` vacío/omitido, usa `filters` con el valor EXACTO de `Escuela` del catálogo (ej. `{"Escuela": "Magia Arcana"}` o `{"Escuela": "Magia Vil"}`) y usa `sort_by` (por ejemplo `"Tipo de hechizo,Maná"` o `"Maná"`) con `sort_order: "desc"` y `limit` acorde a la petición (por defecto 10).
+   - Deja `search_text` vacío/omitido, usa `filters` con el valor EXACTO de escuela del catálogo (ej. `{"escuela": "arcano"}`, `{"escuela": "vil"}`, `{"Escuela": "Magia Arcana"}`) y usa `sort_by` con las columnas reales del catálogo (por ejemplo `"tipo_hechizo,coste_recurso"` o `"Tipo de hechizo,Maná"`) con `sort_order: "desc"` y `limit` acorde a la petición (por defecto 10).
 4. Usa `search_text` SOLO para buscar un nombre o palabra clave concreta que aparezca dentro de las celdas (por ejemplo `"Bola de fuego"` o `"Cojera"`). Si una pregunta analítica o comparativa menciona un hechizo concreto por nombre dentro de una escuela (por ejemplo "¿qué distingue a Imposición de Manos en Luz Sagrada?"), busca ese nombre exacto con `search_text` en lugar de volcar 10 filas de toda la escuela.
 5. Si la pregunta es sobre cómo funciona una mecánica general de clase, recurso o regla narrativa del manual (por ejemplo: iniciativa, combate general, creación de ficha, Cordura, Abrazar las Sombras, Descanso o Umbrales), NO llames a ninguna herramienta sobre `spells` ni otros catálogos y responde `"NO_CSV_NEEDED"` (salvo que el jugador pida explícitamente listar hechizos o consultar un hechizo concreto por nombre)."""
 
@@ -53,7 +53,7 @@ Si la consulta NO requiere consultar ninguna tabla CSV de MongoDB, devuelve exac
 {"tool_calls": []}
 Reglas:
 1. Usa `collection: "spells"` para cualquier consulta sobre hechizos, o el nombre exacto de otra colección disponible, o `"*"` para buscar en todas las colecciones CSV.
-2. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos o magia vil), omite `search_text`, filtra por `{"Escuela": "<valor exacto de Escuela listado>"}` y usa `sort_by` (ej. `"Tipo de hechizo,Maná"`) y `sort_order: "desc"`.
+2. Si el jugador pide LISTAR o los MÁS PODEROSOS de `spells` (ej. hechizos arcanos o magia vil), omite `search_text`, filtra por `{"escuela": "<valor exacto listado>"}` (o `{"Escuela": "..."}` según el resumen) y usa `sort_by` con las columnas reales (ej. `"tipo_hechizo,coste_recurso"`) y `sort_order: "desc"`.
 3. Usa `search_text` solo con el nombre concreto a buscar (sin prefijos como `"Tipo:"`).
 4. No devuelvas texto fuera del JSON."""
 
@@ -164,8 +164,14 @@ _TRAILING_CLAUSE_STOPWORDS = frozenset(
 )
 
 
+_MAGIC_SCHOOL_SLUG_ALIASES: dict[str, str] = {
+    "magia arcana": "arcano",
+    "magia vil": "vil",
+}
+
+
 def _norm_school_token(value: str) -> str:
-    return re.sub(r"\s+", " ", _strip_accents(value.strip().lower())).strip()
+    return re.sub(r"[_\s]+", " ", _strip_accents(value.strip().lower())).strip()
 
 
 def _trim_phrase_trailing_noise(phrase: str) -> str:
@@ -193,8 +199,12 @@ def _match_school_against_registered(
         return ("Escuela", school_lookup[norm_cand])
 
     canonical = _MAGIC_SCHOOL_ALIASES.get(norm_cand)
-    if canonical and canonical in school_lookup:
-        return ("Escuela", school_lookup[canonical])
+    if canonical:
+        if canonical in school_lookup:
+            return ("Escuela", school_lookup[canonical])
+        slug_alias = _MAGIC_SCHOOL_SLUG_ALIASES.get(canonical)
+        if slug_alias and slug_alias in school_lookup:
+            return ("Escuela", school_lookup[slug_alias])
 
     if registered_types:
         type_lookup = {_norm_school_token(t): t for t in registered_types if t and t.strip()}

@@ -22,7 +22,7 @@ from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, 
 from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
 
-_FIDELITY_NUM_PREDICT = 768
+_FIDELITY_NUM_PREDICT = 1024
 _RAW_PREVIEW_MAX_CHARS = 300
 _MIN_REPAIR_TIMEOUT_SECONDS = 15.0
 
@@ -43,7 +43,7 @@ class _FidelityAuditOutput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    checks: list[_ClaimAuditItem] = Field(default_factory=list, max_length=5)
+    checks: list[_ClaimAuditItem] = Field(default_factory=list, max_length=8)
     notes: str | None = None
 
 
@@ -151,7 +151,7 @@ async def verify_fidelity(
             "Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma:\n"
             '{"checks": [{"claim": "...", "status": "supported", "reason": "...", "evidence_refs": []}], "notes": null}\n'
             'Valores permitidos para status: "supported", "contradicted" o "invented".\n'
-            "Limita checks a un máximo de 5 afirmaciones clave.\n\n"
+            "Limita checks a un máximo de 8 afirmaciones clave.\n\n"
             f"{prompt}"
         )
         repaired_raw = await _invoke(repair_prompt, remaining_timeout)

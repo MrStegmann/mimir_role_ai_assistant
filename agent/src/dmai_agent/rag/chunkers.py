@@ -106,10 +106,11 @@ def _format_csv_rows_to_chunks(
         if not cleaned_row or all(val == "" for val in cleaned_row.values()):
             continue
 
+        norm_row_lookup = {k.strip().lower(): v for k, v in cleaned_row.items()}
         primary_label = (
-            cleaned_row.get("Nombre")
-            or cleaned_row.get("Rasgo")
-            or cleaned_row.get("Personaje")
+            norm_row_lookup.get("nombre")
+            or norm_row_lookup.get("rasgo")
+            or norm_row_lookup.get("personaje")
             or next((v for v in cleaned_row.values() if v), f"Fila {row_number}")
         )
 

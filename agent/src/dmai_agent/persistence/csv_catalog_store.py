@@ -108,15 +108,31 @@ def _compute_cell_sort_key(value: Any) -> tuple[int, float, str]:
     return (0, 0.0, norm)
 
 
+_SORT_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
+    "tipo de hechizo": ("tipo_hechizo", "tipo de hechizo"),
+    "tipo_hechizo": ("tipo_hechizo", "tipo de hechizo"),
+    "mana": ("coste_recurso", "mana"),
+    "espiritu": ("coste_recurso", "espiritu"),
+    "cordura": ("coste_recurso", "cordura"),
+    "chi": ("coste_recurso", "chi"),
+    "coste_recurso": ("coste_recurso", "mana", "espiritu", "cordura", "chi"),
+    "ranuras de hechizo": ("ranuras_hechizo", "ranuras de hechizo"),
+    "ranuras_hechizo": ("ranuras_hechizo", "ranuras de hechizo"),
+}
+
+
 def pick_power_sort_columns(columns: list[str]) -> list[str]:
     """Return ordered priority columns for ranking rows by power/cost/tier."""
     col_lookup = {_strip_accents(c.lower()): c for c in columns}
     preferred_keys = (
+        "tipo_hechizo",
         "tipo de hechizo",
+        "coste_recurso",
         "mana",
         "espiritu",
         "cordura",
         "chi",
+        "ranuras_hechizo",
         "ranuras de hechizo",
         "coste de ranuras",
         "efecto",
@@ -124,8 +140,9 @@ def pick_power_sort_columns(columns: list[str]) -> list[str]:
     )
     chosen: list[str] = []
     for key in preferred_keys:
-        if key in col_lookup:
-            chosen.append(col_lookup[key])
+        col = col_lookup.get(key)
+        if col and col not in chosen:
+            chosen.append(col)
     return chosen
 
 
@@ -389,12 +406,14 @@ class CsvCatalogStore:
                     doc_id=doc_id,
                 )
             escuela_label = CATEGORIA_ESCUELA_LABELS.get(categoria, categoria)
-            if "Escuela" not in columns:
-                columns = [*columns, "Escuela"]
+            escuela_col = next((c for c in columns if c.lower() == "escuela"), None)
+            if escuela_col is None:
+                escuela_col = "Escuela"
+                columns = [*columns, escuela_col]
             for row in rows:
                 row["_doc_id"] = doc_id
-                if not str(row.get("Escuela") or "").strip():
-                    row["Escuela"] = escuela_label
+                if not str(row.get(escuela_col) or "").strip():
+                    row[escuela_col] = escuela_label
         else:
             for row in rows:
                 row["_doc_id"] = doc_id
@@ -690,11 +709,19 @@ class CsvCatalogStore:
 
             if sort_by and clean_rows:
                 col_lookup = {_strip_accents(c.lower()): c for c in columns}
-                sort_cols = [
-                    col_lookup.get(_strip_accents(part.strip().lower()), part.strip())
-                    for part in str(sort_by).split(",")
-                    if part.strip()
-                ]
+                sort_cols: list[str] = []
+                for part in str(sort_by).split(","):
+                    norm_part = _strip_accents(part.strip().lower())
+                    if not norm_part:
+                        continue
+                    resolved_col = col_lookup.get(norm_part)
+                    if resolved_col is None:
+                        for alias in _SORT_COLUMN_ALIASES.get(norm_part, ()):
+                            if alias in col_lookup:
+                                resolved_col = col_lookup[alias]
+                                break
+                    if resolved_col and resolved_col not in sort_cols:
+                        sort_cols.append(resolved_col)
                 if sort_cols:
                     clean_rows.sort(
                         key=lambda r: tuple(_compute_cell_sort_key(r.get(c, "")) for c in sort_cols),

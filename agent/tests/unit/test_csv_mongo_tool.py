@@ -956,3 +956,54 @@ async def test_resolve_query_bypasses_llm_planner_for_pure_rules_query(
     assert status is None
     assert items == []
     assert tool.last_planner_status == "no_csv_needed"
+
+
+@pytest.mark.asyncio
+async def test_redesigned_snake_case_spell_csv_no_duplicate_escuela_and_ranks_by_power(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    from dmai_agent.persistence.csv_catalog_store import pick_power_sort_columns
+    from dmai_agent.tools.csv_mongo_tool import resolve_requested_magic_school
+
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    meta = await store.import_csv_text(
+        filename="arcane_spells.csv",
+        raw_text=(
+            "id,nombre,escuela,tipo,utilidad,tipo_hechizo,efecto,ranuras_hechizo,recurso_tipo,coste_recurso,acciones,ataque_oportunidad,canalizable,turnos,enfriamiento,descripcion\n"
+            "spell:arcano:afiladura,Afiladura mágica,arcano,Transmutación,Ofensiva,Truco,+1 Daño,1,Maná,0,1,false,false,2,0,Truco básico.\n"
+            "spell:arcano:meteoro,Meteoro,arcano,Evocación,Ofensiva,Cataclismo,4d10,4,Maná,12,3,true,false,0,5,Gran meteoro.\n"
+            "spell:arcano:bola,Bola de fuego,arcano,Evocación,Ofensiva,Básico,1d8,2,Maná,5,2,true,false,0,2,Bola ígnea.\n"
+        ),
+    )
+
+    assert "escuela" in meta["columns"]
+    assert "Escuela" not in meta["columns"]
+    assert pick_power_sort_columns(meta["columns"])[:3] == [
+        "tipo_hechizo",
+        "coste_recurso",
+        "ranuras_hechizo",
+    ]
+
+    # School resolution matches human names against raw lowercase/snake_case slugs
+    schools = await store.list_distinct_values("spells", "Escuela")
+    assert schools == ["arcano"]
+    status, filt = resolve_requested_magic_school("lista 5 hechizos de magia arcana", schools)
+    assert status == "registered"
+    assert filt == {"Escuela": "arcano"}
+
+    # Ranking with canonical and legacy sort_by aliases puts Cataclismo ahead of Truco
+    _, rows_canonical = await store.query_collection(
+        "spells",
+        sort_by="tipo_hechizo,coste_recurso",
+        sort_order="desc",
+        limit=3,
+    )
+    assert [r["nombre"] for r in rows_canonical] == ["Meteoro", "Bola de fuego", "Afiladura mágica"]
+
+    _, rows_legacy_alias = await store.query_collection(
+        "spells",
+        sort_by="Tipo de hechizo,Maná",
+        sort_order="desc",
+        limit=3,
+    )
+    assert [r["nombre"] for r in rows_legacy_alias] == ["Meteoro", "Bola de fuego", "Afiladura mágica"]

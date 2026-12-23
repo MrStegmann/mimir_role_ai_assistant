@@ -124,14 +124,14 @@ def infer_tipo(doc_id: str, section_path: str = "", row: Mapping[str, str] | Non
 
     probe = _strip_accents(f"{doc_id} {section_path}")
     if row:
-        row_keys = {_strip_accents(k) for k in row.keys() if k}
+        row_keys = {_strip_accents(k).replace(" ", "_") for k in row.keys() if k}
         if "rasgo" in row_keys:
             return "rasgo"
-        if "tipo de hechizo" in row_keys or "ranuras de hechizo" in row_keys:
+        if "tipo_de_hechizo" in row_keys or "tipo_hechizo" in row_keys or "ranuras_de_hechizo" in row_keys or "ranuras_hechizo" in row_keys:
             return "hechizo"
         if "personaje" in row_keys:
             return "heroica"
-        if "coste de ranuras" in row_keys:
+        if "coste_de_ranuras" in row_keys:
             return "habilidad"
 
     if any(k in probe for k in ("spell", "hechizo", "grimorio", "conjuro")):
@@ -218,8 +218,13 @@ def infer_nivel_rango(
 ) -> str:
     """Infer nivel_rango from CSV row fields or Markdown heading/text with 'general' fallback."""
     if row:
-        for col in ("Tipo de hechizo", "Niveles", "Nivel", "Rango", "Tipo"):
-            val = row.get(col)
+        norm_row = {
+            _strip_accents(k).replace(" ", "_"): v
+            for k, v in row.items()
+            if k
+        }
+        for col in ("tipo_de_hechizo", "tipo_hechizo", "niveles", "nivel", "rango", "tipo"):
+            val = norm_row.get(col)
             if val and val.strip() and val.strip() != "-":
                 return val.strip()
 

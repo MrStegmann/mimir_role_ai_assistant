@@ -275,18 +275,3 @@ def test_format_single_and_list_spell_support_redesigned_snake_case_schema() -> 
     table = format_spell_list([doc])
     assert "| Afiladura mágica | Magia Arcana | Transmutación | Truco | 0 (Maná) | Ofensiva |" in table
     assert "No especificado en el manual" not in table
-
-
-def test_analytical_calculation_and_audit_query_bypasses_csv_planner_and_formatter() -> None:
-    from dmai_agent.graph.spell_formatter import is_analytical_or_rules_query
-    from dmai_agent.tools.csv_mongo_tool import MongoCsvTool
-
-    tc_c01 = "Calcula el IPB y audita un hechizo con M=4, AC=2, N=1 sin compensación."
-    assert is_analytical_or_rules_query(tc_c01) is True
-    assert MongoCsvTool._has_csv_planner_signal(tc_c01) is False
-    docs = [_make_csv_spell("1", "Escudo de Tierra")]
-    assert try_format_spell_response(tc_c01, docs) is None
-
-    listing_with_math = "Lista los 5 hechizos con coste >= 20"
-    assert is_analytical_or_rules_query(listing_with_math) is False
-    assert MongoCsvTool._has_csv_planner_signal(listing_with_math) is True

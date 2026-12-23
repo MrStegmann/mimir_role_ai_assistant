@@ -222,33 +222,6 @@ class Settings(BaseSettings):
         ),
         description="Timeout de la recuperación Qdrant por consulta (> 0).",
     )
-    rules_rag_draft_num_predict: int = Field(
-        default=1536,
-        ge=128,
-        le=8192,
-        validation_alias=AliasChoices(
-            "RULES_RAG_DRAFT_NUM_PREDICT", "rules_rag_draft_num_predict"
-        ),
-        description="Presupuesto num_predict para borrador y regeneración en rules_rag.",
-    )
-    rules_rag_fidelity_num_predict: int = Field(
-        default=2048,
-        ge=256,
-        le=8192,
-        validation_alias=AliasChoices(
-            "RULES_RAG_FIDELITY_NUM_PREDICT", "rules_rag_fidelity_num_predict"
-        ),
-        description="Presupuesto num_predict para verificación de fidelidad en rules_rag.",
-    )
-    csv_planner_num_predict: int = Field(
-        default=256,
-        ge=64,
-        le=2048,
-        validation_alias=AliasChoices(
-            "CSV_PLANNER_NUM_PREDICT", "csv_planner_num_predict"
-        ),
-        description="Presupuesto num_predict para el planner LLM CSV en MongoCsvTool.",
-    )
 
     # Concurrency Control & Observability (Sprint 5)
     inference_max_concurrency: int = Field(

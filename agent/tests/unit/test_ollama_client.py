@@ -7,13 +7,11 @@ import httpx
 import pytest
 
 from dmai_agent.llm.ollama_client import (
-    TRUNCATION_NOTICE,
     DeterministicLLMClient,
     OllamaConnectionError,
     OllamaLLMClient,
     OllamaResponseError,
     OllamaTimeoutError,
-    OllamaTruncatedError,
 )
 
 
@@ -323,68 +321,3 @@ async def test_deterministic_adapter_preserves_explicit_profile_parameters() -> 
         "think": False,
         "options": {"repeat_penalty": 1.1, "num_predict": 300},
     }
-
-
-@pytest.mark.asyncio
-async def test_ollama_client_raises_truncated_error_for_structured_format_without_notice() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "model": "qwen3.5:4b",
-                "done_reason": "length",
-                "message": {"role": "assistant", "content": '{"checks": [{"claim": "parcial"'},
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-        client = OllamaLLMClient(
-            base_url="http://localhost:11434",
-            model="qwen3.5:4b",
-            http_client=http_client,
-        )
-        with pytest.raises(OllamaTruncatedError) as exc_info:
-            await client.generate(
-                "SYS",
-                "USER",
-                format={"type": "object", "properties": {"checks": {"type": "array"}}},
-            )
-
-    assert TRUNCATION_NOTICE.strip() not in str(exc_info.value)
-    assert isinstance(exc_info.value, OllamaResponseError)
-
-
-@pytest.mark.asyncio
-async def test_ollama_client_logs_bounded_http_error_excerpt_and_options() -> None:
-    from loguru import logger
-
-    records: list[dict[str, object]] = []
-    sink_id = logger.add(lambda msg: records.append(msg.record["extra"]), level="ERROR")
-    long_error = "bad request detail " + ("x" * 600)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400, text=long_error)
-
-    try:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
-            client = OllamaLLMClient(
-                base_url="http://localhost:11434",
-                model="qwen3.5:4b",
-                http_client=http_client,
-            )
-            with pytest.raises(OllamaResponseError):
-                await client.generate(
-                    "SYS",
-                    "USER PROMPT",
-                    options={"num_predict": 1536},
-                )
-    finally:
-        logger.remove(sink_id)
-
-    assert records
-    extra = records[0]
-    excerpt = str(extra.get("response_excerpt", ""))
-    assert "bad request detail" in excerpt
-    assert len(excerpt) <= 401
-    assert extra.get("prompt_chars") == len("SYS") + len("USER PROMPT")
-    assert extra.get("options") == {"temperature": 0.0, "num_predict": 1536}

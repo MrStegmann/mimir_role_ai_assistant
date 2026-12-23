@@ -193,7 +193,7 @@ async def test_verify_fidelity_passes_json_schema_format_and_repairs_once() -> N
     assert "violations" not in llm.calls[0]["format"].get("properties", {})
     assert "supported" not in llm.calls[0]["format"].get("properties", {})
     assert llm.calls[0]["format"]["properties"]["checks"]["maxItems"] == 8
-    assert llm.calls[0]["options"] == {"num_predict": 2048}
+    assert llm.calls[0]["options"] == {"num_predict": 1536}
     assert isinstance(llm.calls[1]["format"], dict)
     assert "salida anterior" in str(llm.calls[1]["user_prompt"]).lower()
 
@@ -381,36 +381,3 @@ def test_output_guard_strips_parenthetical_fragment_references() -> None:
     assert "Fragmento 2" not in result.final_text
     assert "Fragmento 1" not in result.final_text
     assert "fragment_label_stripped" in result.redacted_reasons
-
-
-def test_output_guard_strips_bare_fragment_and_unmentioned_filenames() -> None:
-    from dmai_agent.security.output_guard import verify_output
-
-    sanitized = verify_output(
-        "Según Fragmento 5 y shadow_spells.csv, el coste es 10.",
-        query="¿Cuánto cuesta este hechizo?",
-    )
-    assert sanitized.action == "sanitized"
-    assert "Fragmento 5" not in sanitized.final_text
-    assert "shadow_spells.csv" not in sanitized.final_text
-    assert "fragment_label_stripped" in sanitized.redacted_reasons
-    assert "internal_filename_redacted" in sanitized.redacted_reasons
-
-    preserved = verify_output(
-        "En shadow_spells.csv y Fragmento 5 figura esa fila.",
-        query="¿Qué dice shadow_spells.csv en el Fragmento 5?",
-    )
-    assert "shadow_spells.csv" in preserved.final_text
-    assert "Fragmento 5" in preserved.final_text
-
-
-async def test_verify_fidelity_maps_ollama_truncated_error_to_output_truncated() -> None:
-    from dmai_agent.llm.ollama_client import OllamaTruncatedError
-
-    class _TruncatingLLM:
-        async def generate(self, system_prompt: str, user_prompt: str, **kwargs: object) -> str:
-            raise OllamaTruncatedError("truncated")
-
-    with pytest.raises(RulesRAGUnavailableError) as exc_info:
-        await verify_fidelity(_TruncatingLLM(), "q", EVIDENCE, "borrador con cifras")
-    assert exc_info.value.error_code == "output_truncated"

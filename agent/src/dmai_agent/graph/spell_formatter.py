@@ -31,11 +31,6 @@ _ANALYTICAL_QUERY_RE = re.compile(
     r"que\s+caracteristica\w*|"
     r"distingue\w*|diferencia\w*|respecto\s+a|en\s+comparacion|"
     r"por\s+que|"
-    r"calcul\w*|"
-    r"audit\w*|"
-    r"ipb|"
-    r"sin\s+compensacion|"
-    r"(?:m|ac|n)\s*=\s*\d|"
     r"si\s+(?:se\s+)?(?:emplea|usa|utiliza|falla|fallo|lanza|estoy|tengo|recibo)|"
     r"si\s+solo\s+tengo|"
     r"cuando\s+(?:se\s+)?(?:emplea|usa|utiliza|falla|fallo|lanza)|"
@@ -290,18 +285,10 @@ def has_spell_intent(query: str) -> bool:
 
 
 def is_analytical_or_rules_query(query: str) -> bool:
-    """Return True if the query asks an analytical, comparative, calculation, or audit question."""
+    """Return True if the query asks an analytical, comparative, or conditional mechanics question."""
     if not query:
         return False
-    norm = _strip_accents(query)
-    if _ANALYTICAL_QUERY_RE.search(norm):
-        return True
-    if not is_spell_list_query(query):
-        from dmai_agent.tools.math_tool import has_math_signal
-
-        if has_math_signal(query):
-            return True
-    return False
+    return bool(_ANALYTICAL_QUERY_RE.search(_strip_accents(query)))
 
 
 def is_structured_csv_spell(doc: SearchResult) -> bool:

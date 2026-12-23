@@ -20,26 +20,6 @@ TRUNCATION_NOTICE = (
 MAX_OLLAMA_NUM_CTX = 8192
 _ALLOWED_OLLAMA_OPTIONS = frozenset({"num_predict", "repeat_penalty", "top_k", "top_p", "num_ctx"})
 _DANGLING_TAIL_RE = re.compile(r"\n+(?:[-*•]\s*|#{1,6}\s*|\*\*[^*\n]+:\*\*\s*)$")
-_HTTP_ERROR_EXCERPT_MAX_CHARS = 400
-
-
-def _format_http_error_excerpt(response: httpx.Response | None) -> str:
-    """Return a bounded, whitespace-collapsed excerpt of an HTTP error response body."""
-    if response is None:
-        return ""
-    try:
-        raw_text = response.text
-    except Exception:  # noqa: BLE001
-        return ""
-    collapsed = " ".join(str(raw_text or "").split())
-    if len(collapsed) <= _HTTP_ERROR_EXCERPT_MAX_CHARS:
-        return collapsed
-    return collapsed[:_HTTP_ERROR_EXCERPT_MAX_CHARS] + "…"
-
-
-def _messages_char_count(messages: list[dict[str, Any]]) -> int:
-    """Return approximate character count of messages without logging raw prompt text."""
-    return sum(len(str(msg.get("content") or "")) for msg in messages if isinstance(msg, dict))
 
 
 def _build_ollama_options(
@@ -115,10 +95,6 @@ class OllamaConnectionError(OllamaClientError):
 
 class OllamaResponseError(OllamaClientError):
     """Raised when Ollama returns an unexpected HTTP status or malformed payload."""
-
-
-class OllamaTruncatedError(OllamaResponseError):
-    """Raised when a structured (``format``) Ollama response stops with ``done_reason='length'``."""
 
 
 class OllamaLLMClient:
@@ -233,15 +209,10 @@ class OllamaLLMClient:
             ) from exc
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code if exc.response is not None else "unknown"
-            error_excerpt = _format_http_error_excerpt(exc.response)
             logger.error(
                 "Error HTTP desde Ollama /api/chat",
                 status_code=status_code,
                 model=self.model,
-                response_excerpt=error_excerpt,
-                prompt_chars=_messages_char_count(payload["messages"]),
-                options=payload.get("options"),
-                has_format=format is not None,
             )
             raise OllamaResponseError(
                 f"Ollama devolvió un estado HTTP inesperado ({status_code})."
@@ -275,12 +246,7 @@ class OllamaLLMClient:
                 "Respuesta de Ollama truncada por límite de longitud (done_reason='length')",
                 model=self.model,
                 response_chars=len(cleaned_content),
-                has_format=format is not None,
             )
-            if format is not None:
-                raise OllamaTruncatedError(
-                    "La respuesta estructurada de Ollama alcanzó el límite de longitud (done_reason='length')."
-                )
             return _clean_truncated_response(cleaned_content)
 
         return cleaned_content
@@ -344,15 +310,6 @@ class OllamaLLMClient:
                 ) from exc
             except httpx.HTTPStatusError as exc:
                 status_code = exc.response.status_code if exc.response is not None else "unknown"
-                error_excerpt = _format_http_error_excerpt(exc.response)
-                logger.error(
-                    "Error HTTP desde Ollama /api/chat en tool calling",
-                    status_code=status_code,
-                    model=self.model,
-                    response_excerpt=error_excerpt,
-                    prompt_chars=_messages_char_count(messages),
-                    options=resolved_options,
-                )
                 raise OllamaResponseError(
                     f"Ollama devolvió un estado HTTP inesperado ({status_code}) en tool calling."
                 ) from exc

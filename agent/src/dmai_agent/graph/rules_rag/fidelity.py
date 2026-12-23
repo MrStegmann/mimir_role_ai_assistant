@@ -19,10 +19,10 @@ from dmai_agent.graph.rules_rag.errors import RulesRAGUnavailableError
 from dmai_agent.graph.rules_rag.prompts import FIDELITY_SYSTEM_PROMPT, build_fidelity_user_prompt
 from dmai_agent.graph.rules_rag.schemas import FidelityVerdict, UnsupportedClaim
 from dmai_agent.graph.rules_rag.structured_output import StructuredOutputError, extract_structured_output
-from dmai_agent.llm.ollama_client import call_llm_generate
+from dmai_agent.llm.ollama_client import OllamaTruncatedError, call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
 
-_FIDELITY_NUM_PREDICT = 1536
+_FIDELITY_NUM_PREDICT = 2048
 _RAW_PREVIEW_MAX_CHARS = 300
 _MIN_REPAIR_TIMEOUT_SECONDS = 15.0
 
@@ -32,9 +32,9 @@ class _ClaimAuditItem(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    claim: str = Field(..., min_length=1)
+    claim: str = Field(..., min_length=1, description="Afirmación breve auditada.")
     status: Literal["supported", "contradicted", "invented"]
-    reason: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1, description="Justificación concisa (1 frase breve).")
     evidence_refs: list[str] = Field(default_factory=list)
 
 
@@ -43,7 +43,11 @@ class _FidelityAuditOutput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    checks: list[_ClaimAuditItem] = Field(default_factory=list, max_length=8)
+    checks: list[_ClaimAuditItem] = Field(
+        default_factory=list,
+        max_length=8,
+        description="Prioriza hallazgos contradicted/invented y controles numéricos clave.",
+    )
     notes: str | None = None
 
 
@@ -80,6 +84,7 @@ async def verify_fidelity(
     inference_gate: InferenceGate | None = None,
     timeout_seconds: float = 20.0,
     context_max_chars: int | None = None,
+    num_predict: int = _FIDELITY_NUM_PREDICT,
 ) -> FidelityVerdict:
     """Audit every rule/number/cost/roll/effect against the evidence; invalid output is FR-020."""
     if not isinstance(draft, str) or not draft.strip():
@@ -111,7 +116,7 @@ async def verify_fidelity(
                     user_prompt,
                     temperature=0.0,
                     think=False,
-                    options={"num_predict": _FIDELITY_NUM_PREDICT},
+                    options={"num_predict": int(num_predict)},
                     format=verdict_schema,
                 )
 
@@ -121,6 +126,8 @@ async def verify_fidelity(
             raise RulesRAGUnavailableError("inference_busy", str(exc)) from exc
         except asyncio.TimeoutError as exc:
             raise RulesRAGUnavailableError("inference_timeout", "fidelity timeout") from exc
+        except OllamaTruncatedError as exc:
+            raise RulesRAGUnavailableError("output_truncated", str(exc)) from exc
         except RulesRAGUnavailableError:
             raise
         except Exception as exc:  # noqa: BLE001 - fail-closed FR-020

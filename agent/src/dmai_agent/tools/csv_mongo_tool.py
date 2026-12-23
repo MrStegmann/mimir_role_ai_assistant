@@ -413,9 +413,16 @@ def build_csv_row_search_result(
 class MongoCsvTool:
     """Tool allowing the LLM to inspect and query CSV collections stored in MongoDB."""
 
-    def __init__(self, store: CsvCatalogStore, *, max_rows_per_query: int = 15) -> None:
+    def __init__(
+        self,
+        store: CsvCatalogStore,
+        *,
+        max_rows_per_query: int = 15,
+        planner_num_predict: int = 256,
+    ) -> None:
         self.store = store
         self.max_rows_per_query = max(1, min(int(max_rows_per_query), 50))
+        self.planner_num_predict = max(64, min(int(planner_num_predict), 2048))
 
     @staticmethod
     def get_tool_definitions() -> list[dict[str, Any]]:
@@ -1060,6 +1067,8 @@ class MongoCsvTool:
             return False
         if MongoCsvTool._is_pure_attribute_talent_query(query):
             return False
+        if is_analytical_or_rules_query(query) and not is_spell_list_query(query):
+            return False
         if is_spell_list_query(query):
             return True
         return bool(
@@ -1195,7 +1204,7 @@ class MongoCsvTool:
                             max_tool_rounds=3,
                             temperature=0.0,
                             think=False,
-                            options={"num_predict": 256},
+                            options={"num_predict": self.planner_num_predict},
                             should_stop=lambda: bool(collected_evidence),
                         )
 
@@ -1230,7 +1239,7 @@ class MongoCsvTool:
                         user_prompt,
                         temperature=0.0,
                         think=False,
-                        options={"num_predict": 256},
+                        options={"num_predict": self.planner_num_predict},
                     )
 
             raw = await asyncio.wait_for(_run_json(), timeout=timeout_seconds)
@@ -1329,6 +1338,8 @@ class MongoCsvTool:
 
         explicit_listing = bool(_LISTING_HINT_RE.search(norm_q) or is_spell_list_query(query))
         analytical_query = is_analytical_or_rules_query(query)
+        if analytical_query and not explicit_listing:
+            return [], None
         if has_spell_word and (
             explicit_listing
             or (_RANKING_HINT_RE.search(norm_q) and not analytical_query)

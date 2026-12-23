@@ -477,7 +477,7 @@ async def test_subgraph_forces_deterministic_temperature_for_every_llm_step() ->
     assert llm.thinks[0] is False  # rewrite uses think=False
     assert llm.thinks[1] is False  # generate_draft uses think=False
     assert llm.thinks[2] is False  # fidelity uses think=False
-    assert llm.options_list[1] is not None and llm.options_list[1]["num_predict"] == 1024
+    assert llm.options_list[1] is not None and llm.options_list[1]["num_predict"] == 1536
 
 
 async def test_single_csv_spell_not_contaminated_by_qdrant_chunks() -> None:

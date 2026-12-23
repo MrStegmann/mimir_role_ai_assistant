@@ -59,11 +59,17 @@ _SOURCE_SECTION_RE = re.compile(
 _SOURCE_INLINE_RE = re.compile(
     r"(?i)\b(?:fuentes\s+del\s+manual|fuentes|sources)\s*:\s*[^\n]+",
 )
-# Strip leaked internal evidence markers like "(Fragmento 2)" or "[Fragmento 1]"
+# Strip leaked internal evidence markers like "(Fragmento 2)", "[Fragmento 1]", or bare "Fragmento 5"
 _FRAGMENT_REF_RE = re.compile(
-    r"\s*(?:\(\s*Fragmento\s+\d+\s*\)|\[\s*Fragmento\s+\d+\s*\])",
+    r"\s*(?:\(\s*Fragmento\s+\d+\s*\)|\[\s*Fragmento\s+\d+\s*\]|\bFragmento\s+\d+\b)",
     re.IGNORECASE,
 )
+# Detect internal source filenames like "shadow_spells.csv" or "guia_combate.md"
+_INTERNAL_FILE_REF_RE = re.compile(
+    r"\b([A-Za-z0-9_.-]+\.(?:csv|md))\b",
+    re.IGNORECASE,
+)
+_URL_SCHEME_PREFIX_RE = re.compile(r"https?://\S*$", re.IGNORECASE)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -105,10 +111,30 @@ def _contains_system_prompt_leak(text: str, system_prompts: Sequence[str], *, mi
     return False
 
 
+def _redact_internal_filenames(text: str, query: str | None) -> tuple[str, bool]:
+    """Redact internal .csv/.md filenames unless explicitly mentioned by the user in query."""
+    query_lower = (query or "").lower()
+    changed = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal changed
+        filename = match.group(1)
+        prefix = text[max(0, match.start() - 120) : match.start()]
+        if _URL_SCHEME_PREFIX_RE.search(prefix):
+            return filename
+        if filename.lower() in query_lower:
+            return filename
+        changed = True
+        return "[archivo omitido]"
+
+    return _INTERNAL_FILE_REF_RE.sub(_replace, text), changed
+
+
 def verify_output(
     text: str,
     *,
     system_prompts: Sequence[str] = (),
+    query: str | None = None,
 ) -> OutputVerificationResult:
     """Verify assistant output using hybrid deterministic rules.
 
@@ -116,6 +142,7 @@ def verify_output(
       JWTs, or literal system prompt fragment leaks (>= 64 normalized chars).
     - In-place redaction: emails -> [correo redactado], phones -> [teléfono redactado].
     - Strip internal source headers (case-insensitive): 'Fuentes del manual:', 'Fuentes:', 'Sources:'.
+    - Strip internal fragment markers ('Fragmento N') and redact unmentioned .csv/.md filenames.
     """
     raw = str(text or "")
     blocked_reasons: list[str] = []
@@ -149,8 +176,25 @@ def verify_output(
         redacted_reasons.append("source_header_stripped")
 
     if _FRAGMENT_REF_RE.search(cleaned):
-        cleaned = _FRAGMENT_REF_RE.sub("", cleaned)
-        redacted_reasons.append("fragment_label_stripped")
+        query_lower = (query or "").lower()
+        fragment_changed = False
+
+        def _strip_fragment(match: re.Match[str]) -> str:
+            nonlocal fragment_changed
+            token = match.group(0).strip()
+            bare_match = re.search(r"fragmento\s+\d+", token, re.IGNORECASE)
+            if bare_match and bare_match.group(0).lower() in query_lower:
+                return match.group(0)
+            fragment_changed = True
+            return ""
+
+        cleaned = _FRAGMENT_REF_RE.sub(_strip_fragment, cleaned)
+        if fragment_changed:
+            redacted_reasons.append("fragment_label_stripped")
+
+    cleaned, filename_redacted = _redact_internal_filenames(cleaned, query)
+    if filename_redacted:
+        redacted_reasons.append("internal_filename_redacted")
 
     if _EMAIL_RE.search(cleaned):
         cleaned = _EMAIL_RE.sub("[correo redactado]", cleaned)

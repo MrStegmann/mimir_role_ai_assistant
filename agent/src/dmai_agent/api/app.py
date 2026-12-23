@@ -142,7 +142,10 @@ class AgentRuntime:
         elif hasattr(self.csv_store, "write_serializer"):
             self.csv_store.write_serializer = self.write_serializer
         if self.csv_tool is None:
-            self.csv_tool = MongoCsvTool(store=self.csv_store)
+            self.csv_tool = MongoCsvTool(
+                store=self.csv_store,
+                planner_num_predict=self.settings.csv_planner_num_predict,
+            )
         if getattr(self.workflow, "csv_tool", None) is None:
             self.workflow.csv_tool = self.csv_tool
         if self.rules_search_tool is None:
@@ -237,7 +240,10 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         client=persistence._client,
         write_serializer=write_serializer,
     )
-    csv_tool = MongoCsvTool(store=csv_store)
+    csv_tool = MongoCsvTool(
+        store=csv_store,
+        planner_num_predict=settings.csv_planner_num_predict,
+    )
     rules_search_tool = RulesSearchTool(
         retriever=retriever,
         timeout_seconds=settings.rules_rag_retrieval_timeout_seconds,
@@ -281,6 +287,8 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
         verify_timeout_seconds=settings.rules_rag_verify_timeout_seconds,
         retrieval_timeout_seconds=settings.rules_rag_retrieval_timeout_seconds,
         generation_timeout_seconds=settings.llm_generation_timeout_seconds,
+        draft_num_predict=settings.rules_rag_draft_num_predict,
+        fidelity_num_predict=settings.rules_rag_fidelity_num_predict,
         csv_tool=csv_tool,
         rules_search_tool=rules_search_tool,
         catalog_info_tool=catalog_info_tool,

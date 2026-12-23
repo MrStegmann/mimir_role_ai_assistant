@@ -163,6 +163,8 @@ class RulesRAGSubgraph:
         verify_timeout_seconds: float = 20.0,
         retrieval_timeout_seconds: float = 15.0,
         generation_timeout_seconds: float = 90.0,
+        draft_num_predict: int = 1536,
+        fidelity_num_predict: int = 2048,
         domain_filter: RulesDomainFilter | None = None,
         csv_tool: Any | None = None,
         rules_search_tool: Any | None = None,
@@ -187,6 +189,8 @@ class RulesRAGSubgraph:
         self.verify_timeout_seconds = float(verify_timeout_seconds)
         self.retrieval_timeout_seconds = float(retrieval_timeout_seconds)
         self.generation_timeout_seconds = float(generation_timeout_seconds)
+        self.draft_num_predict = max(128, int(draft_num_predict))
+        self.fidelity_num_predict = max(256, int(fidelity_num_predict))
         self.domain_filter = domain_filter or RulesDomainFilter()
         self.csv_tool = csv_tool
         self.rules_search_tool = rules_search_tool
@@ -557,7 +561,7 @@ class RulesRAGSubgraph:
                         max_tool_rounds=3,
                         temperature=0.1,
                         think=False,
-                        options={"num_predict": 1024, "repeat_penalty": 1.08},
+                        options={"num_predict": self.draft_num_predict, "repeat_penalty": 1.08},
                     )
                     draft = truncate_answer(_strip_latex_math(str(raw)), self.max_answer_chars)
                     return {
@@ -577,6 +581,7 @@ class RulesRAGSubgraph:
             timeout_seconds=self.generation_timeout_seconds,
             max_answer_chars=self.max_answer_chars,
             context_max_chars=self.context_max_chars,
+            num_predict=self.draft_num_predict,
         )
         return {
             "draft": draft,
@@ -604,6 +609,7 @@ class RulesRAGSubgraph:
             inference_gate=self.inference_gate,
             timeout_seconds=self.verify_timeout_seconds,
             context_max_chars=self.context_max_chars,
+            num_predict=self.fidelity_num_predict,
         )
         update: dict[str, Any] = {
             "fidelity": verdict,
@@ -613,7 +619,11 @@ class RulesRAGSubgraph:
             update.update(
                 {
                     "decision": "llm_generated",
-                    "response": self._sources_safe_response(state.get("draft", "")),
+                    "response": self._sources_safe_response(
+                        state.get("draft", ""),
+                        session_key=state.get("session_key"),
+                        query=state.get("query"),
+                    ),
                 }
             )
         elif int(state.get("attempts", 0)) >= self.max_generation_attempts:
@@ -638,6 +648,7 @@ class RulesRAGSubgraph:
             timeout_seconds=self.generation_timeout_seconds,
             max_answer_chars=self.max_answer_chars,
             context_max_chars=self.context_max_chars,
+            num_predict=self.draft_num_predict,
         )
         return {
             "draft": draft,
@@ -709,7 +720,12 @@ class RulesRAGSubgraph:
 
     # --------------------------------------------------------------- helpers
     @staticmethod
-    def _sources_safe_response(draft: str, *, session_key: str | None = None) -> str:
+    def _sources_safe_response(
+        draft: str,
+        *,
+        session_key: str | None = None,
+        query: str | None = None,
+    ) -> str:
         result = verify_output(
             draft or "",
             system_prompts=(
@@ -718,6 +734,7 @@ class RulesRAGSubgraph:
                 QUERY_CONSTRUCTION_SYSTEM_PROMPT,
                 FIDELITY_SYSTEM_PROMPT,
             ),
+            query=query,
         )
         if result.action == "blocked":
             evt = build_harness_event(
@@ -876,6 +893,7 @@ class RulesRAGSubgraph:
                 QUERY_CONSTRUCTION_SYSTEM_PROMPT,
                 FIDELITY_SYSTEM_PROMPT,
             ),
+            query=str(result.get("query") or state.get("query") or ""),
         )
         if guard_result.action != "allow":
             validated["response"] = guard_result.final_text

@@ -22,6 +22,8 @@ from dmai_agent.graph.rules_rag.schemas import UnsupportedClaim
 from dmai_agent.llm.ollama_client import call_llm_generate
 from dmai_agent.rag.schemas import SearchResult
 
+_DRAFT_NUM_PREDICT = 1536
+
 
 _LATEX_TEXT_CMD_RE = re.compile(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]*)\}")
 _LATEX_SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
@@ -132,6 +134,7 @@ async def generate_draft(
     max_answer_chars: int = 1800,
     context_max_chars: int | None = None,
     temperature: float = 0.0,
+    num_predict: int = _DRAFT_NUM_PREDICT,
 ) -> str:
     """Generate the first draft using ONLY the current query and retrieved evidence (no history)."""
     prompt = build_generation_user_prompt(
@@ -147,7 +150,7 @@ async def generate_draft(
         timeout_seconds=timeout_seconds,
         temperature=temperature,
         think=False,
-        options={"num_predict": 1024, "repeat_penalty": 1.08},
+        options={"num_predict": int(num_predict), "repeat_penalty": 1.08},
     )
     return truncate_answer(_strip_latex_math(str(raw)), max_answer_chars)
 
@@ -162,6 +165,7 @@ async def regenerate_once(
     timeout_seconds: float = 120.0,
     max_answer_chars: int = 1800,
     context_max_chars: int | None = None,
+    num_predict: int = _DRAFT_NUM_PREDICT,
 ) -> str:
     """Exactly one stricter regeneration using the same evidence and mandatory corrections."""
     prompt = build_regeneration_user_prompt(
@@ -178,7 +182,7 @@ async def regenerate_once(
         timeout_seconds=timeout_seconds,
         temperature=0.0,
         think=False,
-        options={"num_predict": 1024, "repeat_penalty": 1.08},
+        options={"num_predict": int(num_predict), "repeat_penalty": 1.08},
     )
     return truncate_answer(_strip_latex_math(str(raw)), max_answer_chars)
 

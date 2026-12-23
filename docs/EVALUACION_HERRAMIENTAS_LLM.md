@@ -159,7 +159,7 @@ flowchart TD
 - **Problema que resuelve:** Consultas de conteo o distribución total (ej. **`TC-F01`**: total de talentos por atributo, o cuántos hechizos existen por escuela/nivel) fallan cuando el RAG recupera solo una parte (`Parte 2/3`).
 - **Alcance de cambios:**
   1. **Extender [csv_mongo_tool.py](file:///d:/Github/DMAI/agent/src/dmai_agent/tools/csv_mongo_tool.py) y [csv_catalog_store.py](file:///d:/Github/DMAI/agent/src/dmai_agent/persistence/csv_catalog_store.py):**
-     - Añadir tool `aggregate_csv_collection(collection, group_by_column, filters)`: devuelve conteo exacto total y desglose agrupado (`count_documents` / pipeline `$group` seguro con lista blanca de columnas validada por `validate_filter_columns`).
+     - Añadir tool `count_catalog_stats(collection, group_by_column, filters, include_distinct)` respaldada por `aggregate_collection(...)` en `CsvCatalogStore`: devuelve conteo exacto total y desglose agrupado (`count_documents` / pipeline `$group` seguro con lista blanca de columnas validada por `validate_filter_columns`).
      - Añadir una opción de `distinct_values` reutilizando `list_distinct_values` ya existente en `CsvCatalogStore`.
   2. **Integración:** disponible automáticamente en `MongoCsvTool.get_tool_definitions()` sin cambiar `app.py` ni `subgraph.py`.
 - **Impacto en ingesta:** Ninguno (opera directamente sobre las colecciones MongoDB actuales).

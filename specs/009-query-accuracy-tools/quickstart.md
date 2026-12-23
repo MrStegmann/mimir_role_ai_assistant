@@ -52,5 +52,5 @@ After deployment with the live stack:
 1. Ask a source-inventory question (*"¿Qué manuales y fuentes tienes disponibles?"*) → verify grouped deterministic response in `< 1 s` with no paths or filenames.
 2. Ask a rule vs. example collision question (equivalent to `TC-D01`) and a combat-interruption question (equivalent to `TC-B02`) → verify normative rules are cited without contamination.
 3. Ask a formula/dice-average question (equivalent to `TC-C01` / `TC-C02` / `TC-D03`) → verify exact result with concise plain-text steps and no LaTeX.
-4. Ask a global catalog count question (equivalent to `TC-F01`) → verify exact total and grouped breakdown in `< 1.5 s`.
+4. Ask a global catalog count question (equivalent to `TC-F01`) → verify exact total and grouped breakdown, with deterministic `count_catalog_stats` tool execution completing in `< 1.5 s` (end-to-end latency includes LLM planner/synthesis unless short-circuited).
 5. Run the 19-case calibration suite and compare against Corrida 5 baseline (`23/38` strict, `31/38` benevolent, `937.6 s`) to verify **SC-001** (`>= 30/38` strict, `>= 35/38` benevolent) and **SC-005** (`<= 840 s`).

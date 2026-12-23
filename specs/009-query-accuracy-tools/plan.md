@@ -29,7 +29,7 @@ Add four deterministic, zero-downtime query accuracy tools inside `api-agent` (`
 
 **Performance Goals**:
 - `list_manual_sources`: `< 1 s` (`llm_invoked=False`)
-- `count_catalog_stats`: `< 1.5 s`
+- `count_catalog_stats`: `< 1.5 s` (deterministic tool execution; end-to-end chat latency includes LLM planner/synthesis unless short-circuited)
 - Reference 19-case calibration suite: `>= 30/38` strict (from `23/38`), `>= 35/38` benevolent (from `31/38`), total duration `<= 840 s` (from `937.6 s`)
 
 **Constraints**:

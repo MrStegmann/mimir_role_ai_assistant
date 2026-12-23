@@ -48,6 +48,8 @@ class _StaticLLMClient:
         (r"Valores: $M = 0, N = -2$.", "Valores: M = 0, N = -2."),
         (r"Ajuste $M = 4, AC = 1, N = -2$ aplicado.", "Ajuste M = 4, AC = 1, N = -2 aplicado."),
         (r"Fórmula: $$\text{IPB} = M + AC + N$$", "Fórmula: IPB = M + AC + N"),
+        (r"Faltan $AC$ y $N$ para calcular $IPB = M + AC + N$.", "Faltan AC y N para calcular IPB = M + AC + N."),
+        (r"Con $M$ alto requiere 2–3 acciones.", "Con M alto requiere 2–3 acciones."),
         (r"Solo \text{texto plano} sin dólares.", "Solo texto plano sin dólares."),
         ("Cuesta $100 y luego $50 en monedas.", "Cuesta $100 y luego $50 en monedas."),
         ("Cuesta $10 y luego $20.", "Cuesta $10 y luego $20."),

@@ -38,8 +38,13 @@ _LATEX_SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
 _LATEX_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
 _LATEX_CMD_INLINE_RE = re.compile(r"\$([^$\n]*\\[a-zA-Z]+[^$\n]*)\$")
 _LATEX_ASSIGN_TERM = r"[A-Za-z_]{1,4}\s*[=<>≤≥]\s*[+-]?\d+(?:[.,]\d+)?"
+_LATEX_SYMBOLIC_EQ = r"[A-Za-z_]{1,6}(?:\s*[=<>≤≥+\-×·/]\s*[+-]?[A-Za-z0-9_.,]+)+"
+_LATEX_SYMBOLIC_VAR = r"[A-Z][A-Za-z0-9_]{0,3}"
 _LATEX_SIMPLE_INLINE_RE = re.compile(
-    rf"\$([+-]?\d+(?:[.,]\d+)?(?:[dD]\d+)?(?:\s*[+\-×=<>≤≥]\s*[+-]?[\w.,]+)*|{_LATEX_ASSIGN_TERM}(?:\s*,\s*{_LATEX_ASSIGN_TERM})*)\$"
+    rf"\$([+-]?\d+(?:[.,]\d+)?(?:[dD]\d+)?(?:\s*[+\-×=<>≤≥]\s*[+-]?[\w.,]+)*"
+    rf"|{_LATEX_ASSIGN_TERM}(?:\s*,\s*{_LATEX_ASSIGN_TERM})*"
+    rf"|{_LATEX_SYMBOLIC_EQ}"
+    rf"|{_LATEX_SYMBOLIC_VAR})\$"
 )
 
 

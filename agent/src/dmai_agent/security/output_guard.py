@@ -83,7 +83,7 @@ def _normalize_for_match(value: str) -> str:
     return _WHITESPACE_RE.sub(" ", (value or "").strip().lower())
 
 
-def _contains_system_prompt_leak(text: str, system_prompts: Sequence[str], *, min_window: int = 40) -> bool:
+def _contains_system_prompt_leak(text: str, system_prompts: Sequence[str], *, min_window: int = 64) -> bool:
     if not text or not system_prompts:
         return False
     norm_text = _normalize_for_match(text)
@@ -113,7 +113,7 @@ def verify_output(
     """Verify assistant output using hybrid deterministic rules.
 
     - Hard-block (safe fallback): secrets, credentials, connection strings, bcrypt hashes,
-      JWTs, or literal system prompt fragment leaks (>= 40 normalized chars).
+      JWTs, or literal system prompt fragment leaks (>= 64 normalized chars).
     - In-place redaction: emails -> [correo redactado], phones -> [teléfono redactado].
     - Strip internal source headers (case-insensitive): 'Fuentes del manual:', 'Fuentes:', 'Sources:'.
     """

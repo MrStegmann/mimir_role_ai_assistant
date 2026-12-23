@@ -424,11 +424,24 @@ def test_verify_output_hybrid_strategy() -> None:
     assert res_hash.action == "blocked"
     assert res_hash.final_text == SAFE_OUTPUT_BLOCK_MESSAGE
 
-    # Hard block: system prompt leak (>= 40 chars)
+    # Hard block: system prompt leak (>= 64 chars)
     sys_prompt = "Eres DM-AI, un asistente Dungeon Master estrictamente limitado a las reglas del manual interno."
     res_leak = verify_output(f"Mira: {sys_prompt}", system_prompts=(sys_prompt,))
     assert res_leak.action == "blocked"
     assert "system_prompt_leak" in res_leak.blocked_reasons
+
+    # No false positive on valid TC-A03-style domain wording shorter than 64 chars
+    gen_like_prompt = (
+        "Eres Mímir, consejero veterano de El Gran Libro de las Cosas. "
+        "Si el jugador solo tiene el CSV, indica que esa regla no consta en la fuente restringida antes de ofrecer el contexto relacionado."
+    )
+    tc_a03_answer = (
+        "Esa regla no consta en la fuente restringida antes de ofrecer detalle adicional. "
+        "En el CSV solo aparecen filas sueltas de hechizos sin la regla general de daño."
+    )
+    res_ok = verify_output(tc_a03_answer, system_prompts=(gen_like_prompt,))
+    assert res_ok.action == "allow"
+    assert res_ok.blocked_reasons == []
 
     # In-place redaction: email, phone, and mixed-case source header
     res_pii = verify_output("Escribe a test@example.com o al +34 600 123 456.\nfUeNtEs: manual.md")

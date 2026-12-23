@@ -59,6 +59,11 @@ _SOURCE_SECTION_RE = re.compile(
 _SOURCE_INLINE_RE = re.compile(
     r"(?i)\b(?:fuentes\s+del\s+manual|fuentes|sources)\s*:\s*[^\n]+",
 )
+# Strip leaked internal evidence markers like "(Fragmento 2)" or "[Fragmento 1]"
+_FRAGMENT_REF_RE = re.compile(
+    r"\s*(?:\(\s*Fragmento\s+\d+\s*\)|\[\s*Fragmento\s+\d+\s*\])",
+    re.IGNORECASE,
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -142,6 +147,10 @@ def verify_output(
     elif _SOURCE_INLINE_RE.search(cleaned):
         cleaned = _SOURCE_INLINE_RE.sub("", cleaned)
         redacted_reasons.append("source_header_stripped")
+
+    if _FRAGMENT_REF_RE.search(cleaned):
+        cleaned = _FRAGMENT_REF_RE.sub("", cleaned)
+        redacted_reasons.append("fragment_label_stripped")
 
     if _EMAIL_RE.search(cleaned):
         cleaned = _EMAIL_RE.sub("[correo redactado]", cleaned)

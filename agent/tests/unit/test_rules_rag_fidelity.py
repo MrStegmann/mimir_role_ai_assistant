@@ -272,3 +272,64 @@ def test_evidence_prompts_respect_context_max_chars() -> None:
     assert "Regla 3." not in gen_prompt
     assert "Regla 0." in fid_prompt
     assert "Regla 3." not in fid_prompt
+
+
+def test_evidence_prompts_include_version_and_forbid_cross_version_contamination() -> None:
+    from dmai_agent.graph.rules_rag.prompts import (
+        FIDELITY_SYSTEM_PROMPT,
+        GENERATION_SYSTEM_PROMPT,
+        build_fidelity_user_prompt,
+        build_generation_user_prompt,
+    )
+
+    items = [
+        SearchResult(
+            chunk_id="chunk-v10",
+            text="Los Jefes tienen protección contra emboscada en Supercrítico.",
+            score=0.88,
+            payload=ChunkPayload(
+                doc_id="guia_reglas",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente="gu_a_oficial_de_reglas_del_sistema_versi_n_1_0.md :: Jefes",
+                version="v1.0",
+            ),
+        ),
+        SearchResult(
+            chunk_id="chunk-v12",
+            text="Las runas se graban antes del combate.",
+            score=0.82,
+            payload=ChunkPayload(
+                doc_id="guia_runas",
+                tipo="regla",
+                categoria="reglas_sistema",
+                nivel_rango="general",
+                fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Grabado",
+                version="v1.2",
+            ),
+        ),
+    ]
+    gen_prompt = build_generation_user_prompt("Compara v1.0 y v1.2", items)
+    fid_prompt = build_fidelity_user_prompt("Compara v1.0 y v1.2", items, "borrador")
+
+    assert "Versión: v1.0" in gen_prompt
+    assert "Versión: v1.2" in gen_prompt
+    assert "(Versión: v1.0)" in fid_prompt
+    assert "(Versión: v1.2)" in fid_prompt
+    assert "misma mecánica" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "fragmento 1" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "restricciones vinculantes" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "versión:" in FIDELITY_SYSTEM_PROMPT.lower()
+
+
+def test_output_guard_strips_parenthetical_fragment_references() -> None:
+    from dmai_agent.security.output_guard import verify_output
+
+    result = verify_output(
+        "El enfriamiento debe superar la duración (Fragmento 2). No es acumulable [Fragmento 1]."
+    )
+    assert result.action == "sanitized"
+    assert "Fragmento 2" not in result.final_text
+    assert "Fragmento 1" not in result.final_text
+    assert "fragment_label_stripped" in result.redacted_reasons

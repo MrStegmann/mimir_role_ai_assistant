@@ -53,7 +53,11 @@ _QUERY_COMBAT_INTERRUPT_RE = re.compile(
     re.IGNORECASE,
 )
 _QUERY_CREATION_RE = re.compile(
-    r"\b(?:crear\s+un\s+hechizo|dise[ñn]ar|balance\s+de\s+hechizos|auditor[ií]a|checklist|ipb)\b",
+    r"\b(?:crear\s+un\s+hechizo|dise[ñn]ar|balance\s+de\s+hechizos|auditor[ií]a|audita|checklist|ipb|m\s*=\s*\d+)\b",
+    re.IGNORECASE,
+)
+_ACTION_LIMIT_RULE_RE = re.compile(
+    r"\b(?:l[ií]mite\s+de\s+acciones|carga\s+de\s+dados|reglas\s+vinculantes\s+de\s+calibraci[oó]n)\b",
     re.IGNORECASE,
 )
 _CREATION_WORKFLOW_RE = re.compile(
@@ -113,14 +117,22 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
         adjustment += 0.055
 
     raw_text = item.text or ""
+    raw_lower = raw_text.lower()
     if _QUERY_COUNT_RE.search(joined_query) and (
         _OVERVIEW_HEADER_RE.search(fuente)
+        or "42 talentos" in raw_lower
         or (
-            "atributos principales" in raw_text.lower()
-            and "talentos asociados" in raw_text.lower()
+            "atributos principales" in raw_lower
+            and "talentos asociados" in raw_lower
         )
     ):
-        adjustment += 0.06
+        adjustment += 0.08
+
+    if _QUERY_CREATION_RE.search(joined_query) and (
+        _ACTION_LIMIT_RULE_RE.search(fuente)
+        or _ACTION_LIMIT_RULE_RE.search(raw_text)
+    ):
+        adjustment += 0.08
 
     if (
         _RUNA_WORD_RE.search(joined_query)

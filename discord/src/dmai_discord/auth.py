@@ -12,7 +12,7 @@ AuthReason = Literal["ok", "not_in_guild", "missing_role", "guild_unavailable", 
 
 
 class AuthorizationResult(BaseModel):
-    """Structured outcome of checking GUILD_ID membership and PLAYER_ROLE_ID possession."""
+    """Structured outcome of checking guild membership and configured player role possession."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 

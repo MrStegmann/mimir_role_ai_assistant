@@ -23,11 +23,11 @@ class DiscordBotSettings(BaseSettings):
         validation_alias=AliasChoices("DISCORD_TOKEN", "discord_token"),
         description="Token del bot en Discord Developer Portal.",
     )
-    GUILD_ID: int = Field(
-        ...,
+    GUILD_ID: int | None = Field(
+        default=None,
         gt=0,
         validation_alias=AliasChoices("GUILD_ID", "guild_id"),
-        description="ID del servidor de Discord autorizado.",
+        description="Opcional/legado. El bot opera en todos los servidores donde esté invitado.",
     )
     PLAYER_ROLE_ID: int | None = Field(
         default=None,
@@ -132,7 +132,7 @@ class DiscordBotSettings(BaseSettings):
         description="Intervalo mínimo en segundos entre consultas de un mismo usuario (<= 0 desactiva).",
     )
 
-    @field_validator("PLAYER_ROLE_ID", "SPECIALIZED_CHANNEL_ID", mode="before")
+    @field_validator("GUILD_ID", "PLAYER_ROLE_ID", "SPECIALIZED_CHANNEL_ID", mode="before")
     @classmethod
     def _parse_optional_positive_int(cls, value: object) -> object:
         if value is None:
@@ -240,7 +240,7 @@ class DiscordBotSettings(BaseSettings):
         return self.DISCORD_TOKEN
 
     @property
-    def guild_id(self) -> int:
+    def guild_id(self) -> int | None:
         return self.GUILD_ID
 
     @property

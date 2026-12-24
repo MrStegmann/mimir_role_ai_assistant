@@ -34,6 +34,9 @@ SLASH_ADMIN_REQUIRED_MESSAGE = (
 SLASH_UNAUTHORIZED_MESSAGE = (
     "⛔ Acceso denegado. No tienes permisos para ejecutar este comando en este servidor."
 )
+SLASH_SERVER_ONLY_MESSAGE = (
+    "⛔ Este comando solo puede ejecutarse dentro de un servidor de Discord."
+)
 INVALID_CHANNEL_MESSAGE = (
     "⚠️ No se pudo determinar un canal válido. Selecciona un canal con `#` o ejecuta el comando dentro del canal deseado."
 )
@@ -203,21 +206,20 @@ class DMAIDiscordBot(commands.Bot):
             await self.handle_notas_command(interaction)
 
     async def setup_hook(self) -> None:
-        """Initialize MongoDB config/thread/history indexes and sync application commands to GUILD_ID."""
+        """Initialize MongoDB config/thread/history indexes and sync application commands globally."""
         await self.config_store.ensure_indexes()
         await self.thread_store.ensure_indexes()
         await self.history_store.ensure_indexes()
-        guild_obj = discord.Object(id=self.settings.guild_id)
-        self.tree.copy_global_to(guild=guild_obj)
-        await self.tree.sync(guild=guild_obj)
-        logger.info(
-            f"Comandos slash sincronizados con el servidor GUILD_ID={self.settings.guild_id}"
-        )
+        synced = await self.tree.sync()
+        logger.info(f"Comandos slash sincronizados globalmente ({len(synced)} comandos)")
 
     async def on_ready(self) -> None:
         """Log bot readiness when connected to Discord gateway."""
         user_tag = f"{self.user} (ID: {self.user.id})" if self.user else "desconocido"
-        logger.info(f"Bot DMAI conectado en Discord como {user_tag}")
+        logger.info(
+            f"Bot DMAI conectado en Discord como {user_tag} "
+            f"(servidores={len(self._get_guilds())})"
+        )
 
     def close_resources(self) -> None:
         """Close shared or store-owned MongoDB clients cleanly."""
@@ -230,9 +232,17 @@ class DMAIDiscordBot(commands.Bot):
             except Exception:
                 pass
 
-    def _resolve_authorized_guild(self) -> Any | None:
-        """Return the configured Guild object from cache."""
-        return self.get_guild(self.settings.guild_id)
+    def _get_guilds(self) -> list[Any]:
+        """Return all Discord guilds the bot is currently invited to."""
+        return list(getattr(self, "guilds", None) or [])
+
+    @staticmethod
+    def _extract_interaction_guild_id(interaction: Any) -> int | None:
+        """Resolve a positive guild ID from an interaction, or None if invoked outside a server."""
+        raw_guild_id = getattr(interaction, "guild_id", None)
+        if raw_guild_id is None:
+            raw_guild_id = getattr(getattr(interaction, "guild", None), "id", None)
+        return _extract_positive_id(raw_guild_id, _CHANNEL_MENTION_RE)
 
     async def _send_disabled_command_response(self, interaction: Any) -> None:
         """Respond deterministically that the invoked command is currently disabled."""
@@ -244,8 +254,9 @@ class DMAIDiscordBot(commands.Bot):
         channel: Any | None = None,
     ) -> None:
         """Configure the single server channel where Mimir responds. Defaults to current channel if omitted."""
-        if interaction.guild_id != self.settings.guild_id:
-            await interaction.response.send_message(SLASH_UNAUTHORIZED_MESSAGE, ephemeral=True)
+        guild_id = self._extract_interaction_guild_id(interaction)
+        if guild_id is None:
+            await interaction.response.send_message(SLASH_SERVER_ONLY_MESSAGE, ephemeral=True)
             return
 
         if not _is_interaction_admin(interaction):
@@ -269,7 +280,7 @@ class DMAIDiscordBot(commands.Bot):
 
         user_id = getattr(getattr(interaction, "user", None), "id", None)
         record = await self.config_store.set_channel(
-            guild_id=self.settings.guild_id,
+            guild_id=guild_id,
             channel_id=target_channel_id,
             updated_by_user_id=user_id,
         )
@@ -283,7 +294,7 @@ class DMAIDiscordBot(commands.Bot):
             ephemeral=True,
         )
         logger.info(
-            f"Canal configurado via /set-channel: guild_id={self.settings.guild_id}, "
+            f"Canal configurado via /set-channel: guild_id={guild_id}, "
             f"channel_id={target_channel_id}, by_user_id={user_id}"
         )
 
@@ -293,8 +304,9 @@ class DMAIDiscordBot(commands.Bot):
         rol: Any,
     ) -> None:
         """Configure the role required for users to talk to Mimir in both the server channel and DMs."""
-        if interaction.guild_id != self.settings.guild_id:
-            await interaction.response.send_message(SLASH_UNAUTHORIZED_MESSAGE, ephemeral=True)
+        guild_id = self._extract_interaction_guild_id(interaction)
+        if guild_id is None:
+            await interaction.response.send_message(SLASH_SERVER_ONLY_MESSAGE, ephemeral=True)
             return
 
         if not _is_interaction_admin(interaction):
@@ -308,7 +320,7 @@ class DMAIDiscordBot(commands.Bot):
 
         user_id = getattr(getattr(interaction, "user", None), "id", None)
         record = await self.config_store.set_role(
-            guild_id=self.settings.guild_id,
+            guild_id=guild_id,
             role_id=target_role_id,
             updated_by_user_id=user_id,
         )
@@ -322,7 +334,7 @@ class DMAIDiscordBot(commands.Bot):
             ephemeral=True,
         )
         logger.info(
-            f"Rol configurado via /set-rol: guild_id={self.settings.guild_id}, "
+            f"Rol configurado via /set-rol: guild_id={guild_id}, "
             f"role_id={target_role_id}, by_user_id={user_id}"
         )
 
@@ -409,8 +421,16 @@ class DMAIDiscordBot(commands.Bot):
             )
             return
 
-        bot_config = await self.config_store.get_config(self.settings.guild_id)
-        if bot_config is None or not bot_config.is_configured or bot_config.role_id is None:
+        configured_guilds: list[tuple[Any, int]] = []
+        for guild in self._get_guilds():
+            guild_id = getattr(guild, "id", None)
+            if not isinstance(guild_id, int) or isinstance(guild_id, bool) or guild_id <= 0:
+                continue
+            bot_config = await self.config_store.get_config(guild_id)
+            if bot_config is not None and bot_config.is_configured and bot_config.role_id is not None:
+                configured_guilds.append((guild, bot_config.role_id))
+
+        if not configured_guilds:
             logger.info(
                 f"DM bloqueado por falta de configuración inicial "
                 f"(channel_id={channel_id}, user_id={message.author.id}, "
@@ -419,17 +439,24 @@ class DMAIDiscordBot(commands.Bot):
             await message.channel.send(CONFIG_REQUIRED_MESSAGE)
             return
 
-        guild = self._resolve_authorized_guild()
-        auth_result = await check_player_authorization(
-            guild=guild,
-            user_id=message.author.id,
-            player_role_id=bot_config.role_id,
-        )
-        if not auth_result.authorized:
+        authorized = False
+        last_reason = "not_in_guild"
+        for guild, role_id in configured_guilds:
+            auth_result = await check_player_authorization(
+                guild=guild,
+                user_id=message.author.id,
+                player_role_id=role_id,
+            )
+            if auth_result.authorized:
+                authorized = True
+                break
+            last_reason = auth_result.reason
+
+        if not authorized:
             logger.info(
                 f"DM rechazado por autorización "
                 f"(channel_id={channel_id}, user_id={message.author.id}, "
-                f"reason={auth_result.reason})"
+                f"reason={last_reason})"
             )
             await message.channel.send(DM_ACCESS_DENIED_MESSAGE)
             return
@@ -448,13 +475,13 @@ class DMAIDiscordBot(commands.Bot):
         channel_id = getattr(channel, "id", None)
         guild_obj = getattr(message, "guild", None)
         guild_id = getattr(guild_obj, "id", None) or getattr(channel, "guild_id", None)
-        if guild_id is not None and guild_id != self.settings.guild_id:
+        if guild_id is None:
             return
 
         if not content:
             return
 
-        bot_config = await self.config_store.get_config(self.settings.guild_id)
+        bot_config = await self.config_store.get_config(guild_id)
         if bot_config is None or not bot_config.is_configured:
             # If the channel is already set (role missing) or the bot is mentioned, warn deterministically.
             if (bot_config is not None and bot_config.channel_id == channel_id) or self._is_bot_mentioned(message):
@@ -475,7 +502,7 @@ class DMAIDiscordBot(commands.Bot):
             return
 
         assert bot_config.role_id is not None
-        guild = guild_obj or self._resolve_authorized_guild()
+        guild = guild_obj or self.get_guild(guild_id)
         auth_result = await check_player_authorization(
             guild=guild,
             user_id=message.author.id,

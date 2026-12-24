@@ -13,6 +13,7 @@ from dmai_discord.bot import (
     CONFIG_REQUIRED_MESSAGE,
     DM_ACCESS_DENIED_MESSAGE,
     SLASH_ADMIN_REQUIRED_MESSAGE,
+    SLASH_SERVER_ONLY_MESSAGE,
     DMAIDiscordBot,
 )
 from dmai_discord.config import DiscordBotSettings
@@ -69,11 +70,12 @@ def _make_bot(
     fake_mongo_collection: FakeInMemoryCollection,
     fake_history_collection: FakeInMemoryCollection,
     fake_config_collection: FakeInMemoryCollection,
+    guilds: list[FakeGuild] | None = None,
 ) -> tuple[DMAIDiscordBot, MagicMock]:
     env_vars = {
         k: v
         for k, v in test_env_vars.items()
-        if k not in ("PLAYER_ROLE_ID", "SPECIALIZED_CHANNEL_ID")
+        if k not in ("GUILD_ID", "PLAYER_ROLE_ID", "SPECIALIZED_CHANNEL_ID")
     }
     env_vars["USER_COOLDOWN_SECONDS"] = 0.0
     settings = DiscordBotSettings(_env_file=None, **env_vars)
@@ -93,20 +95,34 @@ def _make_bot(
             window_size=settings.session_history_window,
         ),
     )
-    bot.get_guild = MagicMock(return_value=fake_guild)  # type: ignore[method-assign]
+    guild_list = guilds if guilds is not None else [fake_guild]
+    guild_map = {g.id: g for g in guild_list}
+    bot.get_guild = MagicMock(side_effect=lambda gid: guild_map.get(gid))  # type: ignore[method-assign]
+    bot._get_guilds = MagicMock(return_value=guild_list)  # type: ignore[method-assign]
     return bot, agent_client
 
 
-def test_settings_do_not_require_channel_or_role_env(test_env_vars: dict[str, Any]) -> None:
-    """DiscordBotSettings loads cleanly without PLAYER_ROLE_ID or SPECIALIZED_CHANNEL_ID."""
+def test_settings_do_not_require_guild_channel_or_role_env(test_env_vars: dict[str, Any]) -> None:
+    """DiscordBotSettings loads cleanly without GUILD_ID, PLAYER_ROLE_ID, or SPECIALIZED_CHANNEL_ID."""
     env = {
         k: v
         for k, v in test_env_vars.items()
-        if k not in ("PLAYER_ROLE_ID", "SPECIALIZED_CHANNEL_ID")
+        if k not in ("GUILD_ID", "PLAYER_ROLE_ID", "SPECIALIZED_CHANNEL_ID")
     }
     settings = DiscordBotSettings(_env_file=None, **env)
+    assert settings.guild_id is None
     assert settings.player_role_id is None
     assert settings.specialized_channel_id is None
+
+
+def test_settings_accept_empty_guild_id_env(test_env_vars: dict[str, Any]) -> None:
+    """Empty GUILD_ID string parses cleanly as None."""
+    env = {
+        **test_env_vars,
+        "GUILD_ID": "",
+    }
+    settings = DiscordBotSettings(_env_file=None, **env)
+    assert settings.guild_id is None
 
 
 @pytest.mark.asyncio
@@ -362,3 +378,142 @@ async def test_legacy_commands_are_disabled_with_deterministic_message(
     )
     assert channel.created_threads == []
     agent_client.query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_setup_hook_syncs_commands_globally(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+    fake_config_collection: FakeInMemoryCollection,
+) -> None:
+    """setup_hook syncs application commands globally instead of restricting to a single GUILD_ID."""
+    bot, _ = _make_bot(
+        test_env_vars,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+        fake_config_collection,
+    )
+    bot.tree.sync = AsyncMock(return_value=["set-channel", "set-rol"])  # type: ignore[method-assign]
+    bot.tree.copy_global_to = MagicMock()  # type: ignore[method-assign]
+
+    await bot.setup_hook()
+
+    bot.tree.copy_global_to.assert_not_called()
+    bot.tree.sync.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_config_commands_reject_invocation_outside_guild(
+    test_env_vars: dict[str, Any],
+    fake_guild: FakeGuild,
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+    fake_config_collection: FakeInMemoryCollection,
+) -> None:
+    """/set-channel and /set-rol return SLASH_SERVER_ONLY_MESSAGE when invoked without a guild_id."""
+    bot, _ = _make_bot(
+        test_env_vars,
+        fake_guild,
+        fake_mongo_collection,
+        fake_history_collection,
+        fake_config_collection,
+    )
+    admin = _make_admin(9001)
+    dm = FakeDMChannel()
+
+    interaction1 = MagicMock()
+    interaction1.user = admin
+    interaction1.guild = None
+    interaction1.guild_id = None
+    interaction1.channel = dm
+    interaction1.channel_id = dm.id
+    interaction1.response = MagicMock()
+    interaction1.response.send_message = AsyncMock()
+
+    await bot.handle_set_channel_command(interaction1, channel=None)
+    interaction1.response.send_message.assert_awaited_once_with(
+        SLASH_SERVER_ONLY_MESSAGE, ephemeral=True
+    )
+
+    interaction2 = MagicMock()
+    interaction2.user = admin
+    interaction2.guild = None
+    interaction2.guild_id = None
+    interaction2.channel = dm
+    interaction2.channel_id = dm.id
+    interaction2.response = MagicMock()
+    interaction2.response.send_message = AsyncMock()
+
+    await bot.handle_set_rol_command(interaction2, rol=FakeRole(555001))
+    interaction2.response.send_message.assert_awaited_once_with(
+        SLASH_SERVER_ONLY_MESSAGE, ephemeral=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_multi_guild_independent_config_and_dm_authorization(
+    test_env_vars: dict[str, Any],
+    fake_mongo_collection: FakeInMemoryCollection,
+    fake_history_collection: FakeInMemoryCollection,
+    fake_config_collection: FakeInMemoryCollection,
+) -> None:
+    """Bot operates independently in multiple invited guilds with separate configs and authorizes DMs across any configured guild."""
+    guild_a = FakeGuild(guild_id=100000000000000001)
+    guild_b = FakeGuild(guild_id=200000000000000002)
+    bot, agent_client = _make_bot(
+        test_env_vars,
+        guild_a,
+        fake_mongo_collection,
+        fake_history_collection,
+        fake_config_collection,
+        guilds=[guild_a, guild_b],
+    )
+
+    admin_a = _make_admin(9001)
+    admin_b = _make_admin(9002)
+    channel_a = FakeTextChannel(channel_id=111001, guild_id=guild_a.id)
+    channel_b = FakeTextChannel(channel_id=222001, guild_id=guild_b.id)
+    role_a = FakeRole(111900, name="RolA")
+    role_b = FakeRole(222900, name="RolB")
+
+    # Configure both guilds independently
+    await bot.handle_set_channel_command(_make_interaction(admin_a, guild_a, channel_a), channel=channel_a)
+    await bot.handle_set_rol_command(_make_interaction(admin_a, guild_a, channel_a), rol=role_a)
+    await bot.handle_set_channel_command(_make_interaction(admin_b, guild_b, channel_b), channel=channel_b)
+    await bot.handle_set_rol_command(_make_interaction(admin_b, guild_b, channel_b), rol=role_b)
+
+    player_b_only = _make_non_admin(5001, role_ids=[role_b.id])
+    guild_b.cached_members[5001] = player_b_only
+
+    # Message in Guild B's configured channel works independently of Guild A
+    msg_b = MagicMock()
+    msg_b.author = player_b_only
+    msg_b.guild = guild_b
+    msg_b.channel = channel_b
+    msg_b.content = "Pregunta desde servidor B"
+    await bot.on_message(msg_b)
+    assert agent_client.query.await_count == 1
+    assert channel_b.sent_messages == ["Respuesta de Mimir"]
+
+    # Message in Guild A from a user who only has Guild B's role is denied
+    msg_a_denied = MagicMock()
+    msg_a_denied.author = player_b_only
+    msg_a_denied.guild = guild_a
+    msg_a_denied.channel = channel_a
+    msg_a_denied.content = "Pregunta en servidor A sin rol A"
+    await bot.on_message(msg_a_denied)
+    assert agent_client.query.await_count == 1
+    assert channel_a.sent_messages == [CHANNEL_ACCESS_DENIED_MESSAGE]
+
+    # DM from user who has the required role in Guild B (but not Guild A) is authorized
+    dm = FakeDMChannel(channel_id=999501)
+    dm_msg = MagicMock()
+    dm_msg.author = player_b_only
+    dm_msg.channel = dm
+    dm_msg.content = "Consulta por MD"
+    await bot.on_message(dm_msg)
+    assert agent_client.query.await_count == 2
+    assert dm.sent_messages == ["Respuesta de Mimir"]

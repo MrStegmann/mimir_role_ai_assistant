@@ -24,7 +24,7 @@ class BotConfigRecord(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    guild_id: int = Field(..., gt=0, description="ID del servidor de Discord (GUILD_ID).")
+    guild_id: int = Field(..., gt=0, description="ID del servidor de Discord.")
     channel_id: int | None = Field(
         default=None,
         gt=0,

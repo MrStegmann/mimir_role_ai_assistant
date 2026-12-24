@@ -167,7 +167,7 @@ async def run_bot(settings: DiscordBotSettings | None = None) -> None:
     cfg = settings or get_settings()
     bot = build_bot(cfg)
     logger.info(
-        f"Iniciando DMAI Discord Bot (GUILD_ID={cfg.guild_id}, "
+        f"Iniciando DMAI Discord Bot ("
         f"AGENT_API_URL={_sanitize_url_for_log(cfg.agent_api_url)}, "
         f"SESSION_HISTORY_WINDOW={cfg.session_history_window})..."
     )

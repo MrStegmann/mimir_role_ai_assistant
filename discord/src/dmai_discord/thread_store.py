@@ -26,7 +26,7 @@ class ThreadSessionRecord(BaseModel):
 
     thread_id: int = Field(..., gt=0, description="ID único del hilo privado en Discord.")
     owner_user_id: int = Field(..., gt=0, description="ID del jugador propietario en Discord.")
-    guild_id: int = Field(..., gt=0, description="ID del servidor (GUILD_ID).")
+    guild_id: int = Field(..., gt=0, description="ID del servidor de Discord.")
     channel_id: int = Field(..., gt=0, description="ID del canal especializado padre (SPECIALIZED_CHANNEL_ID).")
     session_key: str = Field(..., description="Clave normalizada discord:thread:<thread_id>.")
     thread_purpose: Literal["assistant", "character", "campaign", "notes"] = Field(

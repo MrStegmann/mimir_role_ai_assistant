@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import time
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
@@ -17,6 +18,7 @@ from qdrant_client import QdrantClient
 from dmai_agent.api.admin_auth import AdminAuthService, router as admin_auth_router
 from dmai_agent.api.admin_chat import router as admin_chat_router
 from dmai_agent.api.admin_documents import router as admin_documents_router
+from dmai_agent.api.admin_telemetry import router as admin_telemetry_router
 from dmai_agent.api.schemas import (
     AgentQueryRequest,
     AgentQueryResponse,
@@ -38,9 +40,14 @@ from dmai_agent.graph.rules_rag import build_rules_rag_subgraph
 from dmai_agent.llm.ollama_client import LLMClient, OllamaLLMClient
 from dmai_agent.observability.health import HealthChecker
 from dmai_agent.observability.logging_setup import configure_logging
+from dmai_agent.observability.telemetry_pipeline import (
+    TelemetryPipeline,
+    derive_source_from_session_key,
+)
 from dmai_agent.persistence.admin_store import AdminStore
 from dmai_agent.persistence.csv_catalog_store import CsvCatalogStore
 from dmai_agent.persistence.mongo_store import MongoPersistenceService
+from dmai_agent.persistence.telemetry_store import TelemetryStore
 from dmai_agent.persistence.schemas import (
     SESSION_KEY_PATTERN,
     Campaign,
@@ -83,6 +90,8 @@ class AgentRuntime:
     math_tool: Any | None = None
     inference_gate: InferenceGate | None = None
     write_serializer: WriteSerializer | None = None
+    telemetry_store: TelemetryStore | None = None
+    telemetry_pipeline: TelemetryPipeline | None = None
 
     def __post_init__(self) -> None:
         if self.inference_gate is None:
@@ -168,8 +177,32 @@ class AgentRuntime:
             if getattr(subgraph, "math_tool", None) is None:
                 subgraph.math_tool = self.math_tool
 
+        if self.telemetry_store is None:
+            self.telemetry_store = TelemetryStore(
+                uri=self.settings.mongo_uri,
+                db_name=self.settings.mongodb_db,
+                client=shared_mongo_client,
+                retention_days=self.settings.telemetry_retention_days,
+                write_serializer=self.write_serializer,
+            )
+        elif hasattr(self.telemetry_store, "write_serializer"):
+            self.telemetry_store.write_serializer = self.write_serializer
+        if self.telemetry_pipeline is None:
+            self.telemetry_pipeline = TelemetryPipeline(
+                store=self.telemetry_store,
+                enabled=self.settings.telemetry_enabled,
+                max_query_chars=self.settings.telemetry_max_query_chars,
+                max_response_chars=self.settings.telemetry_max_response_chars,
+                write_timeout_seconds=self.settings.telemetry_write_timeout_seconds,
+                hash_salt=self.settings.telemetry_hash_salt,
+                jwt_secret=self.settings.jwt_secret,
+            )
+
     async def aclose(self) -> None:
         """Cleanly release async/sync resources."""
+        if self.telemetry_pipeline is not None:
+            with suppress(Exception):
+                await self.telemetry_pipeline.flush(timeout_seconds=5.0)
         aclose_fn = getattr(self.llm_client, "aclose", None)
         if callable(aclose_fn):
             with suppress(Exception):
@@ -347,6 +380,13 @@ def create_app(
             await runtime.corpus_sync.registry.ensure_indexes()
         if runtime.csv_store is not None:
             await runtime.csv_store.ensure_indexes()
+        if runtime.telemetry_store is not None:
+            try:
+                await runtime.telemetry_store.ensure_indexes()
+            except Exception as exc:
+                logger.warning(
+                    f"No se pudieron inicializar índices de telemetría en el arranque: {type(exc).__name__}"
+                )
         if runtime.admin_auth is not None and runtime.admin_store is not None:
             await runtime.admin_auth.sync_admin_user(runtime.admin_store)
         embedding_provider = getattr(runtime.retriever, "embedding_provider", None)
@@ -403,6 +443,7 @@ def create_app(
     application.include_router(admin_auth_router)
     application.include_router(admin_documents_router)
     application.include_router(admin_chat_router)
+    application.include_router(admin_telemetry_router)
 
     @application.get("/health/live", response_model=LivenessResponse)
     async def get_health_live() -> LivenessResponse:
@@ -450,10 +491,57 @@ def create_app(
     ) -> AgentQueryResponse:
         """Process a player query through the deterministic Tool-First LangGraph workflow."""
         runtime: AgentRuntime = request.app.state.runtime
-        state = await runtime.workflow.ainvoke(
-            session_key=payload.session_key,
-            query=payload.query,
-        )
+        started = time.perf_counter()
+        source = derive_source_from_session_key(payload.session_key)
+        try:
+            state = await runtime.workflow.ainvoke(
+                session_key=payload.session_key,
+                query=payload.query,
+            )
+        except asyncio.CancelledError:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            if runtime.telemetry_pipeline is not None:
+                runtime.telemetry_pipeline.enqueue(
+                    source=source,
+                    session_key=payload.session_key,
+                    query=payload.query,
+                    user_id=payload.user_id,
+                    latency_ms=elapsed_ms,
+                    decision_override="cancelled",
+                    failure_type_override="runtime",
+                    guardrail_layer_override="runtime",
+                    guardrail_reason_override="cancelled_by_client",
+                    error_code="CancelledError",
+                )
+            raise
+        except Exception as exc:
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            if runtime.telemetry_pipeline is not None:
+                runtime.telemetry_pipeline.enqueue(
+                    source=source,
+                    session_key=payload.session_key,
+                    query=payload.query,
+                    user_id=payload.user_id,
+                    latency_ms=elapsed_ms,
+                    decision_override="runtime_error",
+                    failure_type_override="runtime",
+                    guardrail_layer_override="runtime",
+                    guardrail_reason_override=type(exc).__name__,
+                    error_code=type(exc).__name__,
+                )
+            raise
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        if runtime.telemetry_pipeline is not None:
+            runtime.telemetry_pipeline.enqueue(
+                source=source,
+                session_key=payload.session_key,
+                query=payload.query,
+                state=state,
+                user_id=payload.user_id,
+                latency_ms=state.get("latency_ms") if state.get("latency_ms") is not None else elapsed_ms,
+            )
+
         sheet = state.get("character_sheet")
         next_step = state.get("next_suggested_step")
         if sheet is not None and next_step is None:

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from dmai_agent.api.admin_auth import get_current_admin
@@ -99,10 +102,54 @@ async def post_session_chat(
             detail=f"Sesión '{session_id}' no encontrada.",
         )
 
-    state = await runtime.workflow.ainvoke(
-        session_key=f"admin:{session_id}",
-        query=payload.query,
-    )
+    session_key = f"admin:{session_id}"
+    telemetry_pipeline = getattr(runtime, "telemetry_pipeline", None)
+    started = time.perf_counter()
+    try:
+        state = await runtime.workflow.ainvoke(
+            session_key=session_key,
+            query=payload.query,
+        )
+    except asyncio.CancelledError:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        if telemetry_pipeline is not None:
+            telemetry_pipeline.enqueue(
+                source="backoffice",
+                session_key=session_key,
+                query=payload.query,
+                latency_ms=elapsed_ms,
+                decision_override="cancelled",
+                failure_type_override="runtime",
+                guardrail_layer_override="runtime",
+                guardrail_reason_override="cancelled_by_client",
+                error_code="CancelledError",
+            )
+        raise
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        if telemetry_pipeline is not None:
+            telemetry_pipeline.enqueue(
+                source="backoffice",
+                session_key=session_key,
+                query=payload.query,
+                latency_ms=elapsed_ms,
+                decision_override="runtime_error",
+                failure_type_override="runtime",
+                guardrail_layer_override="runtime",
+                guardrail_reason_override=type(exc).__name__,
+                error_code=type(exc).__name__,
+            )
+        raise
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    if telemetry_pipeline is not None:
+        telemetry_pipeline.enqueue(
+            source="backoffice",
+            session_key=session_key,
+            query=payload.query,
+            state=state,
+            latency_ms=state.get("latency_ms") if state.get("latency_ms") is not None else elapsed_ms,
+        )
 
     retrieved_docs = state.get("retrieved_docs") or []
     retrieved_chunks = [

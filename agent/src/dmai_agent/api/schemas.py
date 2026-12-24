@@ -410,3 +410,127 @@ class AdminChatResponse(BaseModel):
     session: AdminSession
     user_message: AdminChatMessage
     assistant_message: AdminChatMessage
+
+
+# ---------------------------------------------------------------------------
+# Telemetry Schemas (feature 011 — contracts/telemetry-api.yaml & data-model.md)
+# ---------------------------------------------------------------------------
+
+
+TelemetrySource = Literal["discord", "backoffice"]
+TelemetryTimeoutRisk = Literal["ok", "warning", "critical"]
+TelemetryFailureType = Literal["security", "content", "structural", "validation", "runtime"]
+TelemetryGuardrailLayer = Literal["input", "tool_guard", "output_verifier", "runtime"]
+
+
+class TelemetrySourceRef(BaseModel):
+    """Summarized reference to a retrieved source document (without raw chunk text)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str | None = Field(default=None, max_length=128)
+    fuente: str = Field(..., min_length=1, max_length=300)
+    score: float | None = None
+
+
+class TelemetryRecord(BaseModel):
+    """Full interaction telemetry document persisted in MongoDB 'interaction_telemetry'."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    interaction_id: str
+    created_at: datetime
+    source: TelemetrySource
+    session_key: str
+    user_id_hash: str | None = Field(default=None, max_length=64)
+    query: str
+    query_truncated: bool = False
+    response: str | None = None
+    response_truncated: bool = False
+    intent: str = "rules_query"
+    decision: str = Field(..., min_length=1)
+    llm_invoked: bool = False
+    persistence_available: bool = True
+    latency_ms: float | None = Field(default=None, ge=0.0)
+    queue_wait_ms: float | None = Field(default=None, ge=0.0)
+    generation_ms: float | None = Field(default=None, ge=0.0)
+    timeout_risk: TelemetryTimeoutRisk = "ok"
+    generation_timeout_budget_ms: float | None = Field(default=None, ge=0.0)
+    queue_timeout_budget_ms: float | None = Field(default=None, ge=0.0)
+    generation_timeout_ratio: float | None = Field(default=None, ge=0.0)
+    queue_timeout_ratio: float | None = Field(default=None, ge=0.0)
+    retrieved_count: int = Field(default=0, ge=0)
+    max_score: float | None = None
+    sources: list[TelemetrySourceRef] = Field(default_factory=list)
+    executed_tools: list[str] = Field(default_factory=list)
+    guardrail_triggered: bool = False
+    failure_type: TelemetryFailureType | None = None
+    guardrail_layer: TelemetryGuardrailLayer | None = None
+    guardrail_reason: str | None = Field(default=None, max_length=300)
+    error_code: str | None = Field(default=None, max_length=100)
+
+
+class TelemetryListItem(BaseModel):
+    """Compact row projection for the Backoffice Telemetry table."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    interaction_id: str
+    created_at: datetime
+    source: TelemetrySource
+    session_key: str
+    user_id_hash: str | None = None
+    query_preview: str
+    response_preview: str | None = None
+    intent: str
+    decision: str
+    latency_ms: float | None = None
+    timeout_risk: TelemetryTimeoutRisk = "ok"
+    guardrail_triggered: bool = False
+    retrieved_count: int = 0
+    executed_tools: list[str] = Field(default_factory=list)
+    query_truncated: bool = False
+    response_truncated: bool = False
+
+
+class TelemetryListResponse(BaseModel):
+    """Paginated list response for GET /admin/telemetry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[TelemetryListItem]
+    total: int
+    page: int = Field(..., ge=1)
+    page_size: int = Field(..., ge=1, le=100)
+    total_pages: int = Field(..., ge=0)
+
+
+class TelemetrySummary(BaseModel):
+    """Aggregated KPI summary for GET /admin/telemetry/summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_interactions: int
+    avg_latency_ms: float | None = None
+    p95_latency_ms: float | None = None
+    error_fallback_count: int
+    error_fallback_rate: float
+    guardrail_triggered_count: int
+    timeout_risk_counts: dict[str, int]
+    decision_counts: dict[str, int]
+    source_counts: dict[str, int]
+
+
+class TelemetryExportReport(BaseModel):
+    """Structured JSON report returned by GET /admin/telemetry/export?format=json."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generated_at: datetime
+    filters: dict[str, object] = Field(default_factory=dict)
+    total_matching: int
+    exported_count: int
+    limit_applied: int
+    truncated: bool
+    summary: TelemetrySummary
+    items: list[TelemetryRecord]

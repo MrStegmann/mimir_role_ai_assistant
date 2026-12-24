@@ -286,6 +286,48 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("BACKOFFICE_CORS_ORIGINS", "backoffice_cors_origins"),
     )
 
+    # Telemetry pipeline & retention (feature 011)
+    telemetry_enabled: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("TELEMETRY_ENABLED", "telemetry_enabled"),
+        description="Activa/desactiva la captura de interacciones LLM en MongoDB.",
+    )
+    telemetry_retention_days: int = Field(
+        default=90,
+        ge=1,
+        validation_alias=AliasChoices("TELEMETRY_RETENTION_DAYS", "telemetry_retention_days"),
+        description="Días de retención automática del índice TTL en interaction_telemetry.",
+    )
+    telemetry_max_query_chars: int = Field(
+        default=8000,
+        ge=200,
+        validation_alias=AliasChoices("TELEMETRY_MAX_QUERY_CHARS", "telemetry_max_query_chars"),
+        description="Límite máximo de caracteres almacenados para la pregunta del usuario.",
+    )
+    telemetry_max_response_chars: int = Field(
+        default=16000,
+        ge=200,
+        validation_alias=AliasChoices("TELEMETRY_MAX_RESPONSE_CHARS", "telemetry_max_response_chars"),
+        description="Límite máximo de caracteres almacenados para la respuesta del asistente.",
+    )
+    telemetry_write_timeout_seconds: float = Field(
+        default=3.0,
+        gt=0.0,
+        validation_alias=AliasChoices("TELEMETRY_WRITE_TIMEOUT_SECONDS", "telemetry_write_timeout_seconds"),
+        description="Timeout máximo por escritura asíncrona no bloqueante de telemetría.",
+    )
+    telemetry_export_max_records: int = Field(
+        default=5000,
+        ge=1,
+        validation_alias=AliasChoices("TELEMETRY_EXPORT_MAX_RECORDS", "telemetry_export_max_records"),
+        description="Límite máximo de registros por descarga de informe CSV/JSON.",
+    )
+    telemetry_hash_salt: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("TELEMETRY_HASH_SALT", "telemetry_hash_salt"),
+        description="Salt opcional para HMAC-SHA256 de user_id_hash (si se omite, deriva de JWT_SECRET).",
+    )
+
     @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_db", "ollama_model", mode="before")
     @classmethod
     def _validate_non_empty_str(cls, value: Any) -> str:

@@ -1,4 +1,4 @@
-import { BookOpen, LogOut, MessageSquare, Shield } from "lucide-react";
+import { Activity, BookOpen, LogOut, MessageSquare, Shield } from "lucide-react";
 import { NavLink, Outlet } from "react-router-dom";
 import { useAuth } from "./ProtectedRoute";
 
@@ -40,6 +40,19 @@ export function Layout() {
               >
                 <MessageSquare className="h-4 w-4" />
                 Chat de pruebas
+              </NavLink>
+              <NavLink
+                to="/telemetry"
+                className={({ isActive }) =>
+                  `flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition ${
+                    isActive
+                      ? "bg-amber-500/15 text-amber-300"
+                      : "text-slate-300 hover:bg-slate-800 hover:text-white"
+                  }`
+                }
+              >
+                <Activity className="h-4 w-4" />
+                Telemetría
               </NavLink>
             </nav>
           </div>

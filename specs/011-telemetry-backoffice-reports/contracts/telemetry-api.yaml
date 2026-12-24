@@ -1,0 +1,468 @@
+openapi: 3.1.0
+info:
+  title: DMAI Backoffice Telemetry API
+  version: 0.1.0
+  description: >
+    Endpoints protegidos (/admin/telemetry/*) para consultar métricas agregadas,
+    listar/filtrar interacciones registradas en MongoDB, inspeccionar el detalle
+    completo de cada turno y exportar informes en CSV o JSON.
+paths:
+  /admin/telemetry/summary:
+    get:
+      summary: Resumen agregado de telemetría según filtros activos
+      operationId: getTelemetrySummary
+      tags: [admin-telemetry]
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/FromDate'
+        - $ref: '#/components/parameters/ToDate'
+        - $ref: '#/components/parameters/Source'
+        - $ref: '#/components/parameters/Decision'
+        - $ref: '#/components/parameters/TimeoutRisk'
+        - $ref: '#/components/parameters/GuardrailTriggered'
+        - $ref: '#/components/parameters/SearchText'
+      responses:
+        '200':
+          description: Resumen agregado calculado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetrySummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/StorageUnavailable'
+
+  /admin/telemetry:
+    get:
+      summary: Listado paginado y filtrable de registros de telemetría
+      operationId: listTelemetry
+      tags: [admin-telemetry]
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/FromDate'
+        - $ref: '#/components/parameters/ToDate'
+        - $ref: '#/components/parameters/Source'
+        - $ref: '#/components/parameters/Decision'
+        - $ref: '#/components/parameters/TimeoutRisk'
+        - $ref: '#/components/parameters/GuardrailTriggered'
+        - $ref: '#/components/parameters/SearchText'
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: page_size
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Página de registros de telemetría
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/StorageUnavailable'
+
+  /admin/telemetry/export:
+    get:
+      summary: Exportar informe detallado de telemetría (CSV o JSON)
+      operationId: exportTelemetry
+      tags: [admin-telemetry]
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - name: format
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [csv, json]
+        - $ref: '#/components/parameters/FromDate'
+        - $ref: '#/components/parameters/ToDate'
+        - $ref: '#/components/parameters/Source'
+        - $ref: '#/components/parameters/Decision'
+        - $ref: '#/components/parameters/TimeoutRisk'
+        - $ref: '#/components/parameters/GuardrailTriggered'
+        - $ref: '#/components/parameters/SearchText'
+      responses:
+        '200':
+          description: >
+            Archivo de informe generado. Incluye cabeceras X-Telemetry-Export-Count,
+            X-Telemetry-Total-Matching, X-Telemetry-Limit y X-Telemetry-Truncated.
+          content:
+            text/csv:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryExportReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No hay registros que coincidan con los filtros activos
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/StorageUnavailable'
+
+  /admin/telemetry/{interaction_id}:
+    get:
+      summary: Detalle completo de una interacción de telemetría
+      operationId: getTelemetryDetail
+      tags: [admin-telemetry]
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Registro completo de la interacción
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Interacción no encontrada
+        '503':
+          $ref: '#/components/responses/StorageUnavailable'
+
+components:
+  securitySchemes:
+    AdminSessionCookie:
+      type: apiKey
+      in: cookie
+      name: dmai_admin_session
+
+  parameters:
+    FromDate:
+      name: from_date
+      in: query
+      description: Fecha/hora inicial en formato ISO-8601 UTC (inclusive)
+      schema:
+        type: string
+        format: date-time
+    ToDate:
+      name: to_date
+      in: query
+      description: Fecha/hora final en formato ISO-8601 UTC (inclusive)
+      schema:
+        type: string
+        format: date-time
+    Source:
+      name: source
+      in: query
+      schema:
+        type: string
+        enum: [discord, backoffice]
+    Decision:
+      name: decision
+      in: query
+      schema:
+        type: string
+    TimeoutRisk:
+      name: timeout_risk
+      in: query
+      schema:
+        type: string
+        enum: [ok, warning, critical]
+    GuardrailTriggered:
+      name: guardrail_triggered
+      in: query
+      schema:
+        type: boolean
+    SearchText:
+      name: q
+      in: query
+      description: Búsqueda insensible a mayúsculas en pregunta o respuesta
+      schema:
+        type: string
+        maxLength: 200
+
+  responses:
+    Unauthorized:
+      description: Sesión administrativa ausente o inválida
+    ValidationError:
+      description: Parámetros inválidos (ej. from_date posterior a to_date)
+    StorageUnavailable:
+      description: MongoDB no disponible temporalmente
+
+  schemas:
+    TelemetrySourceRef:
+      type: object
+      required: [fuente]
+      properties:
+        doc_id:
+          type: string
+          nullable: true
+        fuente:
+          type: string
+        score:
+          type: number
+          nullable: true
+
+    TelemetryRecord:
+      type: object
+      required:
+        - interaction_id
+        - created_at
+        - source
+        - session_key
+        - query
+        - query_truncated
+        - response_truncated
+        - intent
+        - decision
+        - llm_invoked
+        - persistence_available
+        - timeout_risk
+        - retrieved_count
+        - sources
+        - executed_tools
+        - guardrail_triggered
+      properties:
+        interaction_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum: [discord, backoffice]
+        session_key:
+          type: string
+        user_id_hash:
+          type: string
+          nullable: true
+        query:
+          type: string
+        query_truncated:
+          type: boolean
+        response:
+          type: string
+          nullable: true
+        response_truncated:
+          type: boolean
+        intent:
+          type: string
+        decision:
+          type: string
+        llm_invoked:
+          type: boolean
+        persistence_available:
+          type: boolean
+        latency_ms:
+          type: number
+          nullable: true
+        queue_wait_ms:
+          type: number
+          nullable: true
+        generation_ms:
+          type: number
+          nullable: true
+        timeout_risk:
+          type: string
+          enum: [ok, warning, critical]
+        generation_timeout_budget_ms:
+          type: number
+          nullable: true
+        queue_timeout_budget_ms:
+          type: number
+          nullable: true
+        generation_timeout_ratio:
+          type: number
+          nullable: true
+        queue_timeout_ratio:
+          type: number
+          nullable: true
+        retrieved_count:
+          type: integer
+        max_score:
+          type: number
+          nullable: true
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/TelemetrySourceRef'
+        executed_tools:
+          type: array
+          items:
+            type: string
+        guardrail_triggered:
+          type: boolean
+        failure_type:
+          type: string
+          nullable: true
+        guardrail_layer:
+          type: string
+          nullable: true
+        guardrail_reason:
+          type: string
+          nullable: true
+        error_code:
+          type: string
+          nullable: true
+
+    TelemetryListItem:
+      type: object
+      required:
+        - interaction_id
+        - created_at
+        - source
+        - session_key
+        - query_preview
+        - intent
+        - decision
+        - timeout_risk
+        - guardrail_triggered
+        - retrieved_count
+        - executed_tools
+        - query_truncated
+        - response_truncated
+      properties:
+        interaction_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum: [discord, backoffice]
+        session_key:
+          type: string
+        user_id_hash:
+          type: string
+          nullable: true
+        query_preview:
+          type: string
+        response_preview:
+          type: string
+          nullable: true
+        intent:
+          type: string
+        decision:
+          type: string
+        latency_ms:
+          type: number
+          nullable: true
+        timeout_risk:
+          type: string
+          enum: [ok, warning, critical]
+        guardrail_triggered:
+          type: boolean
+        retrieved_count:
+          type: integer
+        executed_tools:
+          type: array
+          items:
+            type: string
+        query_truncated:
+          type: boolean
+        response_truncated:
+          type: boolean
+
+    TelemetryListResponse:
+      type: object
+      required: [items, total, page, page_size, total_pages]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TelemetryListItem'
+        total:
+          type: integer
+        page:
+          type: integer
+        page_size:
+          type: integer
+        total_pages:
+          type: integer
+
+    TelemetrySummary:
+      type: object
+      required:
+        - total_interactions
+        - error_fallback_count
+        - error_fallback_rate
+        - guardrail_triggered_count
+        - timeout_risk_counts
+        - decision_counts
+        - source_counts
+      properties:
+        total_interactions:
+          type: integer
+        avg_latency_ms:
+          type: number
+          nullable: true
+        p95_latency_ms:
+          type: number
+          nullable: true
+        error_fallback_count:
+          type: integer
+        error_fallback_rate:
+          type: number
+        guardrail_triggered_count:
+          type: integer
+        timeout_risk_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        decision_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        source_counts:
+          type: object
+          additionalProperties:
+            type: integer
+
+    TelemetryExportReport:
+      type: object
+      required:
+        - generated_at
+        - total_matching
+        - exported_count
+        - limit_applied
+        - truncated
+        - summary
+        - items
+      properties:
+        generated_at:
+          type: string
+          format: date-time
+        filters:
+          type: object
+        total_matching:
+          type: integer
+        exported_count:
+          type: integer
+        limit_applied:
+          type: integer
+        truncated:
+          type: boolean
+        summary:
+          $ref: '#/components/schemas/TelemetrySummary'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TelemetryRecord'

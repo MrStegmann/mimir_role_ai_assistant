@@ -5,6 +5,7 @@ import { AuthProvider, ProtectedRoute } from "./components/ProtectedRoute";
 import { ChatPage } from "./pages/ChatPage";
 import { DocumentsPage } from "./pages/DocumentsPage";
 import { LoginPage } from "./pages/LoginPage";
+import { TelemetryPage } from "./pages/TelemetryPage";
 
 const queryClient = new QueryClient();
 
@@ -22,6 +23,7 @@ export function AppRoutes() {
         >
           <Route path="/documents" element={<DocumentsPage />} />
           <Route path="/chat" element={<ChatPage />} />
+          <Route path="/telemetry" element={<TelemetryPage />} />
         </Route>
         <Route path="*" element={<Navigate to="/documents" replace />} />
       </Routes>

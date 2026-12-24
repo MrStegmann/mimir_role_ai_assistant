@@ -666,3 +666,104 @@ def test_admin_documents_path_containment_and_atomic_rollback(tmp_path: Path) ->
     assert "admin_document_audit" in joined
     assert '"action": "update"' in joined
     assert '"action": "delete"' in joined
+
+
+def test_verify_output_blocks_profanity_and_strips_mimir_prefix() -> None:
+    from dmai_agent.security.output_guard import SAFE_TONE_BLOCK_MESSAGE
+
+    profane = verify_output("El segundo desplazamiento es una puta mierda.")
+    assert profane.action == "blocked"
+    assert profane.blocked_reasons == ["tone_violation"]
+    assert profane.failure_type == "content"
+    assert profane.final_text == SAFE_TONE_BLOCK_MESSAGE
+
+    prefixed = verify_output("Mímir: El movimiento base es de 20 m.")
+    assert prefixed.action == "sanitized"
+    assert prefixed.redacted_reasons == ["mimir_prefix_stripped"]
+    assert prefixed.final_text == "El movimiento base es de 20 m."
+
+    lore_safe = verify_output("La maldición del infierno lleva a la muerte del personaje.")
+    assert lore_safe.action == "allow"
+
+
+@pytest.mark.asyncio
+async def test_rules_rag_regenerates_once_on_tone_violation() -> None:
+    from dmai_agent.security.output_guard import SAFE_TONE_BLOCK_MESSAGE
+
+    class _ToneRetryLLM:
+        def __init__(self, drafts: list[str]) -> None:
+            self._drafts = list(drafts)
+
+        async def generate(self, system_prompt: str, user_prompt: str, **_kwargs: Any) -> str:
+            low = system_prompt.lower()
+            if "reescritor" in low:
+                return json.dumps({"queries": ["movimiento base"]})
+            if "auditor" in low:
+                return json.dumps({"checks": [], "notes": None})
+            return self._drafts.pop(0)
+
+        def close(self) -> None:
+            pass
+
+    class _StaticRetriever:
+        def search(self, **_kwargs: Any):
+            return [_make_search_result("c1", 0.9, "Movimiento base: 20 m.")]
+
+    sub_retry = RulesRAGSubgraph(
+        llm_client=_ToneRetryLLM(
+            [
+                "Ese desplazamiento es una puta mierda.",
+                "Mímir: El movimiento base es de 20 m.",
+            ]
+        ),
+        retriever=_StaticRetriever(),
+    )
+    out = await sub_retry.ainvoke(
+        {"session_key": "discord:thread:102", "query": "¿Cuánto es el movimiento base?", "history": []}
+    )
+    assert out["decision"] == "llm_generated"
+    assert out["attempts"] == 2
+    assert out["response"] == "El movimiento base es de 20 m."
+
+    sub_fallback = RulesRAGSubgraph(
+        llm_client=_ToneRetryLLM(
+            [
+                "No me hagas perder el tiempo con tonterías.",
+                "Sigue siendo una mierda.",
+            ]
+        ),
+        retriever=_StaticRetriever(),
+    )
+    out2 = await sub_fallback.ainvoke(
+        {"session_key": "discord:thread:103", "query": "¿Cuánto es el movimiento base?", "history": []}
+    )
+    assert out2["attempts"] == 2
+    assert out2["response"] == SAFE_TONE_BLOCK_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_csv_tool_distinguishes_validation_vs_security_failure_type() -> None:
+    store = _FakeCsvStore(columns=["Nombre", "Escuela"])
+    tool = MongoCsvTool(store=store)
+    events: list[dict[str, Any]] = []
+
+    def _sink(msg: Any) -> None:
+        events.append(json.loads(msg)["record"]["extra"])
+
+    handler_id = logger.add(_sink, serialize=True, level="WARNING")
+    try:
+        await tool.execute(
+            "query_csv_collection",
+            {
+                "collection": "spells",
+                "filters": {"$where": "evil", "tipo": "Cataclismo", "Escuela": "Elemental"},
+            },
+            tool_call_id="cid-2",
+        )
+    finally:
+        logger.remove(handler_id)
+
+    by_key = {tuple(e.get("rejected_keys", [])): e.get("failure_type") for e in events if e.get("rejected_keys")}
+    assert by_key[("$where",)] == "security"
+    assert by_key[("tipo",)] == "validation"
+

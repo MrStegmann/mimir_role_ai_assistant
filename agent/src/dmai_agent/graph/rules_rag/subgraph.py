@@ -47,6 +47,7 @@ from dmai_agent.graph.rules_rag.schemas import (
     CleanTurn,
     FidelityVerdict,
     RulesRAGResult,
+    UnsupportedClaim,
 )
 from dmai_agent.graph.spell_formatter import (
     extract_spell_list_limit,
@@ -564,6 +565,42 @@ class RulesRAGSubgraph:
                 notes="Deterministic spell formatter",
             )
             return {"fidelity": verdict, "unsupported_claims": []}
+        draft_text = state.get("draft", "")
+        guard_check = verify_output(draft_text)
+        if guard_check.action == "blocked" and "tone_violation" in guard_check.blocked_reasons:
+            evt = build_harness_event(
+                event="harness_guardrail",
+                failure_type="content",
+                layer="output_verifier",
+                reason="tone_violation",
+                session_key=state.get("session_key"),
+            )
+            logger.bind(**evt).warning("rules_rag draft triggered tone_violation")
+            verdict = FidelityVerdict(
+                supported=False,
+                unsupported_claims=[
+                    UnsupportedClaim(
+                        claim="Lenguaje soez o tono hostil detectado en el borrador.",
+                        reason=(
+                            "Reescribe la respuesta con tono respetuoso, sin groserías, "
+                            "insultos ni el prefijo literal 'Mímir:'."
+                        ),
+                    )
+                ],
+                notes="tone_violation",
+            )
+            update = {
+                "fidelity": verdict,
+                "unsupported_claims": list(verdict.unsupported_claims),
+            }
+            if int(state.get("attempts", 0)) >= self.max_generation_attempts:
+                update.update(
+                    {
+                        "decision": "llm_generated",
+                        "response": guard_check.final_text,
+                    }
+                )
+            return update
         bundle = state.get("evidence")
         items = list(bundle.items) if bundle is not None else []
         _track_stage("fidelity_verify", llm_invoked=True)
@@ -571,7 +608,7 @@ class RulesRAGSubgraph:
             self.llm_client,
             state.get("query", ""),
             items,
-            state.get("draft", ""),
+            draft_text,
             inference_gate=self.inference_gate,
             timeout_seconds=self.verify_timeout_seconds,
             context_max_chars=self.context_max_chars,
@@ -679,6 +716,12 @@ class RulesRAGSubgraph:
     ) -> Literal["verified", "retry", "insufficient"]:
         verdict = state.get("fidelity")
         if verdict is not None and verdict.supported:
+            return "verified"
+        if (
+            verdict is not None
+            and verdict.notes == "tone_violation"
+            and int(state.get("attempts", 0)) >= self.max_generation_attempts
+        ):
             return "verified"
         if int(state.get("attempts", 0)) < self.max_generation_attempts:
             return "retry"

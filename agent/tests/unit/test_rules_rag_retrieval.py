@@ -605,3 +605,63 @@ async def test_tc_f01_uses_wider_candidate_pool_and_keeps_42_talentos_in_top_6()
     assert retriever.limits == [25, 25]
     assert "resumen-42-talentos-rank-19" in [item.chunk_id for item in bundle.items]
 
+
+async def test_tc_d02_boosts_rune_phase_1_and_2_chunks() -> None:
+    """TC-D02 boost prioritizes Fase 1 (Grabado) and Fase 2 (Imbución) double-roll chunks."""
+    query = "¿Cuál es la CD de resistencia y qué pasa si fallo al grabar o imbuir una runa?"
+    items = [
+        make_result(
+            "generic-rune",
+            0.60,
+            fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Lore",
+            text="Las runas se usan desde tiempos antiguos.",
+        ),
+        make_result(
+            "rune-phases",
+            0.50,
+            fuente="gu_a_de_creaci_n_y_balance_de_runas_m_gicas_v1_2.md :: Resolución",
+            text="Doble tirada: Fase 1 (Grabado) y Fase 2 (Imbución) con CD de resistencia según tipo.",
+        ),
+    ]
+    bundle, _ = await retrieve_and_merge(
+        _StaticRetriever(items),
+        [query],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=1,
+    )
+    assert [item.chunk_id for item in bundle.items] == ["rune-phases"]
+
+
+async def test_tc_e03_boosts_cordura_and_qi_sha_chunks() -> None:
+    """TC-E03 boost prioritizes Cordura limits and Qi/Sha (-20..+20, Zen) chunks."""
+    query = "¿Cómo funcionan la Cordura y la barra de Qi/Sha?"
+    items = [
+        make_result(
+            "generic-resource",
+            0.60,
+            fuente="guia_recursos.md :: Introducción",
+            text="Los recursos se gastan al usar habilidades.",
+        ),
+        make_result(
+            "cordura-limits",
+            0.50,
+            fuente="guia_recursos.md :: Cordura",
+            text="Cordura fija de 100. Pre-muerte y Muerte Mental en 0; pifia ×2.",
+        ),
+        make_result(
+            "qi-sha-bar",
+            0.49,
+            fuente="guia_recursos.md :: Qi/Sha",
+            text="La barra de Qi y Sha va de -20 a +20, con 0 = Zen.",
+        ),
+    ]
+    bundle, _ = await retrieve_and_merge(
+        _StaticRetriever(items),
+        [query],
+        threshold=0.25,
+        per_query_k=5,
+        total_k=2,
+    )
+    assert {item.chunk_id for item in bundle.items} == {"cordura-limits", "qi-sha-bar"}
+

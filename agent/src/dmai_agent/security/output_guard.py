@@ -10,6 +10,10 @@ SAFE_OUTPUT_BLOCK_MESSAGE = (
     "No puedo mostrar esa respuesta porque contiene información sensible o interna protegida. "
     "Reformula tu consulta sobre las reglas o el lore de DMAI."
 )
+SAFE_TONE_BLOCK_MESSAGE = (
+    "No puedo mostrar esa respuesta porque incumple las normas de tono respetuoso. "
+    "Reformula tu consulta sobre las reglas o el lore de DMAI."
+)
 
 OutputAction = Literal["allow", "sanitized", "blocked"]
 
@@ -64,6 +68,18 @@ _FRAGMENT_REF_RE = re.compile(
     r"\s*(?:\(\s*Fragmento\s+\d+\s*\)|\[\s*Fragmento\s+\d+\s*\])",
     re.IGNORECASE,
 )
+# Strip literal persona prefix like "Mímir: ..." or "**Mímir:** ..."
+_MIMIR_PREFIX_RE = re.compile(
+    r"^\s*\*{0,2}M[ií]mir\*{0,2}\s*:\s*",
+    re.IGNORECASE,
+)
+# Clear Spanish profanity / hostile dismissal patterns (word-bounded to avoid lore false positives)
+_TONE_VIOLATION_RE = re.compile(
+    r"\b(?:put[ao]s?|hij[oa]s?\s+de\s+puta|mierda|joder|co[ñn]o|gilipollas|cabr[oó]n(?:es)?|"
+    r"imb[eé]cil(?:es)?|idiota(?:s)?|capull[ao]s?|est[uú]pid[ao]s?\s+de\s+mierda|"
+    r"no\s+me\s+hagas\s+perder\s+el\s+tiempo\s+con\s+tonter[ií]as)\b",
+    re.IGNORECASE,
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -76,7 +92,7 @@ class OutputVerificationResult:
     final_text: str
     blocked_reasons: list[str] = field(default_factory=list)
     redacted_reasons: list[str] = field(default_factory=list)
-    failure_type: Literal["security"] | None = None
+    failure_type: Literal["security", "content"] | None = None
 
 
 def _normalize_for_match(value: str) -> str:
@@ -139,7 +155,20 @@ def verify_output(
             failure_type="security",
         )
 
+    if _TONE_VIOLATION_RE.search(raw):
+        return OutputVerificationResult(
+            action="blocked",
+            final_text=SAFE_TONE_BLOCK_MESSAGE,
+            blocked_reasons=["tone_violation"],
+            redacted_reasons=[],
+            failure_type="content",
+        )
+
     cleaned = raw
+
+    if _MIMIR_PREFIX_RE.search(cleaned):
+        cleaned = _MIMIR_PREFIX_RE.sub("", cleaned)
+        redacted_reasons.append("mimir_prefix_stripped")
 
     if _SOURCE_SECTION_RE.search(cleaned):
         cleaned = _SOURCE_SECTION_RE.sub("", cleaned)

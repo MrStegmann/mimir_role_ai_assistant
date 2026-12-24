@@ -741,7 +741,7 @@ class MongoCsvTool:
                 if rejected_cols:
                     evt = build_harness_event(
                         event="tool_execution",
-                        failure_type="security",
+                        failure_type="validation",
                         layer="tool_guard",
                         reason="disallowed_filter_column",
                         tool_call_id=resolved_call_id,

@@ -125,7 +125,7 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
         PROMPT_VERSION,
     )
 
-    assert PROMPT_VERSION == "rules_rag_v3"
+    assert PROMPT_VERSION == "rules_rag_v4"
     assert "contradice internamente" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "no cubre la entidad o regla" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "cálculo aritmético" in FIDELITY_SYSTEM_PROMPT.lower()
@@ -145,6 +145,15 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
     assert "comparación explícita paso a paso" in GENERATION_SYSTEM_PROMPT.lower()
     assert "ipb = m + ac + n" in GENERATION_SYSTEM_PROMPT.lower()
     assert "parámetros que faltan" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "groserías" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "mímir:" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "revisión de diseño" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "infracción vinculante" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "no propongas ejemplos hipotéticos" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "fase 1 (grabado)" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "fase 2 (imbución)" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "muerte mental" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "zen" in GENERATION_SYSTEM_PROMPT.lower()
     assert "1 frase breve" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "des" in GENERATION_SYSTEM_PROMPT.lower()
     assert "sab" in GENERATION_SYSTEM_PROMPT.lower()
@@ -342,3 +351,25 @@ def test_output_guard_strips_parenthetical_fragment_references() -> None:
     assert "Fragmento 2" not in result.final_text
     assert "Fragmento 1" not in result.final_text
     assert "fragment_label_stripped" in result.redacted_reasons
+
+
+async def test_verify_fidelity_rejects_mismatched_ipb_arithmetic() -> None:
+    llm = ScriptedLLMClient(lambda system, user: '{"checks": [], "notes": null}')
+
+    bad = await verify_fidelity(
+        llm,
+        "Audita esta runa",
+        EVIDENCE,
+        "Ejemplo hipotético: M=2 (1d6, promedio 3.5) + AC=0 + N=0 = IPB 1.",
+    )
+    assert bad.supported is False
+    assert any("Error aritmético" in c.reason and "2 + 0 + 0 = 2" in c.reason for c in bad.unsupported_claims)
+
+    good = await verify_fidelity(
+        llm,
+        "Audita esta runa",
+        EVIDENCE,
+        "Cálculo válido: M=2 + AC=0 + N=0 = IPB 2.",
+    )
+    assert good.supported is True
+    assert good.unsupported_claims == []

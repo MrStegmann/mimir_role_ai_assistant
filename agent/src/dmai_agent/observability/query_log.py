@@ -11,7 +11,7 @@ TIMEOUT_WARNING_RATIO = 0.70
 TIMEOUT_CRITICAL_RATIO = 0.85
 
 TimeoutRiskLevel = Literal["ok", "warning", "critical"]
-FailureType = Literal["structural", "content", "security"]
+FailureType = Literal["structural", "content", "security", "validation"]
 HarnessLayer = Literal["input", "tool_guard", "output_verifier", "runtime"]
 
 

@@ -39,6 +39,15 @@ _TALENT_COUNT_QUERY_RE = re.compile(
     r"\b(?:cu[aá]ntos|total\s+de|cantidad\s+de)\s+talentos\b",
     re.IGNORECASE,
 )
+_RUNE_PHASE_QUERY_RE = re.compile(
+    r"\b(?:runas?|grabado|imbuci[oó]n)\b.*\b(?:cd|resistencia|fase|doble\s+tirada|fallo|interrupci[oó]n)\b"
+    r"|\b(?:cd|resistencia|fase|doble\s+tirada)\b.*\b(?:runas?|grabado|imbuci[oó]n)\b",
+    re.IGNORECASE,
+)
+_SANITY_QI_QUERY_RE = re.compile(
+    r"\b(?:cordura|muerte\s+mental|pre[-\s]?muerte|qi\s*/\s*sha|qi\s+y\s+sha|\bqi\b|\bsha\b|\bzen\b)\b",
+    re.IGNORECASE,
+)
 _QUERY_COUNT_RE = re.compile(
     r"\b(?:cu[aá]ntos|cu[aá]ntas|total\s+de|cantidad\s+de)\b",
     re.IGNORECASE,
@@ -80,7 +89,11 @@ def _expand_domain_synonyms(text: str) -> str:
     if _FORCED_MOVE_QUERY_RE.search(text):
         expanded += " desplazamiento forzado pifia natural atletismo"
     if _TALENT_COUNT_QUERY_RE.search(text):
-        expanded += " atributos principales talentos asociados arquitectura general"
+        expanded += " atributos principales talentos asociados arquitectura general fue des con int vol sab car"
+    if _RUNE_PHASE_QUERY_RE.search(text):
+        expanded += " fase 1 grabado fase 2 imbucion doble tirada cd resistencia"
+    if _SANITY_QI_QUERY_RE.search(text):
+        expanded += " cordura pre-muerte muerte mental pifia qi sha zen"
     return expanded
 
 
@@ -139,6 +152,19 @@ def _rerank_score(item: SearchResult, queries: Sequence[str]) -> float:
         or _ACTION_LIMIT_RULE_RE.search(raw_text)
     ):
         adjustment += 0.08
+
+    if _RUNE_PHASE_QUERY_RE.search(joined_query) and (
+        ("fase 1" in raw_lower and "grabado" in raw_lower)
+        or ("fase 2" in raw_lower and ("imbuci" in raw_lower))
+        or "doble tirada" in raw_lower
+    ):
+        adjustment += 0.14
+
+    if _SANITY_QI_QUERY_RE.search(joined_query) and (
+        ("cordura" in raw_lower and ("pre-muerte" in raw_lower or "muerte mental" in raw_lower or "100" in raw_lower))
+        or ("qi" in raw_lower and "sha" in raw_lower and ("-20" in raw_lower or "zen" in raw_lower))
+    ):
+        adjustment += 0.14
 
     if (
         _RUNA_WORD_RE.search(joined_query)

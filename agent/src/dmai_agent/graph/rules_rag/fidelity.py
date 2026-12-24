@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from typing import Any, Literal, Sequence
 
@@ -26,6 +27,62 @@ _FIDELITY_NUM_PREDICT = 1536
 _RAW_PREVIEW_MAX_CHARS = 300
 _MIN_REPAIR_TIMEOUT_SECONDS = 15.0
 
+_IPB_EQUATION_RE = re.compile(
+    r"\bM\s*=\s*(-?\d+(?:[.,]\d+)?)"
+    r"(?:\s*\([^)\n]{0,60}\))?"
+    r"\s*\+\s*AC\s*=\s*(-?\d+(?:[.,]\d+)?)"
+    r"(?:\s*\([^)\n]{0,60}\))?"
+    r"\s*\+\s*N\s*=\s*(-?\d+(?:[.,]\d+)?)"
+    r"(?:\s*\([^)\n]{0,60}\))?"
+    r"\s*=\s*(?:IPB\s*=?\s*)?(-?\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+_SIMPLE_SUM3_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(-?\d+(?:[.,]\d+)?)\s*\+\s*(-?\d+(?:[.,]\d+)?)\s*\+\s*(-?\d+(?:[.,]\d+)?)"
+    r"\s*=\s*(?:IPB\s*=?\s*)?(-?\d+(?:[.,]\d+)?)(?![A-Za-z0-9_dD])",
+    re.IGNORECASE,
+)
+
+
+def _parse_num(raw: str) -> float:
+    return float(raw.replace(",", "."))
+
+
+def _check_arithmetic_consistency(draft: str) -> list[UnsupportedClaim]:
+    """Deterministically detect mismatched M+AC+N=IPB and simple a+b+c=d equations."""
+    text = str(draft or "")
+    if "+" not in text or "=" not in text:
+        return []
+    errors: list[UnsupportedClaim] = []
+    matched_spans: list[tuple[int, int]] = []
+    for match in _IPB_EQUATION_RE.finditer(text):
+        matched_spans.append(match.span())
+        a, b, c, d = (_parse_num(match.group(i)) for i in (1, 2, 3, 4))
+        expected = a + b + c
+        if abs(expected - d) > 1e-6:
+            errors.append(
+                UnsupportedClaim(
+                    claim=match.group(0).strip(),
+                    reason=f"Error aritmético: {a:g} + {b:g} + {c:g} = {expected:g}, no {d:g}.",
+                    evidence_refs=[],
+                )
+            )
+    for match in _SIMPLE_SUM3_RE.finditer(text):
+        start, end = match.span()
+        if any(s <= start and end <= e for s, e in matched_spans):
+            continue
+        a, b, c, d = (_parse_num(match.group(i)) for i in (1, 2, 3, 4))
+        expected = a + b + c
+        if abs(expected - d) > 1e-6:
+            errors.append(
+                UnsupportedClaim(
+                    claim=match.group(0).strip(),
+                    reason=f"Error aritmético: {a:g} + {b:g} + {c:g} = {expected:g}, no {d:g}.",
+                    evidence_refs=[],
+                )
+            )
+    return errors
+
 
 class _ClaimAuditItem(BaseModel):
     """Per-claim classification emitted by the verifier LLM."""
@@ -47,7 +104,11 @@ class _FidelityAuditOutput(BaseModel):
     notes: str | None = None
 
 
-def _to_verdict(audit: _FidelityAuditOutput) -> FidelityVerdict:
+def _to_verdict(
+    audit: _FidelityAuditOutput,
+    *,
+    arithmetic_errors: Sequence[UnsupportedClaim] = (),
+) -> FidelityVerdict:
     failing = [
         UnsupportedClaim(
             claim=item.claim,
@@ -57,6 +118,8 @@ def _to_verdict(audit: _FidelityAuditOutput) -> FidelityVerdict:
         for item in audit.checks
         if item.status in ("contradicted", "invented")
     ]
+    if arithmetic_errors:
+        failing.extend(arithmetic_errors)
     return FidelityVerdict(
         supported=len(failing) == 0,
         unsupported_claims=failing,
@@ -126,11 +189,12 @@ async def verify_fidelity(
         except Exception as exc:  # noqa: BLE001 - fail-closed FR-020
             raise RulesRAGUnavailableError("inference_unavailable", str(exc)) from exc
 
+    arithmetic_errors = _check_arithmetic_consistency(draft)
     started = time.monotonic()
     raw = await _invoke(prompt, timeout_seconds)
     try:
         parsed = extract_structured_output(raw, _FidelityAuditOutput)
-        return _to_verdict(parsed)  # type: ignore[arg-type]
+        return _to_verdict(parsed, arithmetic_errors=arithmetic_errors)  # type: ignore[arg-type]
     except StructuredOutputError as first_exc:
         logger.bind(
             event="rules_rag_fidelity_parse_error",
@@ -157,7 +221,7 @@ async def verify_fidelity(
         repaired_raw = await _invoke(repair_prompt, remaining_timeout)
         try:
             repaired_parsed = extract_structured_output(repaired_raw, _FidelityAuditOutput)
-            return _to_verdict(repaired_parsed)  # type: ignore[arg-type]
+            return _to_verdict(repaired_parsed, arithmetic_errors=arithmetic_errors)  # type: ignore[arg-type]
         except StructuredOutputError as second_exc:
             logger.bind(
                 event="rules_rag_fidelity_parse_error",

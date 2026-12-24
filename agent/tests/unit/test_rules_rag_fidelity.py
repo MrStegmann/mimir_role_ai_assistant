@@ -434,3 +434,19 @@ def test_generation_user_prompt_omits_fragment_label_and_adds_conditional_remind
         "Uso un hechizo defensivo en la fase defensiva y fallo. ¿Entra en CD?", items
     )
     assert "usos defensivos por turno" in defensive
+
+    ipb_audit = build_generation_user_prompt(
+        "Calcula el IPB y audita un hechizo de 1 acción con M=4 y sin compensación.", items
+    )
+    assert "Auditoría IPB (Regla 9)" in ipb_audit
+    assert "infracción vinculante de acciones" in ipb_audit
+    assert "IPB = M + AC + N" in ipb_audit
+    assert "AC`, `N" in ipb_audit
+
+    combat_interrupt = build_generation_user_prompt(
+        "Si me golpean y me interrumpen un lanzamiento prolongado de M=4 antes de completarlo, ¿pierdo el recurso?",
+        items,
+    )
+    assert "Auditoría IPB (Regla 9)" not in combat_interrupt
+    assert "Auditoría IPB (Regla 9)" not in talents
+    assert "Auditoría IPB (Regla 9)" not in plain

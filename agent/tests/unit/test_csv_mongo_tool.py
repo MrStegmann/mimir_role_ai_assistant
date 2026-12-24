@@ -1157,7 +1157,8 @@ async def test_catalog_summary_and_planner_prompt_only_expose_declared_filter_co
     from dmai_agent.tools.csv_mongo_tool import CSV_TOOL_PLANNER_SYSTEM_PROMPT
 
     assert "(o `tipo`/`Tipo`)" not in CSV_TOOL_PLANNER_SYSTEM_PROMPT
-    assert "no uses claves de filtro (como `tipo`)" in CSV_TOOL_PLANNER_SYSTEM_PROMPT.lower()
+    assert "(como `tipo`)" not in CSV_TOOL_PLANNER_SYSTEM_PROMPT.lower()
+    assert "no uses claves de filtro en colecciones cuya lista de columnas no las declare" in CSV_TOOL_PLANNER_SYSTEM_PROMPT.lower()
 
     store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
     await store.import_csv_text(
@@ -1168,4 +1169,11 @@ async def test_catalog_summary_and_planner_prompt_only_expose_declared_filter_co
     summary = await tool.build_catalog_summary_text()
     assert "Columnas filtrables: Nombre, Escuela, Maná" in summary
     assert "Tipos registrados:" not in summary
+
+    allowed, rejected = store.validate_filter_columns(
+        ["id", "nombre", "escuela", "recurso", "activacion"],
+        {"tipo": "Cataclismo de Sombras"},
+    )
+    assert allowed == {}
+    assert rejected == ["tipo"]
 

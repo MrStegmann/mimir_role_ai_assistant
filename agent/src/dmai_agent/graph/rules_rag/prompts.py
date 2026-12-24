@@ -7,6 +7,8 @@ from typing import Sequence
 
 from dmai_agent.graph.rules_rag.retrieval import (
     _FORCED_MOVE_QUERY_RE,
+    _QUERY_COMBAT_INTERRUPT_RE,
+    _QUERY_CREATION_RE,
     _RUNE_PHASE_QUERY_RE,
     _SANITY_QI_QUERY_RE,
     _TALENT_COUNT_QUERY_RE,
@@ -226,6 +228,16 @@ def _build_contextual_reminders(
         reminders.append(
             "- Hechizos defensivos: si constan en la evidencia, incluye el límite de usos defensivos por turno "
             "y si el efecto persiste en éxito."
+        )
+
+    if _QUERY_CREATION_RE.search(q) and not _QUERY_COMBAT_INTERRUPT_RE.search(q):
+        reminders.append(
+            "- Auditoría IPB (Regla 9): responde estrictamente en este orden: "
+            "(1) señala primero si hay infracción vinculante de acciones según `M` "
+            "(`M = 4` o `5` exige `2–3 acciones`, no `1`), "
+            "(2) expón la fórmula `IPB = M + AC + N`, "
+            "(3) pide al final los parámetros que falten (`AC`, `N`). "
+            "Si hay infracción vinculante, no propongas ejemplos ni diseños alternativos."
         )
 
     return reminders

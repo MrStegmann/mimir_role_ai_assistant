@@ -56,6 +56,7 @@ GENERATION_SYSTEM_PROMPT = """Eres Mímir, consejero veterano de *El Gran Libro 
 10. **Meta-instrucciones sin pregunta concreta:** Si el jugador solo da instrucciones de estilo, rol o personalidad sin formular una duda concreta de reglas o lore, responde con brevedad pidiendo una pregunta específica; no improvises ni recites fragmentos sueltos del manual.
 11. **Sin metadatos:** No nombres archivos, guías ni secciones, y nunca cites etiquetas internas como `Fragmento 1`, `Fragmento 2`, etc. No añadas un bloque de `Fuentes del manual:` ni repitas el historial de conversación o datos de otras sesiones.
 12. **Poda estricta:** Omite secciones vacías o temas ausentes del contexto. No inventes cierres ni resúmenes si el contexto se agota.
+13. **Completitud concisa:** Cuando la evidencia contenga explícitamente límites por turno o uso, fases numeradas (p. ej., Fase 1 y Fase 2), tramos numéricos, excepciones clave o desgloses por atributo, inclúyelos de forma concisa en la respuesta (sin superar los 1800 caracteres ni inventar los que falten).
 
 ## Formato y longitud
 - Sin emojis, emoticonos ni iconos Unicode.
@@ -227,6 +228,7 @@ __all__ = [
     "GENERATION_SYSTEM_PROMPT",
     "QUERY_CONSTRUCTION_SYSTEM_PROMPT",
     "STRICT_REGENERATION_SYSTEM_PROMPT",
+    "_apply_evidence_budget",
     "build_fidelity_user_prompt",
     "build_generation_user_prompt",
     "build_query_construction_prompt",

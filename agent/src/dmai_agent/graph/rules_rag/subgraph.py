@@ -31,6 +31,7 @@ from dmai_agent.graph.rules_rag.prompts import (
     PROMPT_VERSION,
     QUERY_CONSTRUCTION_SYSTEM_PROMPT,
     STRICT_REGENERATION_SYSTEM_PROMPT,
+    _apply_evidence_budget,
 )
 from dmai_agent.security.output_guard import verify_output
 from dmai_agent.graph.rules_rag.query_rewriting import construct_autonomous_queries
@@ -620,7 +621,18 @@ class RulesRAGSubgraph:
         sources: list[str] = []
         seen: set[str] = set()
         if bundle is not None:
-            for item in bundle.items:
+            if state.get("llm_invoked", False):
+                selected_items = [
+                    item
+                    for item, _ in _apply_evidence_budget(
+                        bundle.items,
+                        self.context_max_chars,
+                        query=state.get("query", ""),
+                    )
+                ]
+            else:
+                selected_items = list(bundle.items)
+            for item in selected_items:
                 fuente = item.payload.fuente.strip()
                 if fuente and fuente not in seen:
                     seen.add(fuente)

@@ -1,146 +1,95 @@
-# Feature Specification: Control de concurrencia, rate limiting y observabilidad operativa
+# Feature Specification: Control de Concurrencia, Rate Limiting, Health Checks y Observabilidad Operativa
 
 **Feature Branch**: `005-concurrency-health-observability`
 
 **Created**: 2026-11-27
 
-**Status**: Draft
+**Updated**: 2026-12-24
+
+**Status**: Implemented (reconciled with codebase)
 
 **Input**: User description: "Keep `docs/scrum/sprint-5/TODO` as a context for specify" (HU-5.1, T-5.1.1, T-5.1.2, T-5.1.3)
 
-## Clarifications
+## Clarifications & Audit Reconciliation (2026-12-24)
 
-### Session 2026-11-27
-
-- Q: Si una consulta lleva demasiado tiempo esperando turno en la cola de inferencia, ¿qué debe pasar con ella? → A: Espera hasta un tiempo máximo configurable (p. ej. 60 s); después recibe un aviso de "sistema ocupado, inténtalo de nuevo".
-- Q: ¿Debe el endpoint de estado exigir autenticación o puede ser público? → A: Público, con detalle genérico por componente (sin URIs ni credenciales).
-- Q: ¿Debe el límite de frecuencia por usuario aplicarse también a administradores o solo a jugadores? → A: Se aplica a todos los usuarios por igual, sin excepciones.
-- Q: ¿Debe el registro estructurado de cada consulta incluir el texto de la pregunta y la respuesta, o solo metadatos? → A: Solo metadatos, sin texto de pregunta ni de respuesta.
-- Q: ¿Qué debe ocurrir con el estado global cuando falla un componente que no impide responder consultas básicas? → A: Cualquier componente caído marca el servicio como no disponible (los cuatro son críticos).
+- **Comprobación del modelo actualizada a Ollama**: Se sustituye la redacción obsoleta de *"modelo y tokenizador cargados en memoria"*. `HealthChecker` invoca `llm_client.check_health(timeout_seconds=...)` (`GET {OLLAMA_BASE_URL}/api/tags`).
+- **Endpoint de liveness añadido**: Además de `GET /health` (readiness profundo), existe `GET /health/live` (`LivenessResponse {status: "alive"}`), utilizado por el healthcheck de `docker-compose.yml`.
+- **Telemetría de arnés y proximidad a timeout**: `query_log.py` incluye `evaluate_timeout_proximity()` (`warning` ≥ `70%`, `critical` ≥ `85%` o decisión en `{"llm_timeout_fallback", "system_busy"}`) y `build_harness_event()` (`failure_type`, `layer`, `reason`, `tool_call_id`, `queue_wait_ms`, `generation_ms`, `timeout_risk`).
+- **Discrepancia real de default detectada** (sin modificar código): `evaluate_timeout_proximity()` en `query_log.py` usa `generation_timeout_seconds=90.0` como default, mientras que `config.py` define `ollama_timeout_seconds=120.0` y `llm_generation_timeout_seconds=120.0`.
+- **Alcance de `WriteSerializer`**: Se utiliza explícitamente en `DocumentRegistry` (`documents`).
+- **Alineación constitucional**: Referencia actualizada a Constitución v4.0.0 (sin referencias a v2.0.0).
 
 ## User Scenarios & Testing *(mandatory)*
 
-### User Story 1 - Consultas simultáneas sin fallos ni pérdida de datos (Priority: P1)
+### User Story 1 - Concurrencia Controlada y Serialización de Escrituras (Priority: P1)
 
-Como administrador del sistema, quiero que cuando varios jugadores y el Backoffice consulten al asistente a la vez, las peticiones al modelo local se atiendan de forma ordenada (en cola) y que las escrituras de datos persistentes no entren en conflicto, para evitar errores por falta de memoria del hardware local y datos corruptos o perdidos.
-
-**Why this priority**: Es la protección esencial de estabilidad. Sin ella, la carga concurrente puede tumbar el servicio o corromper el historial.
-
-**Independent Test**: Lanzar de forma simultánea decenas de consultas y escrituras sobre el backend y verificar que todas terminan correctamente, que la inferencia se ejecuta sin exceder el límite de ejecuciones simultáneas configurado y que ningún dato persistido se pierde ni se corrompe.
+Como operador, quiero que las inferencias hacia Ollama se ejecuten bajo un límite configurable en cola FIFO y que las escrituras en el registro documental estén serializadas, evitando saturación del hardware local o condiciones de carrera.
 
 **Acceptance Scenarios**:
 
-1. **Given** el límite de inferencias simultáneas es 1, **When** llegan varias consultas a la vez, **Then** se procesan una tras otra en orden de llegada y todas reciben respuesta sin error de memoria.
-2. **Given** múltiples operaciones de escritura concurrentes (alta, actualización, borrado) sobre el almacenamiento persistente, **When** se ejecutan en paralelo, **Then** todas se aplican de forma consistente y sin corrupción.
-3. **Given** el límite de concurrencia es configurable, **When** el administrador lo modifica, **Then** el sistema respeta el nuevo valor sin cambios de código.
+1. **Given** `InferenceGate(max_concurrency=INFERENCE_MAX_CONCURRENCY, queue_timeout_seconds=INFERENCE_QUEUE_TIMEOUT_SECONDS)` (defaults `1` y `60.0s`), **When** llegan consultas simultáneas, **Then** se encolan mediante `asyncio.Semaphore` en orden de llegada y miden `queue_wait_ms` y `generation_ms` vía `ContextVar` (`timed_inference_slot`).
+2. **Given** una consulta que supera `queue_timeout_seconds` esperando turno, **When** vence `asyncio.wait_for`, **Then** lanza `InferenceBusyError` sin ejecutar la inferencia y devuelve aviso de sistema ocupado (`decision="system_busy"`).
+3. **Given** un fallo o cancelación dentro de una inferencia, **When** sale del contexto del semáforo, **Then** libera el turno garantizando que las siguientes peticiones continúen.
+4. **Given** escrituras concurrentes sobre `DocumentRegistry`, **When** se invocan a través de `WriteSerializer.write()`, **Then** un `asyncio.Lock` de proceso garantiza consistencia.
 
 ---
 
-### User Story 2 - Límite de frecuencia por usuario en Discord (Priority: P2)
+### User Story 2 - Rate Limiting por Usuario en Discord (Priority: P2)
 
-Como jugador, si envío mensajes demasiado seguidos al asistente en Discord, recibo un aviso amable con los segundos que debo esperar, para entender por qué no obtengo respuesta inmediata. Como administrador, quiero que esos mensajes excedentes no lleguen al backend.
-
-**Why this priority**: Reduce la carga evitando que un solo usuario sature la cola, pero depende menos críticamente que la protección del backend.
-
-**Independent Test**: Enviar dos consultas consecutivas dentro del intervalo configurado desde el mismo usuario y verificar que la segunda recibe aviso con tiempo restante y no genera ninguna petición al backend.
+Como jugador y administrador, quiero que `UserRateLimiter` aplique un intervalo mínimo configurable por usuario en DMs e hilos privados sin excepciones por rol.
 
 **Acceptance Scenarios**:
 
-1. **Given** un intervalo de espera configurado (p. ej. 5 segundos), **When** un usuario envía una segunda consulta antes de que transcurra, **Then** recibe un aviso breve con los segundos restantes y la consulta no se procesa.
-2. **Given** el usuario ya esperó el intervalo completo, **When** envía una nueva consulta, **Then** se procesa con normalidad.
-3. **Given** dos usuarios distintos consultan al mismo tiempo, **When** uno está en espera, **Then** el otro no se ve afectado.
-4. **Given** el límite aplica por igual, **When** el usuario escribe por mensaje directo o en su hilo privado del asistente, **Then** se aplica el mismo control en ambos canales.
+1. **Given** `USER_COOLDOWN_SECONDS` (default `5.0`, desactivado si `<= 0`), **When** un usuario envía una segunda consulta antes de expirar el cooldown, **Then** recibe aviso con `retry_after_seconds` (redondeado hacia arriba, mín. `1s`) y la consulta no llega a `api-agent`.
+2. **Given** dos usuarios distintos, **When** uno está en espera, **Then** el otro no se ve afectado.
 
 ---
 
-### User Story 3 - Comprobación de estado del sistema (Priority: P2)
+### User Story 3 - Endpoints de Liveness y Readiness (`/health/live` y `/health`) (Priority: P2)
 
-Como administrador o script de operación, quiero consultar un único punto de estado que me indique si cada componente crítico (modelo en memoria, almacenamiento persistente, base de datos de usuarios/sesiones y base vectorial) está operativo, para detectar y diagnosticar fallos rápidamente.
-
-**Why this priority**: Habilita la operación y el diagnóstico, pero no afecta directamente a los jugadores.
-
-**Independent Test**: Consultar el estado con todos los componentes disponibles (resultado correcto) y repetir con cada componente degradado por separado (resultado de no disponible con detalle del componente afectado).
+Como operador u orquestador de contenedores, quiero comprobar tanto que el proceso responde (`/health/live`) como el estado real de los 4 componentes críticos (`/health`) sin autenticación ni fugas de credenciales/URIs.
 
 **Acceptance Scenarios**:
 
-1. **Given** todos los componentes operativos, **When** se consulta el estado, **Then** se informa disponibilidad correcta con el estado individual de cada componente.
-2. **Given** al menos un componente no disponible, **When** se consulta el estado, **Then** se informa servicio no disponible indicando qué componente falla y por qué.
-3. **Given** la colección vectorial requerida no existe, **When** se consulta el estado, **Then** el componente vectorial se reporta como no saludable.
-4. **Given** el modelo aún no se ha cargado en memoria, **When** se consulta el estado, **Then** se reporta como no saludable.
+1. **Given** el servicio arrancado, **When** se consulta `GET /health/live`, **Then** responde `200 {"status": "alive"}` de forma inmediata.
+2. **Given** `GET /health` ejecutado en paralelo (`asyncio.gather`) con timeout por componente (`HEALTH_COMPONENT_TIMEOUT_SECONDS=2.0`), **When** verifica:
+   - `model`: `llm_client.check_health()` hacia Ollama (`GET /api/tags`).
+   - `storage`: `find_one({})` sobre colección `documents`.
+   - `database`: `persistence.ping()` y chequeo sobre `users`, `sessions`, `character_sessions`.
+   - `vector`: `qdrant_client.get_collections` comprobando existencia de `QDRANT_COLLECTION` (`collection_missing` si no existe).
+   **Then** devuelve `200` (`status="ok"`) si los 4 están sanos, o `503` (`status="unavailable"`) indicando por componente solo estado y código de razón (`ok | not_loaded | unreachable | collection_missing | timeout | error`).
 
 ---
 
-### User Story 4 - Trazabilidad estructurada de consultas (Priority: P3)
+### User Story 4 - Trazabilidad Estructurada Sanitizada y Telemetría de Timeout (Priority: P3)
 
-Como administrador, quiero que cada consulta al agente quede registrada de forma estructurada (origen, sesión, tiempo de respuesta, puntuaciones de recuperación y si se activó el corte por falta de datos), para auditar la calidad de la recuperación y analizar incidencias.
-
-**Why this priority**: Aporta observabilidad y calidad analítica; el servicio funciona sin ella.
-
-**Independent Test**: Realizar consultas desde Discord y desde el Backoffice y comprobar que cada una genera un registro con todos los campos requeridos, incluyendo casos con y sin resultados suficientes.
+Como administrador, quiero registros JSON estructurados sin texto de consultas/respuestas ni secretos, con clasificación uniforme de fallos y riesgo de timeout.
 
 **Acceptance Scenarios**:
 
-1. **Given** una consulta procesada, **When** finaliza, **Then** existe un registro estructurado con origen (Discord o administración), identificador de sesión, tiempo de respuesta, puntuaciones de recuperación y resultado del corte por falta de datos.
-2. **Given** el nivel de registro es configurable, **When** el administrador lo cambia, **Then** el volumen de detalle emitido se ajusta.
-3. **Given** una consulta sin resultados suficientes, **When** se activa el corte, **Then** el registro lo refleja explícitamente.
-
----
-
-### Edge Cases
-
-- Una consulta espera en cola más del tiempo máximo configurable (p. ej. 60 s): se abandona su espera y el usuario recibe un aviso de "sistema ocupado, inténtalo de nuevo".
-- Una inferencia falla estando en cola: debe liberar su turno para no bloquear las siguientes.
-- Valor de espera por usuario inválido, ausente o cero: se aplica un valor por defecto seguro o se desactiva el límite de forma explícita.
-- Reinicio del bot: los tiempos de espera en memoria se reinician y es aceptable.
-- El estado del sistema se consulta mientras hay una inferencia en curso: debe responder rápido sin ser bloqueado por la cola.
-- Un componente tarda en responder en la comprobación de estado: se reporta como no disponible tras un tiempo máximo en lugar de colgar la consulta.
-- Registros de consulta no deben incluir credenciales, tokens ni URIs privadas.
+1. **Given** `configure_logging(level=LOG_LEVEL, serialize=True)` (`logging_setup.py`), **When** se emite cualquier registro Loguru, **Then** pasa por doble sanitización (`sanitizing_filter` + `_wrap_sanitizing_sink`), con `backtrace=False` y `diagnose=False`, redactando URIs con credenciales, tokens, JWT, bcrypt, `sk-`, correos, teléfonos y claves `extra` sensibles (`query`, `prompt`, `token`, `arguments`, etc.).
+2. **Given** la finalización de una consulta, **When** se emite `event="agent_query"` (`build_query_record`), **Then** incluye origen (`discord` o `admin`), `session_key`, latencias, puntuaciones de recuperación, `guardrail_triggered` y `timeout_risk` (`ok | warning | critical`).
+3. **Given** un bloqueo de seguridad, contenido o estructura, **When** se emite `harness_guardrail` (`build_harness_event`), **Then** registra `failure_type` (`structural | content | security`), `layer` (`input | tool_guard | output_verifier | runtime`), `reason` y `tool_call_id`.
 
 ## Requirements *(mandatory)*
 
-### Functional Requirements
-
-- **FR-001**: El sistema MUST limitar el número de inferencias del modelo local ejecutadas simultáneamente a un valor configurable (por defecto 1), encolando el resto en orden de llegada.
-- **FR-001a**: El sistema MUST aplicar un tiempo máximo de espera en cola configurable (p. ej. 60 s); al superarlo MUST cancelar la espera, MUST NOT ejecutar la inferencia y MUST responder con un aviso de "sistema ocupado, inténtalo de nuevo".
-- **FR-002**: El sistema MUST liberar el turno de inferencia aunque la ejecución falle o se cancele.
-- **FR-003**: El sistema MUST serializar las operaciones de escritura (alta, actualización, borrado) sobre el almacenamiento persistente para evitar pérdida o corrupción de datos bajo concurrencia.
-- **FR-004**: El bot de Discord MUST aplicar un intervalo mínimo configurable entre consultas de un mismo usuario, independiente para cada usuario y sin exenciones por rol (se aplica por igual a administradores).
-- **FR-005**: El intervalo de espera MUST aplicarse tanto en mensajes directos como en hilos privados del asistente.
-- **FR-006**: Cuando un usuario está en espera, el bot MUST responder con un aviso breve que indique los segundos restantes y MUST NOT enviar la consulta al backend.
-- **FR-007**: El sistema MUST ofrecer una comprobación de estado que verifique: (a) modelo y tokenizador cargados en memoria, (b) acceso al almacenamiento persistente, (c) conectividad con la base de datos de usuarios y sesiones, (d) conectividad con la base vectorial y existencia de la colección requerida.
-- **FR-008**: La comprobación de estado MUST tratar los cuatro componentes como críticos: devuelve éxito global solo si todos están sanos y, si falla cualquiera, MUST devolver indicación de servicio no disponible con el detalle por componente.
-- **FR-009**: La comprobación de estado MUST ser accesible sin autenticación, MUST mostrar por componente solo estado y motivo genérico, MUST aplicar un tiempo máximo por componente y MUST NOT exponer información sensible (credenciales, URIs).
-- **FR-010**: El backend MUST emitir registros estructurados con nivel de detalle configurable.
-- **FR-011**: Cada consulta al agente MUST registrar: origen (`discord` o `admin`), identificador de sesión, tiempo de respuesta, puntuaciones de recuperación devueltas y si se activó el corte por falta de datos (guardrails).
-- **FR-012**: Los registros MUST NOT contener el texto de la pregunta ni de la respuesta (solo metadatos), ni credenciales, tokens, claves ni URIs privadas.
-- **FR-013**: Los parámetros (límite de inferencias simultáneas, tiempo máximo de espera en cola, intervalo de espera por usuario, nivel de registro) MUST ser configurables por entorno sin modificar código.
-- **FR-014**: El comportamiento concurrente, el rate limiting y la comprobación de estado MUST estar cubiertos por pruebas automatizadas, incluyendo simulación de peticiones simultáneas.
-
-### Key Entities
-
-- **Turno de inferencia**: Permiso limitado para ejecutar el modelo; atributos: límite máximo configurable, orden de llegada.
-- **Registro de espera por usuario**: Asociación entre usuario de Discord y el instante de su última consulta aceptada; determina los segundos restantes de espera.
-- **Estado de componente**: Resultado de salud de cada componente (modelo, almacenamiento, base de datos, base vectorial) con estado y motivo.
-- **Registro de consulta**: Entrada estructurada con origen, sesión, duración, puntuaciones de recuperación y resultado del corte por falta de datos.
+- **FR-001**: `InferenceGate` DEBE limitar la concurrencia con `INFERENCE_MAX_CONCURRENCY` (default `1`) y cancelar esperas que superen `INFERENCE_QUEUE_TIMEOUT_SECONDS` (default `60.0s`) lanzando `InferenceBusyError`.
+- **FR-002**: El turno de inferencia DEBE liberarse siempre incluso ante excepciones o cancelaciones.
+- **FR-003**: `WriteSerializer` DEBE serializar operaciones de escritura en `DocumentRegistry`.
+- **FR-004**: `UserRateLimiter` DEBE limitar por usuario en DMs e hilos de Discord usando `USER_COOLDOWN_SECONDS` (default `5.0`).
+- **FR-005**: `GET /health/live` DEBE devolver `200 {"status": "alive"}` sin consultar dependencias externas.
+- **FR-006**: `GET /health` (público, sin credenciales ni URIs) DEBE evaluar `model`, `storage`, `database` y `vector` en paralelo con timeout `HEALTH_COMPONENT_TIMEOUT_SECONDS` (default `2.0`), devolviendo `200` solo si los 4 están sanos y `503` en otro caso.
+- **FR-007**: `logging_setup.py` DEBE emitir JSON estructurado con nivel configurable (`LOG_LEVEL`: `DEBUG|INFO|WARNING|ERROR`, default `INFO`) y doble sanitización de secretos/PII/consultas.
+- **FR-008**: `query_log.py` DEBE calcular `timeout_risk` (`warning` ≥ `0.70`, `critical` ≥ `0.85` o timeout/busy) y generar eventos de solo metadatos (`agent_query`, `harness_guardrail`).
 
 ## Success Criteria *(mandatory)*
 
-### Measurable Outcomes
-
-- **SC-001**: Bajo una ráfaga de al menos 20 consultas simultáneas, el 100% recibe respuesta sin errores por falta de memoria ni caída del servicio.
-- **SC-002**: Tras 100 escrituras concurrentes, el 100% de los datos esperados está presente y consistente, sin corrupción.
-- **SC-003**: El 100% de las consultas enviadas por un usuario dentro del intervalo configurado son rechazadas con aviso y 0 llegan al backend.
-- **SC-004**: El aviso de espera se muestra al jugador en menos de 1 segundo.
-- **SC-005**: La comprobación de estado responde en menos de 5 segundos incluso con un componente caído, e identifica correctamente el componente afectado en el 100% de los casos de prueba.
-- **SC-006**: El 100% de las consultas procesadas genera un registro estructurado con todos los campos requeridos.
-- **SC-007**: El administrador puede diagnosticar qué componente falla con una única consulta de estado, sin revisar otros registros.
+- **SC-001**: Bajo ráfagas concurrentes, el 100% de las inferencias respetan `INFERENCE_MAX_CONCURRENCY` y liberan el turno tras fallos.
+- **SC-002**: 100% de consultas dentro del cooldown de Discord rechazadas localmente sin tráfico a `api-agent`.
+- **SC-003**: `GET /health` identifica el componente afectado en < 5 s sin exponer secretos ni URIs.
+- **SC-004**: 0% de logs contienen texto crudo de consultas/respuestas, prompts, credenciales o PII.
 
 ## Assumptions
 
-- Esta especificación toma como contexto la historia HU-5.1 y las tareas T-5.1.1, T-5.1.2 y T-5.1.3 de `docs/scrum/sprint-5/TODO`.
-- Los documentos de origen mencionan TinyDB; la constitución vigente (v2.0.0) establece que toda la persistencia reside en MongoDB sin TinyDB. Se interpreta el requisito de "escrituras seguras" y de "acceso al almacenamiento" sobre el almacenamiento persistente vigente, y no se verifica TinyDB como componente independiente.
-- El límite de inferencias simultáneas por defecto es 1, apropiado para hardware local de un único equipo.
-- El control de espera por usuario se mantiene en memoria del bot; reiniciar el bot lo reinicia y es aceptable.
-- Un ejemplo de intervalo por defecto es 5 segundos.
-- Las consultas del Backoffice no están sujetas al rate limiting de Discord, pero sí a la cola de inferencia compartida.
-- Dependen de funcionalidades ya existentes: agente RAG con guardrails (002), bot de Discord con hilos privados (003) y Backoffice (004).
+- Alineada con Constitución v4.0.0. Sin TinyDB; persistencia unificada en MongoDB por URI.
+- `UserRateLimiter` e `InferenceGate` residen en memoria por instancia de proceso.

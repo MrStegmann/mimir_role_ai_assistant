@@ -69,6 +69,8 @@ def _match_filter(doc: dict[str, Any], flt: dict[str, Any]) -> bool:
             continue
         val = doc.get(key)
         if isinstance(cond, dict):
+            if "$in" in cond and val not in cond["$in"]:
+                return False
             if "$gte" in cond and (val is None or val < cond["$gte"]):
                 return False
             if "$lte" in cond and (val is None or val > cond["$lte"]):
@@ -128,7 +130,13 @@ class _FakeWorkflow:
         return await self._handler(session_key, query)
 
 
-def _build_settings(tmp_path: Path, pw_hash: str, *, export_limit: int = 5000) -> Settings:
+def _build_settings(
+    tmp_path: Path,
+    pw_hash: str,
+    *,
+    export_limit: int = 5000,
+    report_limit: int = 500,
+) -> Settings:
     return Settings(
         qdrant_uri="http://localhost:6333",
         qdrant_collection="dmai_telemetry_test",
@@ -151,6 +159,7 @@ def _build_settings(tmp_path: Path, pw_hash: str, *, export_limit: int = 5000) -
         jwt_expire_minutes=60,
         cookie_secure=False,
         telemetry_export_max_records=export_limit,
+        telemetry_report_max_records=report_limit,
     )
 
 
@@ -159,10 +168,16 @@ def _make_runtime(
     workflow_handler,
     *,
     export_limit: int = 5000,
+    report_limit: int = 500,
 ) -> tuple[Settings, AgentRuntime, TelemetryStore, AdminStore]:
     bootstrap = AdminAuthService(_build_settings(tmp_path, "$2b$12$" + "a" * 53))
     pw_hash = bootstrap.hash_password("AdminPass123!")
-    cfg = _build_settings(tmp_path, pw_hash, export_limit=export_limit)
+    cfg = _build_settings(
+        tmp_path,
+        pw_hash,
+        export_limit=export_limit,
+        report_limit=report_limit,
+    )
 
     mongo_client = FakeAsyncMongoClient()
     qdrant_client = QdrantClient(":memory:")
@@ -490,6 +505,7 @@ async def test_admin_telemetry_export_csv_formula_safety_json_and_truncation(tmp
         assert report["total_matching"] == 3
         assert report["exported_count"] == 2
         assert report["truncated"] is True
+        assert report["scope"] == "filtered"
         assert report["summary"]["total_interactions"] == 3
         assert len(report["items"]) == 2
 
@@ -532,3 +548,179 @@ async def test_admin_telemetry_query_performance_under_2s(tmp_path: Path):
         assert l_resp.status_code == 200
         assert s_resp.json()["total_interactions"] == 500
         assert elapsed < 2.0
+
+
+@pytest.mark.asyncio
+async def test_admin_telemetry_single_and_selection_exports_and_markdown_report(tmp_path: Path):
+    async def _noop(_s: str, _q: str) -> dict[str, Any]:
+        return {"response": "ok", "decision": "llm_generated"}
+
+    cfg, runtime, telemetry_store, _ = _make_runtime(
+        tmp_path,
+        _noop,
+        export_limit=10,
+        report_limit=2,
+    )
+    base_time = datetime(2026, 12, 22, 10, 0, 0, tzinfo=timezone.utc)
+    records = [
+        _seed_record(
+            interaction_id="sel-1",
+            created_at=base_time,
+            source="discord",
+            decision="llm_generated",
+            query="=FORMULA_TEST",
+            response="Respuesta con ```codigo``` y | pipe",
+            latency_ms=100.0,
+        ),
+        _seed_record(
+            interaction_id="sel-2",
+            created_at=base_time + timedelta(minutes=5),
+            source="backoffice",
+            decision="llm_timeout_fallback",
+            query="Segunda consulta",
+            response=None,
+            latency_ms=400.0,
+            timeout_risk="critical",
+            guardrail_triggered=True,
+        ),
+        _seed_record(
+            interaction_id="sel-3",
+            created_at=base_time + timedelta(minutes=10),
+            source="discord",
+            decision="out_of_domain_cutoff",
+            query="Tercera consulta",
+            response="Fuera de dominio",
+            latency_ms=50.0,
+            timeout_risk="ok",
+            guardrail_triggered=True,
+        ),
+    ]
+    for rec in records:
+        await telemetry_store.insert_record(rec)
+
+    app = create_app(settings=cfg, runtime_factory=lambda _c: runtime)
+    app.state.runtime = runtime
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Unauthenticated -> 401
+        assert (await client.get("/admin/telemetry/sel-1/export", params={"format": "json"})).status_code == 401
+        assert (
+            await client.post(
+                "/admin/telemetry/export",
+                json={"format": "md", "interaction_ids": ["sel-1"]},
+            )
+        ).status_code == 401
+
+        cookies = _admin_cookie(runtime)
+
+        # Single export 404
+        assert (
+            await client.get(
+                "/admin/telemetry/no-existe/export",
+                cookies=cookies,
+                params={"format": "md"},
+            )
+        ).status_code == 404
+
+        # Single export JSON
+        s_json = await client.get(
+            "/admin/telemetry/sel-1/export",
+            cookies=cookies,
+            params={"format": "json"},
+        )
+        assert s_json.status_code == 200
+        assert s_json.headers["X-Telemetry-Export-Count"] == "1"
+        assert s_json.headers["X-Telemetry-Total-Matching"] == "1"
+        assert s_json.headers["X-Telemetry-Truncated"] == "false"
+        s_json_body = s_json.json()
+        assert s_json_body["scope"] == "individual"
+        assert s_json_body["summary"]["total_interactions"] == 1
+        assert s_json_body["items"][0]["interaction_id"] == "sel-1"
+
+        # Single export CSV (formula-safe)
+        s_csv = await client.get(
+            "/admin/telemetry/sel-1/export",
+            cookies=cookies,
+            params={"format": "csv"},
+        )
+        assert s_csv.status_code == 200
+        csv_rows = list(csv.reader(io.StringIO(s_csv.text)))
+        assert len(csv_rows) == 2
+        q_idx = csv_rows[0].index("query")
+        assert csv_rows[1][q_idx] == "'=FORMULA_TEST"
+
+        # Single export Markdown (.md)
+        s_md = await client.get(
+            "/admin/telemetry/sel-1/export",
+            cookies=cookies,
+            params={"format": "md"},
+        )
+        assert s_md.status_code == 200
+        assert "text/markdown" in s_md.headers["content-type"]
+        assert "Individual (1 interacción)" in s_md.text
+        assert "````text" in s_md.text
+
+        # Selection export validation (empty / whitespace IDs -> 422)
+        assert (
+            await client.post(
+                "/admin/telemetry/export",
+                cookies=cookies,
+                json={"format": "json", "interaction_ids": ["   "]},
+            )
+        ).status_code == 422
+
+        # Selection export when none exist -> 404
+        assert (
+            await client.post(
+                "/admin/telemetry/export",
+                cookies=cookies,
+                json={"format": "json", "interaction_ids": ["missing-1"]},
+            )
+        ).status_code == 404
+
+        # Selection export JSON with deduplicated IDs & exact subset summary
+        sel_json = await client.post(
+            "/admin/telemetry/export",
+            cookies=cookies,
+            json={"format": "json", "interaction_ids": ["sel-1", "sel-1", "sel-2"]},
+        )
+        assert sel_json.status_code == 200
+        assert sel_json.headers["X-Telemetry-Export-Count"] == "2"
+        assert sel_json.headers["X-Telemetry-Total-Matching"] == "2"
+        assert sel_json.headers["X-Telemetry-Truncated"] == "false"
+        sj_body = sel_json.json()
+        assert sj_body["scope"] == "selection"
+        assert sj_body["summary"]["total_interactions"] == 2
+        assert sj_body["summary"]["avg_latency_ms"] == 250.0
+        assert sj_body["summary"]["error_fallback_count"] == 1
+        assert sj_body["summary"]["error_fallback_rate"] == 50.0
+        assert [item["interaction_id"] for item in sj_body["items"]] == ["sel-2", "sel-1"]
+
+        # Selection export CSV (formula-safe)
+        sel_csv = await client.post(
+            "/admin/telemetry/export",
+            cookies=cookies,
+            json={"format": "csv", "interaction_ids": ["sel-1", "sel-2"]},
+        )
+        assert sel_csv.status_code == 200
+        sel_rows = list(csv.reader(io.StringIO(sel_csv.text)))
+        assert len(sel_rows) == 3
+        id_idx = sel_rows[0].index("interaction_id")
+        sel_q_idx = sel_rows[0].index("query")
+        row_by_id = {r[id_idx]: r for r in sel_rows[1:]}
+        assert row_by_id["sel-1"][sel_q_idx] == "'=FORMULA_TEST"
+
+        # Selection export Markdown truncated by TELEMETRY_REPORT_MAX_RECORDS=2
+        sel_md = await client.post(
+            "/admin/telemetry/export",
+            cookies=cookies,
+            json={"format": "md", "interaction_ids": ["sel-1", "sel-2", "sel-3"]},
+        )
+        assert sel_md.status_code == 200
+        assert sel_md.headers["X-Telemetry-Export-Count"] == "2"
+        assert sel_md.headers["X-Telemetry-Total-Matching"] == "3"
+        assert sel_md.headers["X-Telemetry-Limit"] == "2"
+        assert sel_md.headers["X-Telemetry-Truncated"] == "true"
+        assert "Advertencia de truncado" in sel_md.text
+        assert "sel-3" in sel_md.text
+        assert "sel-2" in sel_md.text
+        assert "sel-1" not in sel_md.text

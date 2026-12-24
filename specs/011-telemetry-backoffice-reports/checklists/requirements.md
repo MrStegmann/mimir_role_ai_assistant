@@ -31,6 +31,7 @@
 
 ## Notes
 
-- Validación inicial completada: todos los criterios se cumplen.
+- Actualización 2026-12-24: Se incorporaron requisitos de exportación individual de logs, selección múltiple de registros, generación de reporte profesional de telemetría a partir de registros seleccionados y sustitución del panel lateral con blur por una página única de detalle con opción de volver atrás y descarga de logs del registro.
+- Validación completada: todos los criterios se cumplen.
 - MongoDB se menciona únicamente por formar parte explícita de la solicitud del usuario y de la gobernanza constitucional del proyecto; el resto de la especificación se mantiene independiente de frameworks, endpoints o librerías.
-- Listo para avanzar a `/speckit-clarify` (opcional, si se desea ajustar políticas de retención o formatos de informe) o directamente a `/speckit-plan`.
+- Listo para actualizar el plan técnico con `/speckit-plan` (y posteriormente `/speckit-tasks` / `/speckit-converge`).

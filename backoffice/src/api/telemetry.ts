@@ -2,7 +2,7 @@ import { ApiError, apiFetch } from "./client";
 
 export type TelemetrySource = "discord" | "backoffice";
 export type TelemetryTimeoutRisk = "ok" | "warning" | "critical";
-export type TelemetryExportFormat = "csv" | "json";
+export type TelemetryExportFormat = "csv" | "json" | "md";
 
 export interface TelemetrySourceRef {
   doc_id?: string | null;
@@ -144,18 +144,11 @@ function extractFilename(contentDisposition: string | null, fallback: string): s
   return match?.[1] || fallback;
 }
 
-export async function exportTelemetryReport(
+async function triggerTelemetryDownload(
+  response: Response,
   format: TelemetryExportFormat,
-  filters: TelemetryFilterParams
+  fallbackBase: string
 ): Promise<TelemetryExportMeta> {
-  const params = buildFilterSearchParams(filters);
-  params.set("format", format);
-
-  const response = await fetch(`/admin/telemetry/export?${params.toString()}`, {
-    method: "GET",
-    credentials: "include",
-  });
-
   if (response.status === 401 && typeof window !== "undefined" && window.location.pathname !== "/login") {
     window.location.assign("/login");
   }
@@ -174,7 +167,7 @@ export async function exportTelemetryReport(
   }
 
   const blob = await response.blob();
-  const fallbackName = `telemetria-dmai.${format}`;
+  const fallbackName = `${fallbackBase}.${format}`;
   const filename = extractFilename(response.headers.get("Content-Disposition"), fallbackName);
 
   const objectUrl = URL.createObjectURL(blob);
@@ -191,7 +184,56 @@ export async function exportTelemetryReport(
     filename,
     exportedCount: Number(response.headers.get("X-Telemetry-Export-Count") || 0),
     totalMatching: Number(response.headers.get("X-Telemetry-Total-Matching") || 0),
-    limit: Number(response.headers.get("X-Telemetry-Limit") || 5000),
+    limit: Number(response.headers.get("X-Telemetry-Limit") || (format === "md" ? 500 : 5000)),
     truncated: response.headers.get("X-Telemetry-Truncated") === "true",
   };
+}
+
+export async function exportTelemetryReport(
+  format: Exclude<TelemetryExportFormat, "md">,
+  filters: TelemetryFilterParams
+): Promise<TelemetryExportMeta> {
+  const params = buildFilterSearchParams(filters);
+  params.set("format", format);
+
+  const response = await fetch(`/admin/telemetry/export?${params.toString()}`, {
+    method: "GET",
+    credentials: "include",
+  });
+
+  return triggerTelemetryDownload(response, format, "telemetria-dmai");
+}
+
+export async function exportTelemetrySingle(
+  interactionId: string,
+  format: TelemetryExportFormat
+): Promise<TelemetryExportMeta> {
+  const params = new URLSearchParams({ format });
+  const response = await fetch(
+    `/admin/telemetry/${encodeURIComponent(interactionId)}/export?${params.toString()}`,
+    {
+      method: "GET",
+      credentials: "include",
+    }
+  );
+
+  return triggerTelemetryDownload(response, format, `telemetria-${interactionId.slice(0, 16)}`);
+}
+
+export async function exportTelemetrySelection(
+  format: TelemetryExportFormat,
+  interactionIds: string[]
+): Promise<TelemetryExportMeta> {
+  const response = await fetch("/admin/telemetry/export", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      format,
+      interaction_ids: interactionIds,
+    }),
+  });
+
+  const fallbackBase = format === "md" ? "reporte-telemetria-dmai" : "telemetria-seleccion-dmai";
+  return triggerTelemetryDownload(response, format, fallbackBase);
 }

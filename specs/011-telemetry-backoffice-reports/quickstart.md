@@ -14,6 +14,7 @@
   - `TELEMETRY_MAX_RESPONSE_CHARS=16000`
   - `TELEMETRY_WRITE_TIMEOUT_SECONDS=3.0`
   - `TELEMETRY_EXPORT_MAX_RECORDS=5000`
+  - `TELEMETRY_REPORT_MAX_RECORDS=500`
   - `TELEMETRY_HASH_SALT=<salt-aleatorio-opcional>`
 
 ## 1. Automated Tests (Unit & Integration)
@@ -34,7 +35,9 @@ uv run pytest tests/unit/test_telemetry_pipeline.py tests/integration/test_admin
   - Fallos inducidos de MongoDB no alteran ni bloquean la respuesta al usuario.
   - Endpoints `/admin/telemetry*` rechazan peticiones sin cookie JWT válida con `401 Unauthorized`.
   - Filtros combinados, validación de rango de fechas invertido (`422`), resumen agregado (`avg_latency_ms`, `p95_latency_ms`, tasas y distribuciones), paginación y detalle completo.
-  - Exportación `CSV` (protección contra inyección de fórmulas) y `JSON` (con metadatos y `summary`), respeto de `TELEMETRY_EXPORT_MAX_RECORDS` y `404` cuando no hay coincidencias.
+  - Exportación `CSV` (protección contra inyección de fórmulas) y `JSON` por filtros (`GET /admin/telemetry/export`), respeto de `TELEMETRY_EXPORT_MAX_RECORDS` y `404` cuando no hay coincidencias.
+  - Exportación individual (`GET /admin/telemetry/{interaction_id}/export?format=csv|json|md`) y `404` para IDs inexistentes.
+  - Exportación y reporte profesional por selección manual (`POST /admin/telemetry/export` con `format: csv|json|md` e `interaction_ids`), verificando que los KPIs del reporte `.md` coinciden exactamente con el subconjunto seleccionado y que se respeta `TELEMETRY_REPORT_MAX_RECORDS`.
 
 ### Frontend (`backoffice/`)
 
@@ -45,7 +48,10 @@ npm run build
 ```
 
 **Expected outcome**:
-- Pruebas `vitest` en verde para navegación **Telemetría**, renderizado de KPIs, filtros combinados, validación de fechas, estado vacío, drawer de detalle con pregunta/respuesta completa y acciones de exportación CSV/JSON.
+- Pruebas `vitest` en verde para:
+  - Navegación **Telemetría**, renderizado de KPIs, filtros combinados, validación de fechas y estado vacío.
+  - Selección individual y de página actual persistente al cambiar de página, reinicio al cambiar filtros, barra contextual con contador y limpieza de selección.
+  - Navegación a página única de detalle (`/telemetry/:interactionId`, sin drawer ni blur), estado `404` / registro no encontrado, copia rápida, descargas individuales (`JSON`, `CSV`, `.md`) y botón **Volver atrás** conservando filtros y página.
 - `tsc -b && vite build` finaliza sin errores de tipos ni de empaquetado.
 
 ## 2. End-to-End Manual Validation
@@ -56,14 +62,19 @@ npm run build
    - Una consulta de reglas válida.
    - Una consulta fuera de dominio (p. ej., clima o receta).
    - Una consulta que incluya un patrón ficticio de credencial (`mongodb://fakeuser:fakepass@example.invalid/db`).
-4. Navegar a la nueva sección **Telemetría** (`/telemetry`):
-   - Verificar que las tarjetas resumen reflejan las interacciones recientes (total, latencia media, p95, tasa de incidencias, distribución por decisión y origen).
-   - Filtrar por origen `backoffice` y por rango de fechas; comprobar actualización de KPIs y tabla.
-   - Probar un rango invertido (`desde > hasta`) y verificar mensaje de validación sin enviar petición inválida.
-   - Abrir el detalle de la consulta con el patrón ficticio de credencial y confirmar que aparece redactado (`[REDACTED_URI]` / `[REDACTED_MONGO_URI]`) y que los metadatos técnicos (latencias, fuentes/scores, herramientas/flujos y guardrails) se muestran correctamente.
-5. Descargar un informe **CSV** y un informe **JSON**:
-   - Confirmar que los archivos contienen exactamente los registros filtrados y que el CSV escapa de forma segura cualquier celda que comience con `=`, `+`, `-` o `@`.
-6. Intentar acceder a `GET /admin/telemetry` sin cookie de sesión:
+4. Navegar a **Telemetría** (`/telemetry`):
+   - Verificar KPIs resumen, filtrar por origen `backoffice` y por rango de fechas, y comprobar rango invertido (`desde > hasta`).
+   - Cambiar de página manteniendo una selección marcada en la página 1 y verificar que el contador total se conserva.
+   - Pulsar **Exportar logs seleccionados** (`CSV`/`JSON`) y **Generar reporte profesional** (`.md`); verificar que ambos contienen exactamente los registros seleccionados y que el resumen ejecutivo del `.md` refleja solo ese subconjunto.
+   - Cambiar un filtro activo y confirmar que la selección se reinicia.
+5. Abrir una interacción en la tabla:
+   - Confirmar que se navega a la página única `/telemetry/:interactionId` (sin panel lateral ni desenfoque de fondo).
+   - Verificar redacción del patrón ficticio de credencial, metadatos completos y opciones de copia.
+   - Descargar logs individuales (`JSON`, `CSV`) y reporte profesional (`.md`) desde esa página.
+   - Pulsar **Volver atrás** y confirmar que se conservan los filtros y la página previos.
+6. Navegar manualmente a `/telemetry/id-inexistente-999`:
+   - Confirmar estado claro de registro no encontrado con enlace para volver al listado.
+7. Intentar acceder a `GET /admin/telemetry` sin cookie de sesión:
    - Verificar respuesta `401 Unauthorized`.
 
 ## Reference Artifacts

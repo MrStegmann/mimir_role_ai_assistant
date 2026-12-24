@@ -10,9 +10,10 @@ from unittest.mock import AsyncMock
 import pytest
 from loguru import logger
 
-from dmai_agent.api.schemas import TelemetryRecord
+from dmai_agent.api.schemas import TelemetryRecord, TelemetrySourceRef
 from dmai_agent.observability.telemetry_pipeline import TelemetryPipeline
-from dmai_agent.persistence.telemetry_store import TelemetryStore
+from dmai_agent.observability.telemetry_report import render_telemetry_markdown_report
+from dmai_agent.persistence.telemetry_store import TelemetryStore, compute_summary_from_records
 
 
 class _FakeCollection:
@@ -246,3 +247,113 @@ async def test_ensure_indexes_creates_and_updates_ttl_via_collmod():
         }
     ]
     assert col._index_info["ttl_created_at"]["expireAfterSeconds"] == 90 * 86400
+
+
+def test_compute_summary_from_records_empty_and_subset():
+    empty_summary = compute_summary_from_records([])
+    assert empty_summary.total_interactions == 0
+    assert empty_summary.avg_latency_ms is None
+    assert empty_summary.p95_latency_ms is None
+    assert empty_summary.error_fallback_count == 0
+    assert empty_summary.error_fallback_rate == 0.0
+    assert empty_summary.guardrail_triggered_count == 0
+
+    base = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+    records = [
+        TelemetryRecord(
+            interaction_id="r1",
+            created_at=base,
+            source="discord",
+            session_key="discord:thread:1",
+            query="q1",
+            response="a1",
+            decision="llm_generated",
+            latency_ms=100.0,
+            timeout_risk="ok",
+        ),
+        TelemetryRecord(
+            interaction_id="r2",
+            created_at=base,
+            source="backoffice",
+            session_key="admin:1",
+            query="q2",
+            response=None,
+            decision="llm_timeout_fallback",
+            latency_ms=500.0,
+            timeout_risk="critical",
+            guardrail_triggered=True,
+        ),
+        TelemetryRecord(
+            interaction_id="r3",
+            created_at=base,
+            source="discord",
+            session_key="discord:thread:2",
+            query="q3",
+            response="a3",
+            decision="out_of_domain_cutoff",
+            latency_ms=200.0,
+            timeout_risk="warning",
+            guardrail_triggered=True,
+        ),
+    ]
+
+    summary = compute_summary_from_records(records)
+    assert summary.total_interactions == 3
+    assert summary.avg_latency_ms == round((100.0 + 500.0 + 200.0) / 3, 2)
+    assert summary.p95_latency_ms == 500.0
+    assert summary.error_fallback_count == 1
+    assert summary.error_fallback_rate == round(1 / 3 * 100.0, 2)
+    assert summary.guardrail_triggered_count == 2
+    assert summary.timeout_risk_counts == {"ok": 1, "warning": 1, "critical": 1}
+    assert summary.source_counts == {"discord": 2, "backoffice": 1}
+    assert summary.decision_counts == {
+        "llm_generated": 1,
+        "llm_timeout_fallback": 1,
+        "out_of_domain_cutoff": 1,
+    }
+
+
+def test_render_telemetry_markdown_report_escaping_and_truncation():
+    base = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+    rec = TelemetryRecord(
+        interaction_id="md-1",
+        created_at=base,
+        source="discord",
+        session_key="discord:thread:42",
+        query="Pregunta con ```bloque``` y | pipe\ny salto",
+        response=None,
+        decision="llm_timeout_fallback",
+        latency_ms=320.5,
+        timeout_risk="critical",
+        sources=[
+            TelemetrySourceRef(doc_id="d1", fuente="manual | v2\nparte1", score=0.7777),
+        ],
+        executed_tools=["rules_rag"],
+        guardrail_triggered=True,
+        failure_type="runtime",
+        guardrail_layer="runtime",
+        guardrail_reason="motivo | con pipe",
+        error_code="TIMEOUT",
+    )
+    summary = compute_summary_from_records([rec])
+    md = render_telemetry_markdown_report(
+        [rec],
+        summary,
+        scope="selection",
+        generated_at=base,
+        total_matching=5,
+        limit_applied=1,
+        truncated=True,
+    )
+
+    assert "# Reporte Profesional de Telemetría LLM — DMAI" in md
+    assert "Selección manual" in md
+    assert "Advertencia de truncado" in md
+    # Dynamic fence must be longer than internal ``` (4 backticks)
+    assert "````text" in md
+    # Pipe and newline inside table cell must be escaped
+    assert "manual \\| v2 parte1" in md
+    assert "motivo \\| con pipe" in md
+    assert "_Sin respuesta generada" in md
+    assert "rules_rag" in md
+    assert "TIMEOUT" in md

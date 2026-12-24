@@ -80,9 +80,11 @@ Representa un único turno completo entre un usuario y el asistente en producci�
 
 ## Entity 3: `TelemetrySummary` (Response Model — Agregado)
 
+Calculado tanto sobre filtros activos (agregación MongoDB) como sobre un subconjunto seleccionado/individual (helper puro en Python para garantizar coherencia exacta con la selección).
+
 | Campo | Tipo | Descripción |
 |-------|------|-------------|
-| `total_interactions` | `int` | Total de registros que cumplen los filtros activos |
+| `total_interactions` | `int` | Total de registros del conjunto analizado |
 | `avg_latency_ms` | `float \| None` | Latencia total promedio en ms |
 | `p95_latency_ms` | `float \| None` | Percentil 95 de latencia total en ms |
 | `error_fallback_count` | `int` | Cantidad de interacciones cuya `decision` está en `ERROR_FALLBACK_DECISIONS = {"llm_timeout_fallback", "system_busy", "temporary_unavailable", "cancelled", "runtime_error"}` |
@@ -109,13 +111,43 @@ Representa un único turno completo entre un usuario y el asistente en producci�
 ## Entity 5: `TelemetryExportReport` (JSON export)
 
 - `generated_at: datetime` (UTC)
-- `filters: TelemetryFilterParams`
+- `scope: Literal["filtered", "individual", "selection"]` (o `"filters"` en exportaciones existentes; para retrocompatibilidad se documenta en OpenAPI)
+- `filters: dict[str, Any]` (vacío cuando el alcance es `individual` o `selection`)
 - `total_matching: int`
 - `exported_count: int`
 - `limit_applied: int`
 - `truncated: bool`
 - `summary: TelemetrySummary`
 - `items: list[TelemetryRecord]`
+
+---
+
+## Entity 6: `TelemetrySelectionExportRequest` (Request Model — `POST /admin/telemetry/export`)
+
+| Campo | Tipo | Obligatorio | Reglas de validación | Descripción |
+|-------|------|-------------|----------------------|-------------|
+| `format` | `Literal["csv", "json", "md"]` | Sí | enum `csv`, `json`, `md` | Formato de salida (`csv`/`json` logs o `md` reporte profesional) |
+| `interaction_ids` | `list[str]` | Sí | min 1 elemento tras deduplicar y limpiar espacios | Lista de IDs de interacción seleccionados manualmente |
+
+---
+
+## Entity 7: Reporte Profesional en Markdown (`.md`)
+
+Estructura determinista del archivo `text/markdown; charset=utf-8` generado para un registro individual o una selección de registros:
+
+1. **Encabezado**: Título del reporte, fecha/hora de generación UTC, alcance (`individual` o `selección manual`), total de registros incluidos, rango temporal cubierto (`earliest_at` – `latest_at`), y nota de advertencia si la selección fue truncada por `TELEMETRY_REPORT_MAX_RECORDS`.
+2. **Resumen Ejecutivo (tablas Markdown)**:
+   - Tabla de KPIs: total de interacciones, latencia media, latencia p95, errores/fallbacks (conteo y `%`), guardrails activados.
+   - Tabla de distribución por decisión.
+   - Tabla de distribución por origen (`discord`, `backoffice`).
+   - Tabla de distribución por nivel de riesgo de tiempo de espera (`ok`, `warning`, `critical`).
+3. **Detalle Auditable por Interacción**:
+   - Subsección por cada registro con tabla de metadatos (ID, fecha UTC, origen, sesión, usuario seudonimizado, intención, decisión, latencias, riesgo de timeout, truncamiento).
+   - Bloque seguro para **Pregunta del usuario**.
+   - Bloque seguro para **Respuesta del asistente** (o indicación explícita de ausencia de respuesta).
+   - Tabla de **Fuentes recuperadas** (`doc_id`, `fuente`, `score`) o "No aplica".
+   - Lista de **Herramientas / flujos ejecutados** o "No aplica".
+   - Sección de **Guardrails / fallos** cuando corresponda.
 
 ---
 
@@ -128,7 +160,8 @@ Representa un único turno completo entre un usuario y el asistente en producci�
 | `TELEMETRY_MAX_QUERY_CHARS` | `8000` | int `>= 200` | Límite máximo de caracteres almacenados en `query` |
 | `TELEMETRY_MAX_RESPONSE_CHARS` | `16000` | int `>= 200` | Límite máximo de caracteres almacenados en `response` |
 | `TELEMETRY_WRITE_TIMEOUT_SECONDS` | `3.0` | float `> 0.0` | Timeout máximo por escritura asíncrona no bloqueante |
-| `TELEMETRY_EXPORT_MAX_RECORDS` | `5000` | int `>= 1` | Límite máximo de registros por descarga de informe |
+| `TELEMETRY_EXPORT_MAX_RECORDS` | `5000` | int `>= 1` | Límite máximo de registros por descarga de logs (`CSV`/`JSON`) |
+| `TELEMETRY_REPORT_MAX_RECORDS` | `500` | int `>= 1` | Límite máximo de registros seleccionados por reporte profesional (`.md`) |
 | `TELEMETRY_HASH_SALT` | `None` (opcional) | string opcional | Salt dedicado para `HMAC-SHA256` de `user_id_hash`; si se omite, deriva una clave específica desde `JWT_SECRET` |
 
 > **Confidencialidad**: No se almacenan valores reales de secretos, tokens ni IDs reales de Discord en código, specs ni registros operativos.

@@ -159,6 +159,47 @@ def _doc_to_list_item(doc: dict[str, Any]) -> TelemetryListItem:
     )
 
 
+def compute_summary_from_records(records: list[TelemetryRecord]) -> TelemetrySummary:
+    """Compute exact aggregated KPIs purely in memory for a subset of TelemetryRecords."""
+    total = len(records)
+    latencies: list[float] = []
+    guardrail_count = 0
+    error_count = 0
+    timeout_risk_counts: dict[str, int] = {"ok": 0, "warning": 0, "critical": 0}
+    decision_counts: dict[str, int] = {}
+    source_counts: dict[str, int] = {}
+
+    for rec in records:
+        if rec.latency_ms is not None and not isinstance(rec.latency_ms, bool):
+            latencies.append(float(rec.latency_ms))
+        if rec.guardrail_triggered:
+            guardrail_count += 1
+        decision = str(rec.decision or "unknown")
+        decision_counts[decision] = decision_counts.get(decision, 0) + 1
+        if decision in ERROR_FALLBACK_DECISIONS:
+            error_count += 1
+        source = str(rec.source or "discord")
+        source_counts[source] = source_counts.get(source, 0) + 1
+        risk = str(rec.timeout_risk or "ok")
+        timeout_risk_counts[risk] = timeout_risk_counts.get(risk, 0) + 1
+
+    avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else None
+    p95_latency = _compute_p95(latencies)
+    error_rate = round((error_count / total) * 100.0, 2) if total > 0 else 0.0
+
+    return TelemetrySummary(
+        total_interactions=total,
+        avg_latency_ms=avg_latency,
+        p95_latency_ms=p95_latency,
+        error_fallback_count=error_count,
+        error_fallback_rate=error_rate,
+        guardrail_triggered_count=guardrail_count,
+        timeout_risk_counts=timeout_risk_counts,
+        decision_counts=decision_counts,
+        source_counts=source_counts,
+    )
+
+
 class TelemetryStore:
     """Async MongoDB repository over 'interaction_telemetry' via motor."""
 
@@ -278,6 +319,38 @@ class TelemetryStore:
         if doc is None:
             return None
         return _doc_to_record(doc)
+
+    async def get_records_by_ids(
+        self,
+        interaction_ids: list[str],
+        *,
+        limit: int = 500,
+    ) -> tuple[list[TelemetryRecord], int]:
+        """Return (records, total_matching) for deduplicated interaction_ids ordered by created_at DESC."""
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for raw in interaction_ids:
+            item = str(raw).strip()
+            if item and item not in seen:
+                seen.add(item)
+                deduped.append(item)
+        if not deduped:
+            return [], 0
+
+        safe_limit = max(1, int(limit))
+        mongo_filter = {"interaction_id": {"$in": deduped}}
+        total_matching = int(await self.collection.count_documents(mongo_filter))
+        if total_matching == 0:
+            return [], 0
+
+        cursor = (
+            self.collection.find(mongo_filter)
+            .sort("created_at", DESCENDING)
+            .limit(safe_limit)
+        )
+        raw_docs = await cursor.to_list(length=safe_limit)
+        records = [_doc_to_record(doc) for doc in raw_docs]
+        return records, total_matching
 
     async def list_records(
         self,

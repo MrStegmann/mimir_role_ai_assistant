@@ -322,6 +322,12 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("TELEMETRY_EXPORT_MAX_RECORDS", "telemetry_export_max_records"),
         description="Límite máximo de registros por descarga de informe CSV/JSON.",
     )
+    telemetry_report_max_records: int = Field(
+        default=500,
+        ge=1,
+        validation_alias=AliasChoices("TELEMETRY_REPORT_MAX_RECORDS", "telemetry_report_max_records"),
+        description="Límite máximo de registros seleccionados por reporte profesional en Markdown (.md).",
+    )
     telemetry_hash_salt: str | None = Field(
         default=None,
         validation_alias=AliasChoices("TELEMETRY_HASH_SALT", "telemetry_hash_salt"),

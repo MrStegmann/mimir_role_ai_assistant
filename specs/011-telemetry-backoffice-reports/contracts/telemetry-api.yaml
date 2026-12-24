@@ -1,11 +1,12 @@
 openapi: 3.1.0
 info:
   title: DMAI Backoffice Telemetry API
-  version: 0.1.0
+  version: 0.2.0
   description: >
     Endpoints protegidos (/admin/telemetry/*) para consultar métricas agregadas,
     listar/filtrar interacciones registradas en MongoDB, inspeccionar el detalle
-    completo de cada turno y exportar informes en CSV o JSON.
+    completo de cada turno, exportar logs en CSV o JSON (filtrado, individual o
+    por selección manual) y generar reportes profesionales en Markdown (.md).
 paths:
   /admin/telemetry/summary:
     get:
@@ -80,8 +81,8 @@ paths:
 
   /admin/telemetry/export:
     get:
-      summary: Exportar informe detallado de telemetría (CSV o JSON)
-      operationId: exportTelemetry
+      summary: Exportar logs de telemetría según filtros activos (CSV o JSON)
+      operationId: exportTelemetryFiltered
       tags: [admin-telemetry]
       security:
         - AdminSessionCookie: []
@@ -120,6 +121,43 @@ paths:
         '503':
           $ref: '#/components/responses/StorageUnavailable'
 
+    post:
+      summary: Exportar logs (CSV/JSON) o reporte profesional Markdown (.md) de registros seleccionados
+      operationId: exportTelemetrySelection
+      tags: [admin-telemetry]
+      security:
+        - AdminSessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TelemetrySelectionExportRequest'
+      responses:
+        '200':
+          description: >
+            Archivo generado exclusivamente para los registros seleccionados.
+            Incluye cabeceras X-Telemetry-Export-Count, X-Telemetry-Total-Matching,
+            X-Telemetry-Limit y X-Telemetry-Truncated.
+          content:
+            text/csv:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryExportReport'
+            text/markdown:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Ninguno de los registros seleccionados existe o fue eliminado por retención
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/StorageUnavailable'
+
   /admin/telemetry/{interaction_id}:
     get:
       summary: Detalle completo de una interacción de telemetría
@@ -143,7 +181,51 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Interacción no encontrada
+          description: Interacción no encontrada o eliminada por retención
+        '503':
+          $ref: '#/components/responses/StorageUnavailable'
+
+  /admin/telemetry/{interaction_id}/export:
+    get:
+      summary: Exportar logs (CSV/JSON) o reporte profesional Markdown (.md) de una única interacción
+      operationId: exportTelemetrySingle
+      tags: [admin-telemetry]
+      security:
+        - AdminSessionCookie: []
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: format
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [csv, json, md]
+      responses:
+        '200':
+          description: >
+            Archivo generado exclusivamente para la interacción indicada.
+            Incluye cabeceras X-Telemetry-Export-Count=1, X-Telemetry-Total-Matching=1,
+            X-Telemetry-Limit y X-Telemetry-Truncated=false.
+          content:
+            text/csv:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryExportReport'
+            text/markdown:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Interacción no encontrada o eliminada por retención
+        '422':
+          $ref: '#/components/responses/ValidationError'
         '503':
           $ref: '#/components/responses/StorageUnavailable'
 
@@ -203,11 +285,25 @@ components:
     Unauthorized:
       description: Sesión administrativa ausente o inválida
     ValidationError:
-      description: Parámetros inválidos (ej. from_date posterior a to_date)
+      description: Parámetros inválidos (ej. from_date posterior a to_date o selección vacía)
     StorageUnavailable:
       description: MongoDB no disponible temporalmente
 
   schemas:
+    TelemetrySelectionExportRequest:
+      type: object
+      required: [format, interaction_ids]
+      properties:
+        format:
+          type: string
+          enum: [csv, json, md]
+        interaction_ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+          description: Identificadores únicos de las interacciones seleccionadas manualmente
+
     TelemetrySourceRef:
       type: object
       required: [fuente]
@@ -450,6 +546,9 @@ components:
         generated_at:
           type: string
           format: date-time
+        scope:
+          type: string
+          enum: [filtered, individual, selection]
         filters:
           type: object
         total_matching:

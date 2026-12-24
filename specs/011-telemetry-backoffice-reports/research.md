@@ -5,66 +5,68 @@
 ## Decisions
 
 ### 1. Colección MongoDB dedicada y política de retención TTL
-- **Decision**: Crear una nueva colección `interaction_telemetry` en la misma base de datos MongoDB (`MONGODB_DB`) conectada por URI (`MONGO_URI` vía `motor`), administrada por un nuevo repositorio `TelemetryStore` en `agent/src/dmai_agent/persistence/telemetry_store.py`. Crear un índice TTL sobre `created_at` con `expireAfterSeconds = retention_days * 86400` (por defecto `90` días vía `TELEMETRY_RETENTION_DAYS`), además de índices compuestos para filtrado y paginación eficiente (`(created_at desc)`, `(source, created_at desc)`, `(decision, created_at desc)`, `(timeout_risk, created_at desc)`, `(guardrail_triggered, created_at desc)`).
-- **Rationale**: Reutiliza el único cliente `AsyncIOMotorClient` y `WriteSerializer` compartidos en `AgentRuntime`, cumple el Principio IV de la Constitución (persistencia unificada en MongoDB por URI, sin TinyDB ni JSON locales) y delega el borrado automático de registros vencidos al mecanismo nativo de índices TTL de MongoDB. Si el valor de `TELEMETRY_RETENTION_DAYS` cambia entre arranques, `ensure_indexes()` detecta el TTL previo y actualiza con `collMod` (o recreate si no está disponible) de forma resiliente.
+- **Decision**: Mantener la colección `interaction_telemetry` en la base de datos MongoDB (`MONGODB_DB`) conectada por URI (`MONGO_URI` vía `motor`), administrada por `TelemetryStore` en `agent/src/dmai_agent/persistence/telemetry_store.py`. Índice TTL sobre `created_at` con `expireAfterSeconds = retention_days * 86400` (por defecto `90` días vía `TELEMETRY_RETENTION_DAYS`), más índices compuestos (`(created_at desc)`, `(source, created_at desc)`, `(decision, created_at desc)`, `(timeout_risk, created_at desc)`, `(guardrail_triggered, created_at desc)`).
+- **Rationale**: Reutiliza el único cliente `AsyncIOMotorClient` y `WriteSerializer` de `AgentRuntime`, cumple el Principio IV de la Constitución (persistencia unificada en MongoDB por URI, sin TinyDB ni JSON locales) y delega el borrado automático al TTL nativo de MongoDB.
 - **Alternatives considered**:
-  - Cron/tarea en background de Python para borrar registros antiguos: más frágil ante reinicios y añade estado en memoria innecesario.
-  - Guardar telemetría dentro de `messages` del Backoffice: mezclaría los chats de prueba del administrador con el tráfico real de Discord y complicaría el TTL selectivo.
+  - Cron/tarea en background de Python para borrar registros antiguos: más frágil ante reinicios.
+  - Guardar telemetría dentro de `messages` del Backoffice: mezclaría chats de prueba con tráfico real de Discord.
 
 ### 2. Pipeline de captura asíncrona, no bloqueante y desacoplada
-- **Decision**: Implementar `TelemetryPipeline` en `agent/src/dmai_agent/observability/telemetry_pipeline.py` con un método principal `record_interaction(...)` que:
-  1. Sanitiza pregunta y respuesta con `sanitize_log_text` (reutilizado de `dmai_agent.observability.logging_setup`).
-  2. Trunca de forma segura según `TELEMETRY_MAX_QUERY_CHARS` (default `8000`) y `TELEMETRY_MAX_RESPONSE_CHARS` (default `16000`), marcando `query_truncated` / `response_truncated`.
-  3. Seudonimiza `user_id` mediante `HMAC-SHA256` estable usando `TELEMETRY_HASH_SALT` (o, si no se define, un salt derivado con propósito específico desde `JWT_SECRET` mediante `HMAC-SHA256("dmai-telemetry-user-hash", jwt_secret)`). Nunca almacena el ID real de Discord ni lo expone en logs.
-  4. Construye el documento `TelemetryRecord` (Pydantic v2) con fuentes/puntuaciones (sin texto íntegro de fragmentos), herramientas/flujos ejecutados, tiempos (`latency_ms`, `queue_wait_ms`, `generation_ms`), `timeout_risk` y detalles de guardrails/fallos.
-  5. Encola la escritura con `asyncio.create_task` y un timeout acotado (`TELEMETRY_WRITE_TIMEOUT_SECONDS`, default `3.0s`) — manteniendo referencia en un conjunto `self._pending_tasks` con limpieza en callback y flush opcional en shutdown — de modo que errores o lentitud de MongoDB jamás bloqueen ni alteren la respuesta al usuario.
-- **Rationale**: Garantiza SC-002 (0% de impacto en la tasa de entrega de respuestas al usuario ante fallos de MongoDB) y mantiene los logs de consola 100% libres de texto crudo (FR-004 / SC-005).
+- **Decision**: `TelemetryPipeline` en `agent/src/dmai_agent/observability/telemetry_pipeline.py` sanitiza `query`/`response` con `sanitize_log_text`, trunca según `TELEMETRY_MAX_QUERY_CHARS` (`8000`) / `TELEMETRY_MAX_RESPONSE_CHARS` (`16000`), seudonimiza `user_id` con `HMAC-SHA256` estable (`TELEMETRY_HASH_SALT` o clave derivada de `JWT_SECRET`), y encola la escritura en MongoDB en una tarea `asyncio` con timeout de `3.0s` (`TELEMETRY_WRITE_TIMEOUT_SECONDS`).
+- **Rationale**: Garantiza SC-002 (0% de impacto en la tasa de entrega de respuestas ante fallos de MongoDB) y SC-005 (logs operativos de consola libres de texto crudo o secretos).
 - **Alternatives considered**:
-  - Escritura `await` síncrona en la ruta crítica de `/agent/query`: incrementa latencia y arriesga timeouts en Discord si MongoDB degrada.
-  - Broker externo (Redis/Kafka): sobredimensionado para el stack aprobado de la Constitución (sin nuevos servicios de infraestructura).
+  - Escritura `await` síncrona en `/agent/query`: penaliza latencia y arriesga timeouts en Discord.
+  - Broker externo (Redis/Kafka): fuera del stack aprobado en la Constitución.
 
 ### 3. Puntos de integración en la API (cobertura total de `discord` y `backoffice`)
-- **Decision**: Invocar `runtime.telemetry_pipeline.enqueue(...)` en los dos únicos puntos de entrada conversacionales de `api-agent`:
-  1. `POST /agent/query` en `agent/src/dmai_agent/api/app.py` (tráfico de `discord-bot`, origen derivado de `session_key` → `discord` o `backoffice`).
-  2. `POST /admin/sessions/{session_id}/chat` en `agent/src/dmai_agent/api/admin_chat.py` (tráfico del chat de pruebas del Backoffice, origen `backoffice`).
-  En ambos casos, envolver la ejecución de `runtime.workflow.ainvoke(...)` con captura de `try/except asyncio.CancelledError` y `try/except Exception` para registrar también interacciones interrumpidas, timeouts o errores no controlados antes de propagar el error HTTP correspondiente.
-- **Rationale**: En la Constitución v4.0.0 todo tráfico (`discord-bot` y Backoffice) pasa obligatoriamente por `api-agent`. Instrumentar ambos endpoints cubre el 100% de las interacciones sin modificar `discord-bot` ni duplicar lógica dentro de cada rama de `workflow.py`.
+- **Decision**: Invocar `runtime.telemetry_pipeline.enqueue(...)` en `POST /agent/query` (`app.py`) y `POST /admin/sessions/{session_id}/chat` (`admin_chat.py`), envolviendo `ainvoke` para capturar cancelaciones, timeouts y excepciones antes de propagar el error HTTP.
+- **Rationale**: En la Constitución v4.0.0 todo tráfico pasa por `api-agent`, cubriendo el 100% de interacciones sin modificar `discord-bot`.
 - **Alternatives considered**:
-  - Instrumentar dentro de `AgentWorkflow._log_turn`: varios early-returns de `workflow.py` (como `_ainvoke_rules_rag` y excepciones de runtime) no pasan por `_log_turn`, lo que provocaría pérdida de registros (< 99.5%).
-  - Instrumentar desde `discord-bot`: violaría la unicidad de pipeline en `api-agent` y expondría lógica de persistencia al cliente.
+  - Instrumentar solo `AgentWorkflow._log_turn`: varios early-returns no pasan por ahí.
 
-### 4. Reutilización de sanitización de secretos y seudonimización
-- **Decision**: Reutilizar `sanitize_log_text` de `agent/src/dmai_agent/observability/logging_setup.py` para redactar URIs con credenciales, `mongodb://`, tokens Bearer/Authorization, hashes bcrypt, JWT, API keys `sk-*`, tokens de Discord, emails y teléfonos antes de persistir `query` y `response`. Ampliar solo con patrones si hiciera falta (sin romper tests existentes de `logging_setup`). Para `user_id_hash`, calcular `hmac.new(key, raw_user_id.encode("utf-8"), hashlib.sha256).hexdigest()`. Si `user_id` no viene en la petición (p. ej. `admin:<session_id>` o DM sin `user_id`), derivar el identificador seudonimizado a partir del `session_key` únicamente cuando exista un ID de usuario Discord (`discord:dm:<id>` o `payload.user_id`), o dejar `user_id_hash = None` para sesiones de chat de prueba anónimas del Backoffice.
-- **Rationale**: Consistente con el Principio V (confidencialidad documental y cero exposición de secretos/IDs reales) y con la aclaración de la sesión 2026-12-24 (hash unidireccional estable).
-- **Alternatives considered**:
-  - SHA-256 sin clave (sin salt): vulnerable a ataques de diccionario sobre IDs numéricos de Discord (snowflakes). `HMAC-SHA256` con clave secreta de entorno evita correlación por fuerza bruta.
+### 4. Agregación de métricas sobre filtros y sobre selección manual
+- **Decision**:
+  - Para consultas filtradas (`GET /admin/telemetry/summary`): agregación MongoDB (`$match` + `$facet`) con `$percentile` para `p95_latency_ms` y fallback en Python para compatibilidad con MongoDB < 7.0 o dobles de prueba.
+  - Para exportaciones/reportes sobre selección manual o registro individual: calcular `TelemetrySummary` en Python mediante un helper puro `compute_summary_from_records(records)` que reutiliza `_compute_p95` y `ERROR_FALLBACK_DECISIONS`, garantizando exactitud del 100% sobre el subconjunto exacto seleccionado (SC-007).
+- **Rationale**: Mantiene `< 2 s` para 10.000 registros en consultas globales (SC-004) y evita consultas extra a la base de datos cuando ya tenemos en memoria los registros seleccionados (≤ 500).
 
-### 5. Agregación de métricas (incluido percentil 95) en MongoDB
-- **Decision**: Calcular el resumen agregado (`TelemetrySummary`) en `TelemetryStore.get_summary(filters)` usando un pipeline de agregación de MongoDB (`$match` + `$facet` para total, conteos por `decision`, por `source`, por `timeout_risk`, errores/fallbacks y latencia media), y calcular el percentil 95 (`p95_latency_ms`) usando `$percentile` (MongoDB 7.0+) con fallback automático en Python si el servidor MongoDB o un doble de prueba en memoria no soporta `$percentile` (leyendo únicamente el campo proyectado `latency_ms` para el filtro activo, acotado).
-- **Rationale**: Cumple SC-004 (< 2 s para hasta 10.000 registros) y garantiza compatibilidad tanto con MongoDB 7+ en producción como con MongoDB 6.x y fakes unitarios en `pytest`.
+### 5. Exportación en tres alcances (`CSV`, `JSON`) y Reporte Profesional en Markdown (`.md`)
+- **Decision**: Soportar tres alcances de exportación y un reporte ejecutivo profesional en **Markdown (`.md`)**:
+  1. **Por filtros activos** (`GET /admin/telemetry/export?format=csv|json&...filtros`): límite `TELEMETRY_EXPORT_MAX_RECORDS` (default `5000`).
+  2. **Individual** (`GET /admin/telemetry/{interaction_id}/export?format=csv|json|md`): descarga logs (`CSV`/`JSON`) o reporte profesional (`.md`) exclusivamente de esa interacción.
+  3. **Por selección manual** (`POST /admin/telemetry/export` con `{ format: "csv" | "json" | "md", interaction_ids: [...] }`): devuelve únicamente los registros seleccionados (sin duplicados), aplicando `TELEMETRY_EXPORT_MAX_RECORDS` para `csv`/`json` y `TELEMETRY_REPORT_MAX_RECORDS` (default `500`) para `md`.
+- **Formato del reporte Markdown (`.md`)**:
+  - Encabezado con título, fecha de generación UTC y alcance (cantidad de registros y rango temporal cubierto).
+  - Resumen ejecutivo en tablas Markdown calculado exclusivamente sobre el conjunto incluido: total, latencia media y p95, tasa de errores/fallbacks, guardrails activados, distribución por decisión, origen y nivel de riesgo de tiempo de espera.
+  - Fichas detalladas de cada interacción: pregunta completa, respuesta completa, métricas de latencia, fuentes recuperadas con sus puntuaciones, herramientas/flujos ejecutados y detalles de guardrails/fallos.
+  - Protección de formato: el contenido de usuario/LLM se envuelve en bloques de código Markdown con delimitadores dinámicos (más largos que cualquier secuencia de backticks interna) y las celdas de tabla escapan `|` y saltos de línea para evitar romper el documento.
+  - Si se trunca por límite máximo, se incluye nota explícita en el encabezado y cabeceras HTTP `X-Telemetry-Export-Count`, `X-Telemetry-Total-Matching`, `X-Telemetry-Limit`, `X-Telemetry-Truncated`.
+- **Rationale**: Cumple FR-010, FR-011, FR-014, SC-005 y SC-007 con generación determinista en backend sin nuevas dependencias externas.
 - **Alternatives considered**:
-  - Solo `$percentile`: falla en MongoDB < 7.0 y en fakes simples de tests.
-  - Descargar los 10.000 documentos completos para calcular todo en Python: innecesariamente costoso en memoria/red.
+  - Generar `.md` solo en el navegador: obligaría a descargar previamente todos los registros completos en la tabla paginada o a hacer múltiples peticiones por ID.
+  - Exportar selección vía query string (`GET ?ids=...`): falla con selecciones grandes por límite de longitud de URL; `POST /admin/telemetry/export` con cuerpo JSON es limpio y robusto.
 
-### 6. Exportación segura de informes (CSV y JSON)
-- **Decision**: Exponer `GET /admin/telemetry/export?format=csv|json&...filtros`:
-  - Límite máximo por descarga configurable vía `TELEMETRY_EXPORT_MAX_RECORDS` (default `5000`).
-  - Formato `CSV`: codificación UTF-8 con BOM (`utf-8-sig`) opcional o UTF-8 estándar con `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="telemetria-dmai-YYYYMMDD-HHMMSS.csv"`, cabecera `X-Telemetry-Truncated: true|false` y `X-Telemetry-Export-Count: <n>`. Protección contra inyección de fórmulas: cualquier celda de texto que comience (tras espacios iniciales opcionales) con `=`, `+`, `-`, `@`, `\t` o `\r` se prefija con `'` antes de escribirse con `csv.writer`.
-  - Formato `JSON`: devuelve un objeto estructurado con `generated_at`, `filters`, `limit_applied`, `truncated`, `total_matching`, `exported_count`, `summary` y `items`.
-  - Si no hay registros que coincidan, el backend devuelve `404` o `200` con lista vacía? Elegimos devolver `404` con mensaje claro en español **o** permitir al frontend validar `summary.total > 0` antes de descargar y además que el endpoint devuelva `404` (`detail: "No hay registros de telemetría para los filtros seleccionados."`) para evitar archivos vacíos confusos (alineado con US4 Scenario 3).
-- **Rationale**: Cumple FR-010, FR-011 y Edge Case de inyección CSV, manteniendo bajo uso de memoria con consultas proyectadas y límite duro.
+### 6. Navegación a página única de detalle y preservación de contexto en el Backoffice
+- **Decision**:
+  - Sustituir `TelemetryDetailDrawer.tsx` (panel lateral superpuesto con blur) por una **página única y dedicada** `TelemetryDetailPage.tsx` en la ruta protegida `/telemetry/:interactionId`.
+  - Sincronizar los filtros activos y el número de página en los **URL search params** de `/telemetry` (`useSearchParams` de React Router v6). Al abrir una fila, pasar la URL de retorno (`location.search`) en el estado de navegación (con fallback a `/telemetry` si el usuario entró directamente por URL).
+  - El botón explícito **Volver atrás** navega a `/telemetry` con los mismos filtros y página; el botón Atrás del navegador funciona de forma natural porque `/telemetry` lee sus filtros y página desde la URL.
+  - Si el `interaction_id` no existe, es inválido o fue eliminado por TTL (`404`), mostrar un estado claro de **Registro no encontrado** con acción para volver a `/telemetry`.
+- **Rationale**: Cumple exactamente FR-009, FR-015 y US3 (sin superposición lateral ni desenfoque de fondo, lectura cómoda en página completa, conservación de filtros/página al volver y descarga directa de `JSON`, `CSV` y `.md`).
 - **Alternatives considered**:
-  - Streaming sin límite: riesgo de OOM o timeout en respuestas grandes.
-  - Generar CSV en el navegador solo con la página actual: no incluiría el rango filtrado completo ni los metadatos del informe.
+  - Mantener el drawer lateral: prohibido explícitamente por FR-009.
+  - Guardar filtros solo en `useState` local: se pierden al desmontar `TelemetryPage` al navegar a `/telemetry/:interactionId`.
 
-### 7. Integración en el Backoffice (React 18 + TS + Tailwind + TanStack Query)
-- **Decision**: Añadir la ruta `/telemetry` protegida por `ProtectedRoute`, el enlace **Telemetría** en `Layout.tsx` (icono `Activity` o `BarChart3` de `lucide-react`), el módulo cliente `backoffice/src/api/telemetry.ts`, la página `backoffice/src/pages/TelemetryPage.tsx` y componentes enfocados:
-  - `TelemetrySummaryCards.tsx`: tarjetas KPI (total, latencia media, p95, tasa de incidencias, riesgos warning/critical) y desgloses compactos por decisión y origen.
-  - `TelemetryFiltersBar.tsx`: filtros combinables (desde/hasta, origen, decisión, riesgo timeout, guardrail, búsqueda de texto) con validación de rango de fechas invertido y botón "Limpiar filtros".
-  - `TelemetryDetailDrawer.tsx`: panel/modal lateral que muestra pregunta completa, respuesta completa (renderizada con `react-markdown` o vista texto/markdown con botón de copiar), latencias, riesgo timeout, fuentes con scores, herramientas/flujos ejecutados y metadatos de guardrails/errores.
-- **Rationale**: Reutiliza 100% el stack ya instalado en `backoffice/package.json` (`@tanstack/react-query`, `lucide-react`, `react-markdown`, `tailwindcss`, `vitest`) sin añadir nuevas dependencias npm.
+### 7. Selección persistente entre páginas en la tabla de Telemetría
+- **Decision**: Gestionar la selección en `TelemetryPage.tsx` como un `Set<string>` de `interaction_id`s:
+  - Casilla por fila para alternar selección individual (con `e.stopPropagation()` para no abrir el detalle).
+  - Casilla de encabezado que selecciona o deselecciona todos los registros visibles de la **página actual** (conservando los seleccionados de otras páginas).
+  - Al cambiar de página, la selección **se mantiene**.
+  - Al cambiar cualquier filtro activo o pulsar **Limpiar selección**, la selección **se reinicia**.
+  - Barra contextual visible cuando `selectedIds.size > 0` con contador exacto, **Limpiar selección**, **Exportar logs seleccionados (CSV / JSON)** y **Generar reporte profesional (.md)**.
+- **Rationale**: Cumple FR-013 y la clarificación de la sesión 2026-12-24.
 - **Alternatives considered**:
-  - Instalar librería de gráficos externa (Recharts/Chart.js): no está en el stack aprobado; barras de distribución limpias con Tailwind cubren las necesidades de distribución por decisión/origen de forma ligera.
+  - Reiniciar selección al cambiar de página: descartado explícitamente en las clarificaciones de `spec.md`.
 
 ## Unresolved Clarifications
 

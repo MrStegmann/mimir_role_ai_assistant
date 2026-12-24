@@ -421,6 +421,8 @@ TelemetrySource = Literal["discord", "backoffice"]
 TelemetryTimeoutRisk = Literal["ok", "warning", "critical"]
 TelemetryFailureType = Literal["security", "content", "structural", "validation", "runtime"]
 TelemetryGuardrailLayer = Literal["input", "tool_guard", "output_verifier", "runtime"]
+TelemetryExportScope = Literal["filtered", "individual", "selection"]
+TelemetryExportFormat = Literal["csv", "json", "md"]
 
 
 class TelemetrySourceRef(BaseModel):
@@ -521,12 +523,40 @@ class TelemetrySummary(BaseModel):
     source_counts: dict[str, int]
 
 
+class TelemetrySelectionExportRequest(BaseModel):
+    """Request payload for POST /admin/telemetry/export (manual selection export)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: TelemetryExportFormat
+    interaction_ids: list[str] = Field(..., min_length=1)
+
+    @field_validator("interaction_ids", mode="before")
+    @classmethod
+    def _clean_and_dedupe_ids(cls, value: object) -> list[str]:
+        if not isinstance(value, list):
+            raise ValueError("interaction_ids debe ser una lista de identificadores.")
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for raw in value:
+            if not isinstance(raw, str):
+                continue
+            item = raw.strip()
+            if item and item not in seen:
+                seen.add(item)
+                cleaned.append(item)
+        if not cleaned:
+            raise ValueError("interaction_ids debe contener al menos un identificador válido.")
+        return cleaned
+
+
 class TelemetryExportReport(BaseModel):
-    """Structured JSON report returned by GET /admin/telemetry/export?format=json."""
+    """Structured JSON report returned by /admin/telemetry/export endpoints."""
 
     model_config = ConfigDict(extra="forbid")
 
     generated_at: datetime
+    scope: TelemetryExportScope = "filtered"
     filters: dict[str, object] = Field(default_factory=dict)
     total_matching: int
     exported_count: int

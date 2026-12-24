@@ -13,14 +13,22 @@ from pymongo.errors import PyMongoError
 
 from dmai_agent.api.admin_auth import get_current_admin
 from dmai_agent.api.schemas import (
+    TelemetryExportFormat,
     TelemetryExportReport,
+    TelemetryExportScope,
     TelemetryListResponse,
     TelemetryRecord,
+    TelemetrySelectionExportRequest,
     TelemetrySource,
     TelemetrySummary,
     TelemetryTimeoutRisk,
 )
-from dmai_agent.persistence.telemetry_store import TelemetryFilters, TelemetryStore
+from dmai_agent.observability.telemetry_report import render_telemetry_markdown_report
+from dmai_agent.persistence.telemetry_store import (
+    TelemetryFilters,
+    TelemetryStore,
+    compute_summary_from_records,
+)
 
 router = APIRouter(
     prefix="/admin/telemetry",
@@ -229,6 +237,74 @@ async def list_telemetry(
         ) from exc
 
 
+def _build_export_response(
+    records: list[TelemetryRecord],
+    *,
+    export_format: TelemetryExportFormat,
+    scope: TelemetryExportScope,
+    total_matching: int,
+    limit: int,
+    truncated: bool,
+    filters_dict: dict[str, object] | None = None,
+    summary: TelemetrySummary | None = None,
+    filename_prefix: str = "telemetria-dmai",
+) -> Response:
+    generated_at = datetime.now(timezone.utc)
+    timestamp_str = generated_at.strftime("%Y%m%d-%H%M%S")
+    headers = {
+        "X-Telemetry-Export-Count": str(len(records)),
+        "X-Telemetry-Total-Matching": str(total_matching),
+        "X-Telemetry-Limit": str(limit),
+        "X-Telemetry-Truncated": "true" if truncated else "false",
+    }
+
+    if export_format == "csv":
+        csv_body = _render_csv(records)
+        headers["Content-Disposition"] = f'attachment; filename="{filename_prefix}-{timestamp_str}.csv"'
+        return Response(
+            content=csv_body.encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers=headers,
+        )
+
+    resolved_summary = summary if summary is not None else compute_summary_from_records(records)
+
+    if export_format == "md":
+        md_body = render_telemetry_markdown_report(
+            records,
+            resolved_summary,
+            scope=scope,
+            generated_at=generated_at,
+            total_matching=total_matching,
+            limit_applied=limit,
+            truncated=truncated,
+        )
+        headers["Content-Disposition"] = f'attachment; filename="{filename_prefix}-{timestamp_str}.md"'
+        return Response(
+            content=md_body.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers=headers,
+        )
+
+    report = TelemetryExportReport(
+        generated_at=generated_at,
+        scope=scope,
+        filters=filters_dict or {},
+        total_matching=total_matching,
+        exported_count=len(records),
+        limit_applied=limit,
+        truncated=truncated,
+        summary=resolved_summary,
+        items=records,
+    )
+    headers["Content-Disposition"] = f'attachment; filename="{filename_prefix}-{timestamp_str}.json"'
+    return Response(
+        content=report.model_dump_json(indent=2),
+        media_type="application/json; charset=utf-8",
+        headers=headers,
+    )
+
+
 @router.get("/export")
 async def export_telemetry(
     request: Request,
@@ -262,43 +338,16 @@ async def export_telemetry(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No hay registros de telemetría para los filtros seleccionados.",
             )
-        timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        headers = {
-            "X-Telemetry-Export-Count": str(len(records)),
-            "X-Telemetry-Total-Matching": str(total_matching),
-            "X-Telemetry-Limit": str(limit),
-            "X-Telemetry-Truncated": "true" if truncated else "false",
-        }
-
-        if format == "csv":
-            csv_body = _render_csv(records)
-            headers["Content-Disposition"] = (
-                f'attachment; filename="telemetria-dmai-{timestamp_str}.csv"'
-            )
-            return Response(
-                content=csv_body.encode("utf-8"),
-                media_type="text/csv; charset=utf-8",
-                headers=headers,
-            )
-
-        summary = await store.get_summary(filters)
-        report = TelemetryExportReport(
-            generated_at=datetime.now(timezone.utc),
-            filters=filters.to_query_dict(),
+        summary = await store.get_summary(filters) if format == "json" else None
+        return _build_export_response(
+            records,
+            export_format=format,
+            scope="filtered",
             total_matching=total_matching,
-            exported_count=len(records),
-            limit_applied=limit,
+            limit=limit,
             truncated=truncated,
+            filters_dict=filters.to_query_dict(),
             summary=summary,
-            items=records,
-        )
-        headers["Content-Disposition"] = (
-            f'attachment; filename="telemetria-dmai-{timestamp_str}.json"'
-        )
-        return Response(
-            content=report.model_dump_json(indent=2),
-            media_type="application/json; charset=utf-8",
-            headers=headers,
         )
     except HTTPException:
         raise
@@ -307,6 +356,90 @@ async def export_telemetry(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="No se pudo generar el informe de telemetría desde MongoDB.",
         ) from exc
+
+
+@router.post("/export")
+async def export_telemetry_selection(
+    payload: TelemetrySelectionExportRequest,
+    request: Request,
+) -> Response:
+    """Export manually selected telemetry records as CSV, JSON, or professional Markdown (.md)."""
+    runtime = request.app.state.runtime
+    store = _get_store(request)
+    if payload.format == "md":
+        limit = int(getattr(runtime.settings, "telemetry_report_max_records", 500))
+        prefix = "reporte-telemetria-dmai"
+    else:
+        limit = int(getattr(runtime.settings, "telemetry_export_max_records", 5000))
+        prefix = "telemetria-seleccion-dmai"
+
+    try:
+        records, total_matching = await store.get_records_by_ids(payload.interaction_ids, limit=limit)
+        if total_matching == 0 or not records:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Ninguno de los registros seleccionados existe o fue eliminado por retención.",
+            )
+        truncated = total_matching > limit
+        return _build_export_response(
+            records,
+            export_format=payload.format,
+            scope="selection",
+            total_matching=total_matching,
+            limit=limit,
+            truncated=truncated,
+            filters_dict={},
+            filename_prefix=prefix,
+        )
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No se pudo generar el informe de la selección desde MongoDB.",
+        ) from exc
+
+
+@router.get("/{interaction_id}/export")
+async def export_telemetry_single(
+    interaction_id: str,
+    request: Request,
+    format: TelemetryExportFormat = Query(...),
+) -> Response:
+    """Export a single telemetry interaction as CSV, JSON, or professional Markdown (.md)."""
+    runtime = request.app.state.runtime
+    store = _get_store(request)
+    limit = (
+        int(getattr(runtime.settings, "telemetry_report_max_records", 500))
+        if format == "md"
+        else int(getattr(runtime.settings, "telemetry_export_max_records", 5000))
+    )
+    prefix = f"telemetria-{interaction_id[:16]}"
+
+    try:
+        record = await store.get_record_by_id(interaction_id)
+    except PyMongoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No se pudo consultar la interacción de telemetría en MongoDB.",
+        ) from exc
+
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Interacción '{interaction_id}' no encontrada.",
+        )
+
+    return _build_export_response(
+        [record],
+        export_format=format,
+        scope="individual",
+        total_matching=1,
+        limit=limit,
+        truncated=False,
+        filters_dict={},
+        filename_prefix=prefix,
+    )
 
 
 @router.get("/{interaction_id}", response_model=TelemetryRecord)

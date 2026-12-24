@@ -90,7 +90,7 @@ services:
       - MONGO_URI=${MONGO_URI}
       - MONGODB_DB=${MONGODB_DB:-dmai_characters}
       - SESSION_HISTORY_WINDOW=${SESSION_HISTORY_WINDOW:-10}
-      # Cliente HTTP hacia api-agent (DISCORD_TOKEN, GUILD_ID, PLAYER_ROLE_ID, SPECIALIZED_CHANNEL_ID y AGENT_SERVICE_TOKEN via env_file)
+      # Cliente HTTP hacia api-agent (DISCORD_TOKEN, GUILD_ID y AGENT_SERVICE_TOKEN via env_file; canal y rol se configuran con /set-channel y /set-rol)
       - AGENT_API_URL=${DOCKER_AGENT_API_URL:-http://api-agent:8000}
       - AGENT_API_TIMEOUT_SECONDS=${AGENT_API_TIMEOUT_SECONDS:-120.0}
       # Límites de Discord y rate limiting por usuario

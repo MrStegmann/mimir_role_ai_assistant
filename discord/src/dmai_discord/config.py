@@ -29,14 +29,14 @@ class DiscordBotSettings(BaseSettings):
         validation_alias=AliasChoices("GUILD_ID", "guild_id"),
         description="ID del servidor de Discord autorizado.",
     )
-    PLAYER_ROLE_ID: int = Field(
-        ...,
+    PLAYER_ROLE_ID: int | None = Field(
+        default=None,
         gt=0,
         validation_alias=AliasChoices("PLAYER_ROLE_ID", "player_role_id"),
-        description="ID del rol de jugador autorizado.",
+        description="Opcional/legado. El rol autorizado se configura dinámicamente con /set-rol.",
     )
-    SPECIALIZED_CHANNEL_ID: int = Field(
-        ...,
+    SPECIALIZED_CHANNEL_ID: int | None = Field(
+        default=None,
         gt=0,
         validation_alias=AliasChoices(
             "SPECIALIZED_CHANNEL_ID",
@@ -44,7 +44,7 @@ class DiscordBotSettings(BaseSettings):
             "specialized_channel_id",
             "assistant_channel_id",
         ),
-        description="ID del canal padre especializado para /asistente.",
+        description="Opcional/legado. El canal permitido se configura dinámicamente con /set-channel.",
     )
     AGENT_API_URL: str = Field(
         ...,
@@ -131,6 +131,15 @@ class DiscordBotSettings(BaseSettings):
         validation_alias=AliasChoices("USER_COOLDOWN_SECONDS", "user_cooldown_seconds"),
         description="Intervalo mínimo en segundos entre consultas de un mismo usuario (<= 0 desactiva).",
     )
+
+    @field_validator("PLAYER_ROLE_ID", "SPECIALIZED_CHANNEL_ID", mode="before")
+    @classmethod
+    def _parse_optional_positive_int(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("USER_COOLDOWN_SECONDS", mode="before")
     @classmethod
@@ -235,11 +244,11 @@ class DiscordBotSettings(BaseSettings):
         return self.GUILD_ID
 
     @property
-    def player_role_id(self) -> int:
+    def player_role_id(self) -> int | None:
         return self.PLAYER_ROLE_ID
 
     @property
-    def specialized_channel_id(self) -> int:
+    def specialized_channel_id(self) -> int | None:
         return self.SPECIALIZED_CHANNEL_ID
 
     @property

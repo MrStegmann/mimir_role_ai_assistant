@@ -6,41 +6,39 @@
 
 ## 1. Interfaz de Discord (Slash Commands y Eventos)
 
-### 1.1 Slash Commands Exclusivos en `SPECIALIZED_CHANNEL_ID`
+### 1.1 Slash Commands de Configuración Inicial y Comandos Deshabilitados
 
-Todos los comandos slash están restringidos a `GUILD_ID`, `SPECIALIZED_CHANNEL_ID` y usuarios con `PLAYER_ROLE_ID`. Crean o vinculan hilos `ChannelType.private_thread` (`invitable=False`, `auto_archive_duration=1440`) exclusivos para el usuario creador:
-
-- **`/asistente`**: Inicia una sesión privada general de consultas de reglas/hechizos con `api-agent`.
-- **`/ficha` (`crear` | `ver` | `editar`)**: Crea o vincula un hilo privado exclusivo para creación guiada por nodos y gestión de la ficha de personaje del jugador en MongoDB vía `api-agent`.
-- **`/campana` (`crear` | `ver` | `actualizar`)**: Crea o vincula un hilo privado exclusivo para crear o gestionar campañas del jugador vía `api-agent`.
-- **`/guardar` / `/notas` (`agregar` | `listar` | `buscar`)**: Crea o vincula un hilo privado exclusivo para guardar y consultar notas/información de partida vía `api-agent`.
-
-- **Respuesta en fallo de autorización, canal incorrecto o acceso de tercero a entidad ajena**:
-  - Responde de forma efímera (`ephemeral=True`) sin revelar IDs internos ni crear hilos.
+- **Comandos habilitados** (restringidos a `GUILD_ID` y permiso de administrador `Administrator`):
+  - **`/set-channel [channel]`**: Establece el único canal del servidor (`discord.TextChannel`, seleccionable con `#`) donde Mimir responderá siempre. Si se omite `channel`, se establece el canal desde donde se lanzó el comando. Persiste en MongoDB `discord_bot_config`.
+  - **`/set-rol <rol>`**: Establece el rol (`discord.Role`, seleccionable con `@`) requerido para hablar con Mimir tanto en el canal del servidor como por MD. Persiste en MongoDB `discord_bot_config`.
+- **Comandos deshabilitados** (responden efímeramente con `"Este comando no está habilitado actualmente"` sin crear hilos ni invocar al LLM):
+  - **`/asistente`**
+  - **`/ficha`**
+  - **`/campana`**
+  - **`/notas`**
 
 ### 1.2 Evento `on_message` — Mensajes Directos (`discord.DMChannel`)
 
 - **Filtro inicial**: Ignorar si `message.author.bot` o si el contenido está vacío/solo espacios.
+- **Guardia de configuración inicial (previa a cualquier llamada a `api-agent`)**:
+  - Si `discord_bot_config` no tiene `channel_id` y `role_id` configurados: responde `"Debes establecer las configuraciones iniciales antes de poder hablar con Mimir"` y **no** realiza ninguna petición HTTP a `{AGENT_API_URL}`.
 - **Guardia de seguridad (previa a cualquier llamada a `api-agent`)**:
-  - Verifica membresía en `GUILD_ID` y posesión de `PLAYER_ROLE_ID`.
+  - Verifica membresía en `GUILD_ID` y posesión del `role_id` configurado.
   - Si falla: responde en el DM con `"Acceso denegado. No tienes permisos para usar este asistente."` y **no** realiza ninguna petición HTTP a `{AGENT_API_URL}`.
 - **Enrutamiento autorizado**:
   - `session_key = f"discord:dm:{message.author.id}"`
   - Verifica cooldown por usuario (`USER_COOLDOWN_SECONDS`).
   - Adquiere el lock FIFO de `session_key`, activa `async with message.channel.typing():`, invoca `AgentClient.query(...)` (`POST {AGENT_API_URL}/agent/query`), registra el intercambio en `discord_session_history` y entrega la respuesta fragmentada con `split_discord_message()`.
 
-### 1.3 Evento `on_message` — Hilos Privados (`discord.Thread`)
+### 1.3 Evento `on_message` — Canal Único del Servidor e Hilos Privados
 
-- **Filtro inicial**:
-  - Ignorar si `message.author.bot`.
-  - Verificar `message.channel.parent_id == settings.specialized_channel_id`.
-  - Consultar `ThreadSessionStore.get_by_thread_id(message.channel.id)` en caché / MongoDB (`MONGO_URI`). Si el hilo no está registrado en `discord_threads`, ignorar silenciosamente.
-- **Validación de propiedad y rol activo (previa a cualquier llamada a `api-agent`)**:
-  - Si `message.author.id != thread_session.owner_user_id`: ignorar silenciosamente (sin responder, sin alterar el historial y sin llamar a `api-agent`).
-  - Re-verificar que `message.author` sigue perteneciendo a `GUILD_ID` y mantiene `PLAYER_ROLE_ID`. Si perdió el rol o salió del servidor: responder brevemente que no tiene permisos activos y **no** llamar a `api-agent`.
-- **Enrutamiento autorizado**:
-  - `session_key = thread_session.session_key` (`discord:thread:<thread_id>`)
-  - Actualiza `last_activity_at`, verifica cooldown por usuario, adquiere el lock FIFO de `session_key`, activa `typing()`, invoca `AgentClient.query(...)`, registra en `discord_session_history` y envía la respuesta fragmentada con `split_discord_message()`.
+- **Hilos privados (`discord.Thread`)**:
+  - Actualmente deshabilitados en producción; cualquier mensaje en un hilo se ignora silenciosamente (`reason=threads_disabled`) sin llamar a `api-agent`.
+- **Canal del servidor (`discord.TextChannel`)**:
+  - Ignorar si `message.author.bot` o si `content` está vacío.
+  - Si la configuración inicial está incompleta (`channel_id` o `role_id` faltante): si el mensaje se envía en el `channel_id` ya configurado o menciona al bot, responde `"Debes establecer las configuraciones iniciales antes de poder hablar con Mimir"` y **no** llama a `api-agent`.
+  - Si `channel_id != bot_config.channel_id`: ignorar silenciosamente.
+  - Si `channel_id == bot_config.channel_id`: verifica membresía en `GUILD_ID` y posesión de `bot_config.role_id`; si falla responde `"Acceso denegado. No tienes permisos para usar este asistente."`; si es válido enruta con `session_key = f"discord:thread:{channel_id}:{message.author.id}"`.
 
 ---
 

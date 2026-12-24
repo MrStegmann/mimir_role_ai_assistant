@@ -105,7 +105,7 @@ class FakeThread:
 
 
 class FakeTextChannel:
-    """Double for discord.TextChannel supporting create_thread."""
+    """Double for discord.TextChannel supporting create_thread, typing, and send."""
 
     def __init__(self, channel_id: int, guild_id: int, next_thread_id: int = 555001) -> None:
         self.id = channel_id
@@ -113,6 +113,17 @@ class FakeTextChannel:
         self._next_thread_id = next_thread_id
         self.created_threads: list[FakeThread] = []
         self.last_create_kwargs: dict[str, Any] = {}
+        self.sent_messages: list[str] = []
+        self.typing_ctx = FakeTypingContext()
+
+    def typing(self) -> FakeTypingContext:
+        return self.typing_ctx
+
+    async def send(self, content: str) -> MagicMock:
+        self.sent_messages.append(content)
+        msg = MagicMock()
+        msg.content = content
+        return msg
 
     async def create_thread(self, **kwargs: Any) -> FakeThread:
         self.last_create_kwargs = dict(kwargs)
@@ -322,4 +333,10 @@ def fake_mongo_collection() -> FakeInMemoryCollection:
 @pytest.fixture()
 def fake_history_collection() -> FakeInMemoryCollection:
     """Return an isolated in-memory MongoDB collection double for session history."""
+    return FakeInMemoryCollection()
+
+
+@pytest.fixture()
+def fake_config_collection() -> FakeInMemoryCollection:
+    """Return an isolated in-memory MongoDB collection double for bot configuration."""
     return FakeInMemoryCollection()

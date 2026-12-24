@@ -8,7 +8,19 @@
 
 Toda persistencia del servicio `discord-bot` reside en la instancia de **MongoDB** conectada exclusivamente mediante `MONGO_URI` y `MONGODB_DB` (`motor`), sin archivos JSON locales ni TinyDB.
 
-### 1.1 `ThreadSessionRecord` (Colección `discord_threads` en `MONGODB_DB`)
+### 1.0 `BotConfigRecord` (Colección `discord_bot_config` en `MONGODB_DB`)
+
+Persiste la configuración inicial obligatoria establecida mediante `/set-channel` y `/set-rol`.
+
+| Campo | Tipo | Obligatorio | Descripción / Validación |
+|---|---|---|---|
+| `guild_id` | `int` | Sí | ID del servidor (`GUILD_ID`, `> 0`). Índice único `uq_guild_id`. |
+| `channel_id` | `int \| None` | No | ID del único canal del servidor donde Mimir responderá (`> 0` si existe). |
+| `role_id` | `int \| None` | No | ID del rol requerido para hablar con Mimir en el servidor y por MD (`> 0` si existe). |
+| `updated_at` | `datetime` | Sí | Marca temporal UTC de la última actualización. |
+| `updated_by_user_id` | `int \| None` | No | ID del administrador que actualizó la configuración. |
+
+### 1.1 `ThreadSessionRecord` (Colección `discord_threads` en `MONGODB_DB` — legado / inactivo)
 
 Registra de forma persistente la propiedad de cada hilo privado creado mediante `/asistente`, garantizando el aislamiento entre jugadores incluso tras reinicios del bot.
 
@@ -65,8 +77,8 @@ Configuración tipada cargada exclusivamente desde `.env` / entorno del proceso.
 |---|---|---|---|---|
 | `DISCORD_TOKEN` | `SecretStr` | Sí | Ninguno | Token secreto del bot en Discord Developer Portal (no vacío). |
 | `GUILD_ID` | `int` | Sí | Ninguno | ID del servidor autorizado (`> 0`). |
-| `PLAYER_ROLE_ID` | `int` | Sí | Ninguno | ID del rol de jugador autorizado (`> 0`). |
-| `SPECIALIZED_CHANNEL_ID` | `int` | Sí | Ninguno | ID del canal especializado para comandos con hilos privados (`> 0`; acepta alias `ASSISTANT_CHANNEL_ID`). |
+| `PLAYER_ROLE_ID` | `int \| None` | No (legado) | `None` | Reemplazado por `/set-rol` (persistido en `discord_bot_config`). |
+| `SPECIALIZED_CHANNEL_ID` | `int \| None` | No (legado) | `None` | Reemplazado por `/set-channel` (persistido en `discord_bot_config`). |
 | `AGENT_API_URL` | `str` | **Sí** | **Prohibido (Ninguno)** | URL base HTTP/HTTPS del servicio `api-agent`; rechaza vacío, espacios o esquema distinto de `http://`/`https://` sin host. |
 | `AGENT_API_TIMEOUT_SECONDS` | `float` | No | `120.0` | Timeout HTTP por petición a `api-agent` (`> 0.0`), configurable en `.env`. |
 | `MONGO_URI` | `str` | Sí | Ninguno | URI de conexión asíncrona a MongoDB (acepta alias `MONGODB_URI`). |

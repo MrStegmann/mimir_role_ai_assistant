@@ -115,7 +115,7 @@ discord/
     └── dmai_discord/
         ├── config.py                  # AGENT_API_URL obligatorio sin defaults + MONGO_URI (sin conexión directa a Ollama)
         ├── agent_client.py            # Cliente HTTP tipado hacia api-agent (/agent/query y gestión de fichas/campañas/notas)
-        └── bot.py                     # Guardia de roles, comandos exclusivos en SPECIALIZED_CHANNEL_ID con hilos privados y enrutamiento a api-agent
+        └── bot.py                     # Configuración inicial (/set-channel, /set-rol), canal único + MD con guardia de rol, comandos extras deshabilitados y enrutamiento a api-agent
 ```
 
 **Structure Decision**: Se actualiza `agent/src/dmai_agent/` sustituyendo la inferencia acoplada a `Qwen/Qwen2.5-0.5B-Instruct` por `OllamaLLMClient` configurable únicamente por `.env`, añadiendo la preparación y exposición dual-mode de contexto y guardrails (`POST /agent/context`) para que tanto `api-agent` como consumidores directos de Ollama (`discord-bot`) compartan exactamente las mismas reglas de dominio, umbral Qdrant, aislamiento MongoDB y cero relleno de vacíos.

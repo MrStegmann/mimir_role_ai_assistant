@@ -11,6 +11,7 @@ from loguru import logger
 import pytest
 
 from dmai_discord.bot import (
+    COMMAND_DISABLED_MESSAGE,
     DM_ACCESS_DENIED_MESSAGE,
     EMPTY_CUTOFF_FALLBACK_MESSAGE,
     RATE_LIMIT_NOTICE_TEMPLATE,
@@ -20,6 +21,7 @@ from dmai_discord.bot import (
     DMAIDiscordBot,
 )
 from dmai_discord.config import DiscordBotSettings
+from dmai_discord.config_store import BotConfigRecord, BotConfigStore
 from dmai_discord.history_store import SessionHistoryStore
 from dmai_discord.ollama_client import (
     GuardedContextPayload,
@@ -57,6 +59,14 @@ def _make_bot(
     env_vars = {"USER_COOLDOWN_SECONDS": 0.0, **test_env_vars}
     settings = DiscordBotSettings(_env_file=None, **env_vars)
     thread_store = ThreadSessionStore(collection=fake_mongo_collection)
+    config_collection = FakeInMemoryCollection()
+    config_store = BotConfigStore(collection=config_collection)
+    if settings.specialized_channel_id is not None and settings.player_role_id is not None:
+        config_store._cache[settings.guild_id] = BotConfigRecord(
+            guild_id=settings.guild_id,
+            channel_id=settings.specialized_channel_id,
+            role_id=settings.player_role_id,
+        )
     history_store = SessionHistoryStore(
         collection=fake_history_collection or FakeInMemoryCollection(),
         window_size=settings.session_history_window,
@@ -76,6 +86,7 @@ def _make_bot(
     bot = DMAIDiscordBot(
         settings=settings,
         ollama_client=ollama_client,
+        config_store=config_store,
         thread_store=thread_store,
         history_store=history_store,
         rate_limiter=rate_limiter,

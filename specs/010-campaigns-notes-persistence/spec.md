@@ -65,7 +65,7 @@ Como sistema con presupuesto de contexto ~8k tokens, quiero almacenar resúmenes
 
 ## Brechas y Riesgos Detectados en Auditoría (sin modificar código)
 
-1. **Integración pendiente en `discord-bot`**: `AgentClient` implementa `create_campaign`, `list_campaigns`, `create_note` y `list_notes` (`discord/src/dmai_discord/agent_client.py`), pero `bot.py` actualmente solo invoca `agent_client.query()`.
+1. **Integración en `discord-bot` (deshabilitada en prod)**: `AgentClient` implementa `create_campaign`, `list_campaigns`, `create_note` y `list_notes` (`discord/src/dmai_discord/agent_client.py`), pero en producción los comandos `/campana` y `/notas` en `bot.py` están deshabilitados (`"Este comando no está habilitado actualmente"`) y solo se enruta chat general vía `agent_client.query()`.
 2. **Degradación `PyMongoError`**: `create_campaign`, `list_campaigns`, `update_campaign`, `create_note` y `list_notes` en `mongo_store.py` **no** capturan `PyMongoError` (a diferencia de sesiones/fichas/búsqueda de historial).
 3. **Índices faltantes**: `MongoPersistenceService.ensure_indexes()` no crea índices todavía para `campaigns`, `saved_notes` ni `session_summaries`.
 4. **Uso efectivo de `HistorySearchTool` en prompts**: `workflow.py` llama a `HistorySearchTool` cuando `should_search_history(query)` es `True`, pero `build_user_context_prompt` descarta el parámetro `history` (`_ = history`), por lo que la recuperación aún no influye en la generación final.

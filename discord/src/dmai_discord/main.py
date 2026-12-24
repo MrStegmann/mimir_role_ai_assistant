@@ -16,6 +16,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from dmai_discord.agent_client import AgentClient
 from dmai_discord.bot import DMAIDiscordBot
 from dmai_discord.config import DiscordBotSettings, get_settings
+from dmai_discord.config_store import BotConfigStore
 from dmai_discord.history_store import SessionHistoryStore
 from dmai_discord.session_queue import SessionQueueManager
 from dmai_discord.thread_store import ThreadSessionStore
@@ -134,6 +135,10 @@ def build_bot(settings: DiscordBotSettings | None = None) -> DMAIDiscordBot:
         client=mongo_client,
         db_name=cfg.mongodb_db,
     )
+    config_store = BotConfigStore(
+        client=mongo_client,
+        db_name=cfg.mongodb_db,
+    )
     history_store = SessionHistoryStore(
         client=mongo_client,
         db_name=cfg.mongodb_db,
@@ -148,6 +153,7 @@ def build_bot(settings: DiscordBotSettings | None = None) -> DMAIDiscordBot:
     return DMAIDiscordBot(
         settings=cfg,
         agent_client=agent_client,
+        config_store=config_store,
         thread_store=thread_store,
         history_store=history_store,
         session_queue=session_queue,
@@ -162,7 +168,6 @@ async def run_bot(settings: DiscordBotSettings | None = None) -> None:
     bot = build_bot(cfg)
     logger.info(
         f"Iniciando DMAI Discord Bot (GUILD_ID={cfg.guild_id}, "
-        f"SPECIALIZED_CHANNEL_ID={cfg.specialized_channel_id}, "
         f"AGENT_API_URL={_sanitize_url_for_log(cfg.agent_api_url)}, "
         f"SESSION_HISTORY_WINDOW={cfg.session_history_window})..."
     )

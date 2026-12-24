@@ -41,7 +41,7 @@ CSV_TOOL_PLANNER_SYSTEM_PROMPT = """Eres un asistente encargado de consultar dat
 REGLAS IMPORTANTES:
 1. Si la pregunta pide CONTEOS TOTALES, DISTRIBUCIONES/DESGLOSES por columna (ej. "¿cuántos hechizos hay en total y por escuela?", "¿cuántos rasgos positivos/negativos existen?") o VALORES DISTINTOS de una columna en una colección CSV, DEBES llamar a `count_catalog_stats` (NO a `query_csv_collection`, porque esta tiene límite de filas).
 2. Si la pregunta menciona un hechizo, runa, habilidad, rasgo o aptitud concreta, o pide LISTAR, FILTRAR o COMPARAR elementos de una tabla CSV (por ejemplo "los 10 hechizos arcanos más poderosos" o "top 5 hechizos de magia vil"), DEBES llamar a `query_csv_collection`.
-3. Todos los hechizos registrados están en la colección unificada `spells` (con columna `escuela` o `Escuela`). Usa EXCLUSIVAMENTE los valores de `escuela`/`Escuela` (o `tipo`/`Tipo`) y nombres de columnas listados en el resumen de colecciones MongoDB que acompaña a la consulta; no inventes escuelas ni omitas el filtro de escuela cuando el jugador pida una escuela concreta.
+3. Todos los hechizos registrados están en la colección unificada `spells` (con columna `escuela` o `Escuela`). Usa EXCLUSIVAMENTE los nombres exactos de columnas filtrables y valores listados en el resumen de colecciones MongoDB que acompaña a la consulta; no inventes escuelas, NO uses claves de filtro (como `tipo`) en colecciones cuya lista de columnas no las declare, ni omitas el filtro de escuela cuando el jugador pida una escuela concreta.
 4. Para LISTAR o pedir los MÁS PODEROSOS/MEJORES de `spells` (o de una escuela concreta):
    - NO pongas texto genérico ni el nombre de la colección en `search_text` (NUNCA pongas `"Tipo: arcano"` ni `"hechizos arcanos"` ni `"magia vil"` en `search_text`).
    - Deja `search_text` vacío/omitido, usa `filters` con el valor EXACTO de escuela del catálogo (ej. `{"escuela": "arcano"}`, `{"escuela": "vil"}`, `{"Escuela": "Magia Arcana"}`) y usa `sort_by` con las columnas reales del catálogo (por ejemplo `"tipo_hechizo,coste_recurso"` o `"Tipo de hechizo,Maná"`) con `sort_order: "desc"` y `limit` acorde a la petición (por defecto 10).
@@ -1000,15 +1000,17 @@ class MongoCsvTool:
         lines = ["[COLECCIONES CSV DISPONIBLES EN MONGODB]"]
         for c in collections:
             cname = c.get("collection_name", "")
-            cols = ", ".join(c.get("columns") or [])
+            raw_cols = list(c.get("columns") or [])
+            cols = ", ".join(raw_cols)
             count = c.get("row_count", 0)
-            line = f"- {cname} ({count} filas) | Columnas: {cols}"
+            line = f"- {cname} ({count} filas) | Columnas filtrables: {cols}"
             if cname == UNIFIED_SPELLS_COLLECTION:
+                col_norms = {_strip_accents(str(col).lower()) for col in raw_cols}
                 schools, types = await self._get_registered_spell_values()
                 extras: list[str] = []
-                if schools:
+                if schools and "escuela" in col_norms:
                     extras.append(f"Escuelas registradas: {', '.join(schools)}")
-                if types:
+                if types and "tipo" in col_norms:
                     extras.append(f"Tipos registrados: {', '.join(types)}")
                 if extras:
                     line = f"{line} | {' | '.join(extras)}"

@@ -1149,3 +1149,23 @@ async def test_resolve_query_with_status_skips_rasgos_csv_for_talent_count_tc_f0
     assert status is None
     assert tool.last_planner_status == "no_csv_needed"
 
+
+@pytest.mark.asyncio
+async def test_catalog_summary_and_planner_prompt_only_expose_declared_filter_columns(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    from dmai_agent.tools.csv_mongo_tool import CSV_TOOL_PLANNER_SYSTEM_PROMPT
+
+    assert "(o `tipo`/`Tipo`)" not in CSV_TOOL_PLANNER_SYSTEM_PROMPT
+    assert "no uses claves de filtro (como `tipo`)" in CSV_TOOL_PLANNER_SYSTEM_PROMPT.lower()
+
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="hechizos_sin_tipo.csv",
+        raw_text="Nombre,Escuela,Maná\nChispa,Elemental,2\n",
+    )
+    tool = MongoCsvTool(store=store)
+    summary = await tool.build_catalog_summary_text()
+    assert "Columnas filtrables: Nombre, Escuela, Maná" in summary
+    assert "Tipos registrados:" not in summary
+

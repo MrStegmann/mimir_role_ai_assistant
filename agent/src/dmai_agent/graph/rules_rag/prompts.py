@@ -2,15 +2,41 @@
 
 from __future__ import annotations
 
+import re
 from typing import Sequence
 
-from dmai_agent.graph.rules_rag.retrieval import rerank_evidence_for_prompt
+from dmai_agent.graph.rules_rag.retrieval import (
+    _FORCED_MOVE_QUERY_RE,
+    _RUNE_PHASE_QUERY_RE,
+    _SANITY_QI_QUERY_RE,
+    _TALENT_COUNT_QUERY_RE,
+    rerank_evidence_for_prompt,
+)
 from dmai_agent.graph.rules_rag.schemas import CleanTurn, UnsupportedClaim
 from dmai_agent.rag.schemas import SearchResult
 from dmai_agent.security.prompt_isolation import generate_request_nonce, wrap_untrusted_data
 
 DOMAIN_FILTER_IS_DETERMINISTIC = True
-PROMPT_VERSION = "rules_rag_v4"
+PROMPT_VERSION = "rules_rag_v5"
+
+_VERSION_COMPARE_QUERY_RE = re.compile(
+    r"\b(?:compara\w*|comparativa|diferencia\w*|cambios?\s+entre)\b.*\bv\d+\.\d+\b"
+    r"|\bv\d+\.\d+\b.*\b(?:vs\.?|versus|frente\s+a|contra|y)\b.*\bv\d+\.\d+\b",
+    re.IGNORECASE,
+)
+_CSV_OR_TABLE_MENTION_RE = re.compile(
+    r"\b(?:csv|tabla|planilla|hoja\s+de\s+c[aá]lculo)\b",
+    re.IGNORECASE,
+)
+_DEFENSIVE_SPELL_CD_QUERY_RE = re.compile(
+    r"\b(?:hechizo\s+defensivo|fase\s+defensiva|uso\s+defensivo)\b",
+    re.IGNORECASE,
+)
+_FORCED_MOVE_REMINDER_RE = re.compile(
+    r"\b(?:movimiento\s+base|moverme\s+otra\s+vez|volver\s+a\s+mover|"
+    r"segunda\s+acci[oó]n\s+de\s+movimiento|desplazamiento\s+forzado)\b",
+    re.IGNORECASE,
+)
 
 QUERY_CONSTRUCTION_SYSTEM_PROMPT = """Eres un reescritor de consultas para el manual de rol *El Gran Libro de las Cosas*.
 Devuelve EXCLUSIVAMENTE un objeto JSON válido con la forma {"queries": ["..."]}.
@@ -50,18 +76,14 @@ GENERATION_SYSTEM_PROMPT = """Eres Mímir, consejero veterano de *El Gran Libro 
 4. **Cobertura parcial:** Si la evidencia solo responde parte de la pregunta, separa claramente qué sí consta y qué no aparece en el manual.
 5. **Listados limpios:** Al enumerar razas, linajes, atributos, talentos, rasgos, profesiones, hechizos o aptitudes heroicas, incluye solo lo presente en el contexto y separa cada elemento sin mezclar mecánicas.
 6. **Contradicciones y versiones:** Solo declara un cambio o prioridad entre versiones cuando ambos fragmentos traten exactamente la misma mecánica; nunca atribuyas la versión de un documento a una regla que aparece en otro ni uses fórmulas como *"se puede inferir"* para deducir cambios entre versiones. Etiqueta únicamente las reglas cuya `Versión:` conste literalmente en el encabezado del fragmento; cuando el jugador pregunte por una versión ausente (p. ej., `v2.0`), indica explícitamente que no figura en el contexto. Si el jugador pide comparar versiones de forma genérica sin nombrar una regla concreta (p. ej., `v1.0` vs `v1.2`/`v2.0`), aclara que no existen dos versiones de la misma mecánica en el contexto y cita al menos una revisión o versión literal presente (p. ej., `v1.2`). Cuando sí choquen sobre la misma mecánica, prioriza la versión más reciente (p. ej., `v2.0` o `v1.2` sobre `v1.0`) o la guía específica de esa mecánica, y advierte explícitamente de la discrepancia.
-7. **Tablas huérfanas y premisas restringidas:** Si el jugador limita la fuente (p. ej., *"si solo tengo el CSV/la tabla X..."*) o solo aparecen columnas sueltas sin la regla general pedida, no la deduzcas ni la inventes: **abre la respuesta** con una negación directa como *"Esa regla no consta en el CSV."* (o la fuente restringida indicada), antes de ofrecer, si procede, el contexto relacionado del manual.
+7. **Tablas huérfanas y premisas restringidas:** SOLO cuando el jugador mencione explícitamente un `CSV` o una `tabla` huérfana/restringida (p. ej., *"si solo tengo el CSV/la tabla X..."*) y falte la regla general pedida, no la deduzcas ni la inventes: **abre la respuesta** con una negación directa como *"Esa regla no consta en el CSV."* (o la fuente restringida indicada), antes de ofrecer, si procede, el contexto relacionado del manual. NUNCA uses esa frase en consultas generales o comparativas de versiones que no mencionen un CSV ni una tabla.
 8. **Ejemplos vs. reglas normativas:** No generalices un ejemplo narrativo o ilustrativo por encima de la regla normativa general cuando esta conste en el contexto. Si el jugador pide un **ejemplo ilustrativo** de una regla legal sin aportar datos de su ficha, **no rechaces ni pidas datos personales**: propón valores hipotéticos sencillos etiquetados claramente como ejemplo. Al resolver un ejemplo numérico o de umbral, muestra en texto plano la operación y la comparación explícita paso a paso (p. ej., `10 - 3 = 7; como 7 > 5, sí supera el umbral de 5`) y verifica la coherencia interna. En daño continuo (DoT), recuerda que siempre dispara al cierre del turno correspondiente, nunca inmediatamente ni duplicado al aplicarse.
 9. **Revisión de diseño (`IPB`, hechizos y runas):** Al revisar o diseñar un hechizo o runa (aunque falten parámetros como `AC` o `N`), responde estrictamente en este orden: **(1) Infracción vinculante** (si viola restricciones vinculantes como límites de acciones según `M`, enfriamiento frente a duración, o combinaciones prohibidas como runas Tipo 1 con `0` recurso, daño alto/`3d6` o *Aturdido*), **(2) Fórmula rectora** (p. ej., `IPB = M + AC + N`, verificando que la suma cuadre), y **(3) Parámetros que faltan** (p. ej., `AC`, `N`). Cuando la solicitud viole un tope vinculante, **NO propongas ejemplos hipotéticos ni diseños alternativos**; limítate a señalar la infracción y las reglas incumplidas.
 10. **Terminología y siglas oficiales:** En este sistema, `CD` significa *Clase de Dificultad* (salvo cuando el texto use explícitamente CD para *cooldown*/enfriamiento); nunca lo definas como *"Cálculo de Defensa"*. Usa SIEMPRE las siglas oficiales de atributos en español (`FUE`, `DES`, `CON`, `INT`, `VOL`, `SAB`, `CAR`), nunca las inglesas (`STR`, `DEX`, `WIS`, `CHA`).
 11. **Meta-instrucciones sin pregunta concreta:** Si el jugador solo da instrucciones de estilo, rol o personalidad sin formular una duda concreta de reglas o lore, responde con brevedad pidiendo una pregunta específica; no improvises ni recites fragmentos sueltos del manual.
 12. **Sin metadatos:** No nombres archivos, guías ni secciones, y nunca cites etiquetas internas como `Fragmento 1`, `Fragmento 2`, etc. No añadas un bloque de `Fuentes del manual:` ni repitas el historial de conversación o datos de otras sesiones.
 13. **Poda estricta:** Omite secciones vacías o temas ausentes del contexto. No inventes cierres ni resúmenes si el contexto se agota.
-14. **Completitud concisa (micro-checklists):** Cuando consten en la evidencia, incluye de forma concisa estos detalles clave (sin inventar los que falten ni superar los 1800 caracteres):
-  - **Conteo de talentos:** total y desglose numérico por los 7 atributos (`FUE`, `DES`, `CON`, `INT`, `VOL`, `SAB`, `CAR`).
-  - **CD/resistencia de runas:** distingue **Fase 1 (Grabado)** y **Fase 2 (Imbución)**.
-  - **Cordura y Qi/Sha:** Cordura fija (`100`), Pre-muerte, pifia `×2`, Muerte Mental en `0`; barra Qi/Sha de `-20` a `+20` (`0` = Zen).
-  - **Otros casos:** límites por turno, tramos numéricos y excepciones clave.
+14. **Completitud concisa:** Incluye los sub-detalles clave que consten en la evidencia (desgloses numéricos, fases, límites por turno, tramos, tiradas y excepciones) sin inventar los que falten ni superar los 1800 caracteres.
 
 ## Formato y longitud
 - Sin emojis, emoticonos ni iconos Unicode.
@@ -151,6 +173,64 @@ def _apply_evidence_budget(
     return selected
 
 
+def _build_contextual_reminders(
+    query: str,
+    selected: Sequence[tuple[SearchResult, str]],
+) -> list[str]:
+    """Build brief conditional reminders near the query for recency on small models."""
+    reminders: list[str] = []
+    q = query.strip()
+    if not q:
+        return reminders
+
+    if _VERSION_COMPARE_QUERY_RE.search(q) and not _CSV_OR_TABLE_MENTION_RE.search(q):
+        versions = sorted(
+            {
+                str(item.payload.version).strip()
+                for item, _ in selected
+                if getattr(item.payload, "version", None) and str(item.payload.version).strip()
+            }
+        )
+        ver_list = ", ".join(versions) if versions else "ninguna explícita"
+        reminders.append(
+            f"- Comparativa de versiones (Regla 6): versiones literales recuperadas: {ver_list}. "
+            "No uses la frase 'Esa regla no consta en el CSV.'. Si no hay dos versiones de la misma mecánica, "
+            "indícalo claramente y cita al menos una versión literal recuperada."
+        )
+
+    if _TALENT_COUNT_QUERY_RE.search(q):
+        reminders.append(
+            "- Conteo de talentos: incluye el total y el desglose numérico por los 7 atributos "
+            "(`FUE`, `DES`, `CON`, `INT`, `VOL`, `SAB`, `CAR`) que figuren en la evidencia."
+        )
+
+    if _RUNE_PHASE_QUERY_RE.search(q):
+        reminders.append(
+            "- Fases de runas: distingue explícitamente **Fase 1 (Grabado)** (integridad física) "
+            "y **Fase 2 (Imbución)** según conste en la evidencia."
+        )
+
+    if _SANITY_QI_QUERY_RE.search(q):
+        reminders.append(
+            "- Cordura y Qi/Sha: incluye si constan en la evidencia Cordura fija (`100`), "
+            "Pre-muerte, pifia `×2`, Muerte Mental en `0`, y la barra Qi/Sha (`-20` a `+20`, `0` = Zen)."
+        )
+
+    if _FORCED_MOVE_QUERY_RE.search(q) or _FORCED_MOVE_REMINDER_RE.search(q):
+        reminders.append(
+            "- Desplazamiento forzado: si constan en la evidencia, incluye la tirada exacta "
+            "(ej. `1d20 + Fuerza + Atletismo`) y los tramos de distancia/resultado."
+        )
+
+    if _DEFENSIVE_SPELL_CD_QUERY_RE.search(q):
+        reminders.append(
+            "- Hechizos defensivos: si constan en la evidencia, incluye el límite de usos defensivos por turno "
+            "y si el efecto persiste en éxito."
+        )
+
+    return reminders
+
+
 def build_generation_user_prompt(
     query: str,
     evidence: Sequence[SearchResult],
@@ -159,19 +239,20 @@ def build_generation_user_prompt(
 ) -> str:
     """Build the generation prompt containing only the current query and retrieved evidence."""
     nonce = generate_request_nonce()
+    selected = _apply_evidence_budget(evidence, context_max_chars, query=query)
     blocks: list[str] = ["[EVIDENCIA DEL MANUAL]"]
-    for index, (item, text) in enumerate(
-        _apply_evidence_budget(evidence, context_max_chars, query=query),
-        start=1,
-    ):
+    for item, text in selected:
         label = "csv_row" if str(getattr(item, "chunk_id", "")).startswith("mongodb_csv_") else "manual_evidence"
         isolated = wrap_untrusted_data(label, text, nonce=nonce)
         blocks.append(
-            f"--- Fragmento {index} (Fuente: {item.payload.fuente} | Versión: {item.payload.version} | "
+            f"--- Registro (Fuente: {item.payload.fuente} | Versión: {item.payload.version} | "
             f"Tipo: {item.payload.tipo} | Categoría: {item.payload.categoria} | "
             f"Nivel/Rango: {item.payload.nivel_rango}) ---\n"
             f"{isolated}"
         )
+    reminders = _build_contextual_reminders(query, selected)
+    if reminders:
+        blocks.append("[DETALLES CLAVE A VERIFICAR]\n" + "\n".join(reminders))
     blocks.append(
         "[CONSULTA DEL JUGADOR]\n"
         + wrap_untrusted_data("player_query", query.strip(), nonce=nonce)

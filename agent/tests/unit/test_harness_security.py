@@ -767,3 +767,28 @@ async def test_csv_tool_distinguishes_validation_vs_security_failure_type() -> N
     assert by_key[("$where",)] == "security"
     assert by_key[("tipo",)] == "validation"
 
+
+def test_verify_output_strips_prose_fragment_references_and_capitalizes() -> None:
+    res = verify_output(
+        "Según el Fragmento 1, los hechizos defensivos que fallan no inician su enfriamiento."
+    )
+    assert res.action == "sanitized"
+    assert "fragment_label_stripped" in res.redacted_reasons
+    assert "Fragmento 1" not in res.final_text
+    assert res.final_text.startswith("Los hechizos defensivos que fallan")
+
+    res_inline = verify_output(
+        "Esta regla aplica en el Fragmento 2 y también (Fragmento 3)."
+    )
+    assert res_inline.action == "sanitized"
+    assert "Fragmento 2" not in res_inline.final_text
+    assert "Fragmento 3" not in res_inline.final_text
+    assert "fragment_label_stripped" in res_inline.redacted_reasons
+
+    res_mid = verify_output(
+        "El coste es 2 Maná. Según el Fragmento 4, no se acumula."
+    )
+    assert res_mid.action == "sanitized"
+    assert "Fragmento 4" not in res_mid.final_text
+    assert "No se acumula." in res_mid.final_text
+

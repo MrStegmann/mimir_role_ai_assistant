@@ -63,10 +63,17 @@ _SOURCE_SECTION_RE = re.compile(
 _SOURCE_INLINE_RE = re.compile(
     r"(?i)\b(?:fuentes\s+del\s+manual|fuentes|sources)\s*:\s*[^\n]+",
 )
-# Strip leaked internal evidence markers like "(Fragmento 2)" or "[Fragmento 1]"
+# Strip leaked internal evidence markers like "(Fragmento 2)", "[Fragmento 1]",
+# or prose prefixes like "Según el Fragmento 1, ..."
 _FRAGMENT_REF_RE = re.compile(
     r"\s*(?:\(\s*Fragmento\s+\d+\s*\)|\[\s*Fragmento\s+\d+\s*\])",
     re.IGNORECASE,
+)
+_FRAGMENT_PROSE_PREFIX_RE = re.compile(
+    r"(?im)(^|[.!?]\s+)(?:seg[uú]n|de\s+acuerdo\s+con|conforme\s+a|en)\s+(?:el\s+)?Fragmento\s+\d+\s*[,:]?\s*",
+)
+_FRAGMENT_PROSE_INLINE_RE = re.compile(
+    r"(?i)\s*\b(?:en\s+el|del|al|el)\s+Fragmento\s+\d+\b",
 )
 # Strip literal persona prefix like "Mímir: ..." or "**Mímir:** ..."
 _MIMIR_PREFIX_RE = re.compile(
@@ -177,8 +184,27 @@ def verify_output(
         cleaned = _SOURCE_INLINE_RE.sub("", cleaned)
         redacted_reasons.append("source_header_stripped")
 
+    fragment_stripped = False
+    if _FRAGMENT_PROSE_PREFIX_RE.search(cleaned):
+        def _strip_prefix_and_capitalize(match: re.Match[str]) -> str:
+            return match.group(1)
+
+        cleaned = _FRAGMENT_PROSE_PREFIX_RE.sub(_strip_prefix_and_capitalize, cleaned)
+        # Capitalize the first letter after any stripped sentence-initial prefix
+        cleaned = re.sub(
+            r"(^|[.!?]\s+)([a-záéíóúüñ])",
+            lambda m: f"{m.group(1)}{m.group(2).upper()}",
+            cleaned,
+        )
+        fragment_stripped = True
     if _FRAGMENT_REF_RE.search(cleaned):
         cleaned = _FRAGMENT_REF_RE.sub("", cleaned)
+        fragment_stripped = True
+    if _FRAGMENT_PROSE_INLINE_RE.search(cleaned):
+        cleaned = _FRAGMENT_PROSE_INLINE_RE.sub("", cleaned)
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        fragment_stripped = True
+    if fragment_stripped:
         redacted_reasons.append("fragment_label_stripped")
 
     if _EMAIL_RE.search(cleaned):

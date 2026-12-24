@@ -125,7 +125,7 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
         PROMPT_VERSION,
     )
 
-    assert PROMPT_VERSION == "rules_rag_v4"
+    assert PROMPT_VERSION == "rules_rag_v5"
     assert "contradice internamente" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "no cubre la entidad o regla" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "cálculo aritmético" in FIDELITY_SYSTEM_PROMPT.lower()
@@ -147,13 +147,10 @@ def test_prompts_define_version_and_hardened_guardrails() -> None:
     assert "parámetros que faltan" in GENERATION_SYSTEM_PROMPT.lower()
     assert "groserías" in GENERATION_SYSTEM_PROMPT.lower()
     assert "mímir:" in GENERATION_SYSTEM_PROMPT.lower()
+    assert "nunca uses esa frase en consultas generales" in GENERATION_SYSTEM_PROMPT.lower()
     assert "revisión de diseño" in GENERATION_SYSTEM_PROMPT.lower()
     assert "infracción vinculante" in GENERATION_SYSTEM_PROMPT.lower()
     assert "no propongas ejemplos hipotéticos" in GENERATION_SYSTEM_PROMPT.lower()
-    assert "fase 1 (grabado)" in GENERATION_SYSTEM_PROMPT.lower()
-    assert "fase 2 (imbución)" in GENERATION_SYSTEM_PROMPT.lower()
-    assert "muerte mental" in GENERATION_SYSTEM_PROMPT.lower()
-    assert "zen" in GENERATION_SYSTEM_PROMPT.lower()
     assert "1 frase breve" in FIDELITY_SYSTEM_PROMPT.lower()
     assert "des" in GENERATION_SYSTEM_PROMPT.lower()
     assert "sab" in GENERATION_SYSTEM_PROMPT.lower()
@@ -373,3 +370,67 @@ async def test_verify_fidelity_rejects_mismatched_ipb_arithmetic() -> None:
     )
     assert good.supported is True
     assert good.unsupported_claims == []
+
+
+def test_generation_user_prompt_omits_fragment_label_and_adds_conditional_reminders() -> None:
+    from dmai_agent.graph.rules_rag.prompts import build_generation_user_prompt
+
+    items = [
+        SearchResult(
+            chunk_id="chunk-v10",
+            text="Regla v1.0.",
+            score=0.9,
+            payload=ChunkPayload(
+                doc_id="guia_reglas",
+                tipo="regla",
+                categoria="combate",
+                nivel_rango="general",
+                fuente="reglas.md :: Jefes",
+                version="v1.0",
+            ),
+        ),
+        SearchResult(
+            chunk_id="chunk-v12",
+            text="Regla v1.2.",
+            score=0.85,
+            payload=ChunkPayload(
+                doc_id="guia_runas",
+                tipo="regla",
+                categoria="reglas_sistema",
+                nivel_rango="general",
+                fuente="runas.md :: Grabado",
+                version="v1.2",
+            ),
+        ),
+    ]
+
+    plain = build_generation_user_prompt("¿Qué es el Karma?", items)
+    assert "Fragmento " not in plain
+    assert "--- Registro (" in plain
+    assert "[DETALLES CLAVE A VERIFICAR]" not in plain
+
+    ver_cmp = build_generation_user_prompt(
+        "Compara una regla de v1.0 con su revisión v1.2/v2.0.", items
+    )
+    assert "Fragmento " not in ver_cmp
+    assert "v1.0, v1.2" in ver_cmp
+    assert "Esa regla no consta en el CSV." in ver_cmp
+
+    talents = build_generation_user_prompt("¿Cuántos talentos tiene el sistema?", items)
+    assert "7 atributos" in talents
+
+    runes = build_generation_user_prompt("¿Cómo funciona la CD en las runas al grabarlas?", items)
+    assert "Fase 1 (Grabado)" in runes
+    assert "Fase 2 (Imbución)" in runes
+
+    sanity = build_generation_user_prompt("¿Cómo funciona la Cordura y el Qi/Sha?", items)
+    assert "Muerte Mental" in sanity
+    assert "Zen" in sanity
+
+    forced_move = build_generation_user_prompt("¿Puedo usar una segunda acción de movimiento?", items)
+    assert "1d20 + Fuerza + Atletismo" in forced_move
+
+    defensive = build_generation_user_prompt(
+        "Uso un hechizo defensivo en la fase defensiva y fallo. ¿Entra en CD?", items
+    )
+    assert "usos defensivos por turno" in defensive

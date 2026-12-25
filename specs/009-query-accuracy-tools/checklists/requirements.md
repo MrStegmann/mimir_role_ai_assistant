@@ -33,6 +33,6 @@
 ## Notes
 
 - Validación actualizada (2026-12-25): 16/16 ítems aprobados sin marcadores `[NEEDS CLARIFICATION]`.
-- Se incorporó la auditoría del corpus CSV vigente en `docs/manual/` y `_manifest.csv_meta.yaml` (6 archivos: `spells.csv`, `skills.csv`, `magic_runes.csv`, `rasgos_positivos.csv`, `rasgos_negativos.csv`, `heroics-examples.csv`), definiendo User Story 5, Edge Cases, FR-007–FR-012 y SC-005–SC-008 para normalización de cabeceras/valores y prevención de falsos positivos.
+- Se incorporó la auditoría del corpus CSV vigente en `docs/manual/` y `_manifest.csv_meta.yaml` (6 archivos: `spells.csv`, `skills.csv`, `runes.csv`, `rasgos_positivos.csv`, `rasgos_negativos.csv`, `heroics-examples.csv`), definiendo User Story 5, Edge Cases, FR-007–FR-012 y SC-005–SC-008 para normalización de cabeceras/valores y prevención de falsos positivos.
 - Se verificó el cumplimiento de confidencialidad documental (sin rutas internas del servidor, credenciales, tokens ni URIs privadas).
 - Lista para `/speckit-clarify` o `/speckit-plan`.

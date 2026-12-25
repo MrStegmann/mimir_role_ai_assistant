@@ -204,6 +204,46 @@ class AgentClient:
             raise AgentEmptyResponseError()
         return data
 
+    async def report_error(
+        self,
+        *,
+        message: str,
+        detail: str | None = None,
+        session_key: str | None = None,
+        user_id: str | None = None,
+        error_code: str | None = None,
+        origin: str = "error_discord_bot",
+        timeout_seconds: float = 3.0,
+    ) -> bool:
+        """Fire-and-forget sanitized error reporter to POST /telemetry/events; never raises."""
+        payload: dict[str, Any] = {
+            "origin": origin,
+            "source": "discord",
+            "message": (message or "Error operativo en discord-bot")[:8000],
+        }
+        if detail:
+            payload["detail"] = detail[:16000]
+        if session_key:
+            payload["session_key"] = session_key[:200]
+        if user_id:
+            payload["user_id"] = str(user_id)[:128]
+        if error_code:
+            payload["error_code"] = str(error_code)[:100]
+
+        try:
+            resp = await self._http_client.post(
+                f"{self.base_url}/telemetry/events",
+                json=payload,
+                headers=self._auth_headers(),
+                timeout=timeout_seconds,
+            )
+            return 200 <= resp.status_code < 300
+        except Exception as exc:
+            logger.debug(
+                f"No se pudo reportar error de telemetría a api-agent (ignorado): {type(exc).__name__}"
+            )
+            return False
+
     async def create_campaign(
         self,
         *,

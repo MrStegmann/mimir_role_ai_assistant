@@ -1,16 +1,67 @@
 openapi: 3.1.0
 info:
   title: DMAI Backoffice Telemetry API
-  version: 0.2.0
+  version: 0.3.0
   description: >
-    Endpoints protegidos (/admin/telemetry/*) para consultar métricas agregadas,
-    listar/filtrar interacciones registradas en MongoDB, inspeccionar el detalle
-    completo de cada turno, exportar logs en CSV o JSON (filtrado, individual o
-    por selección manual) y generar reportes profesionales en Markdown (.md).
+    Endpoints protegidos de telemetría sobre la base de datos separada dmai_telemetry
+    (colecciones físicas telemetry_logs y telemetry_errors). Incluye consulta unificada
+    y filtrable (/admin/telemetry/*), ingesta centralizada desde discord-bot
+    (/telemetry/events) y desde Backoffice (/admin/telemetry/events), exportación en
+    CSV/JSON y generación de reportes profesionales en Markdown (.md).
 paths:
+  /telemetry/events:
+    post:
+      summary: Ingesta centralizada de logs/errores desde servicios internos (discord-bot)
+      operationId: ingestTelemetryEvent
+      tags: [telemetry-ingest]
+      security:
+        - ServiceBearerToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TelemetryEventIngestRequest'
+      responses:
+        '202':
+          description: Evento validado contra catálogo cerrado y encolado de forma no bloqueante
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryEventIngestResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/telemetry/events:
+    post:
+      summary: Ingesta centralizada de errores reportados por el Backoffice (error_backoffice)
+      operationId: ingestBackofficeTelemetryEvent
+      tags: [admin-telemetry]
+      security:
+        - AdminSessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TelemetryEventIngestRequest'
+      responses:
+        '202':
+          description: Evento validado y encolado de forma no bloqueante
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TelemetryEventIngestResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
   /admin/telemetry/summary:
     get:
-      summary: Resumen agregado de telemetría según filtros activos
+      summary: Resumen agregado de telemetría rescatando telemetry_logs y/o telemetry_errors
       operationId: getTelemetrySummary
       tags: [admin-telemetry]
       security:
@@ -18,6 +69,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/FromDate'
         - $ref: '#/components/parameters/ToDate'
+        - $ref: '#/components/parameters/RecordType'
+        - $ref: '#/components/parameters/Origin'
         - $ref: '#/components/parameters/Source'
         - $ref: '#/components/parameters/Decision'
         - $ref: '#/components/parameters/TimeoutRisk'
@@ -39,7 +92,7 @@ paths:
 
   /admin/telemetry:
     get:
-      summary: Listado paginado y filtrable de registros de telemetría
+      summary: Listado paginado y filtrable (lectura unificada de telemetry_logs y telemetry_errors)
       operationId: listTelemetry
       tags: [admin-telemetry]
       security:
@@ -47,6 +100,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/FromDate'
         - $ref: '#/components/parameters/ToDate'
+        - $ref: '#/components/parameters/RecordType'
+        - $ref: '#/components/parameters/Origin'
         - $ref: '#/components/parameters/Source'
         - $ref: '#/components/parameters/Decision'
         - $ref: '#/components/parameters/TimeoutRisk'
@@ -67,7 +122,7 @@ paths:
             default: 25
       responses:
         '200':
-          description: Página de registros de telemetría
+          description: Página unificada de registros de telemetría
           content:
             application/json:
               schema:
@@ -81,7 +136,7 @@ paths:
 
   /admin/telemetry/export:
     get:
-      summary: Exportar logs de telemetría según filtros activos (CSV o JSON)
+      summary: Exportar logs/errores según filtros activos (CSV o JSON)
       operationId: exportTelemetryFiltered
       tags: [admin-telemetry]
       security:
@@ -95,6 +150,8 @@ paths:
             enum: [csv, json]
         - $ref: '#/components/parameters/FromDate'
         - $ref: '#/components/parameters/ToDate'
+        - $ref: '#/components/parameters/RecordType'
+        - $ref: '#/components/parameters/Origin'
         - $ref: '#/components/parameters/Source'
         - $ref: '#/components/parameters/Decision'
         - $ref: '#/components/parameters/TimeoutRisk'
@@ -136,7 +193,7 @@ paths:
       responses:
         '200':
           description: >
-            Archivo generado exclusivamente para los registros seleccionados.
+            Archivo generado exclusivamente para los registros seleccionados (buscados en ambas colecciones).
             Incluye cabeceras X-Telemetry-Export-Count, X-Telemetry-Total-Matching,
             X-Telemetry-Limit y X-Telemetry-Truncated.
           content:
@@ -160,7 +217,7 @@ paths:
 
   /admin/telemetry/{interaction_id}:
     get:
-      summary: Detalle completo de una interacción de telemetría
+      summary: Detalle completo de un registro de log o error (búsqueda en ambas colecciones)
       operationId: getTelemetryDetail
       tags: [admin-telemetry]
       security:
@@ -173,7 +230,7 @@ paths:
             type: string
       responses:
         '200':
-          description: Registro completo de la interacción
+          description: Registro completo de telemetría (log o error)
           content:
             application/json:
               schema:
@@ -181,13 +238,13 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Interacción no encontrada o eliminada por retención
+          description: Registro no encontrado o eliminado por retención
         '503':
           $ref: '#/components/responses/StorageUnavailable'
 
   /admin/telemetry/{interaction_id}/export:
     get:
-      summary: Exportar logs (CSV/JSON) o reporte profesional Markdown (.md) de una única interacción
+      summary: Exportar logs (CSV/JSON) o reporte profesional Markdown (.md) de un único registro
       operationId: exportTelemetrySingle
       tags: [admin-telemetry]
       security:
@@ -207,7 +264,7 @@ paths:
       responses:
         '200':
           description: >
-            Archivo generado exclusivamente para la interacción indicada.
+            Archivo generado exclusivamente para el registro indicado.
             Incluye cabeceras X-Telemetry-Export-Count=1, X-Telemetry-Total-Matching=1,
             X-Telemetry-Limit y X-Telemetry-Truncated=false.
           content:
@@ -223,7 +280,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: Interacción no encontrada o eliminada por retención
+          description: Registro no encontrado o eliminado por retención
         '422':
           $ref: '#/components/responses/ValidationError'
         '503':
@@ -235,6 +292,10 @@ components:
       type: apiKey
       in: cookie
       name: dmai_admin_session
+    ServiceBearerToken:
+      type: http
+      scheme: bearer
+      description: Token de servicio interno (AGENT_SERVICE_TOKEN) usado por discord-bot
 
   parameters:
     FromDate:
@@ -251,9 +312,24 @@ components:
       schema:
         type: string
         format: date-time
+    RecordType:
+      name: record_type
+      in: query
+      description: Filtro por colección física (all combina ambas en lectura)
+      schema:
+        type: string
+        enum: [all, log, error]
+        default: all
+    Origin:
+      name: origin
+      in: query
+      description: Filtro por etiqueta exacta de origen (catálogo cerrado)
+      schema:
+        $ref: '#/components/schemas/TelemetryOrigin'
     Source:
       name: source
       in: query
+      description: Filtro por canal de interacción cuando aplica
       schema:
         type: string
         enum: [discord, backoffice]
@@ -276,20 +352,87 @@ components:
     SearchText:
       name: q
       in: query
-      description: Búsqueda insensible a mayúsculas en pregunta o respuesta
+      description: Búsqueda insensible a mayúsculas en pregunta/mensaje o respuesta/detalle
       schema:
         type: string
         maxLength: 200
 
   responses:
     Unauthorized:
-      description: Sesión administrativa ausente o inválida
+      description: Autenticación ausente o inválida
     ValidationError:
-      description: Parámetros inválidos (ej. from_date posterior a to_date o selección vacía)
+      description: Parámetros inválidos (ej. from_date > to_date, origin fuera de catálogo o incoherente con record_type)
     StorageUnavailable:
-      description: MongoDB no disponible temporalmente
+      description: MongoDB (dmai_telemetry) no disponible temporalmente
 
   schemas:
+    TelemetryRecordType:
+      type: string
+      enum: [log, error]
+
+    TelemetryOrigin:
+      type: string
+      enum:
+        - log_interaction
+        - log_agent_api
+        - error_agent_api
+        - error_discord_bot
+        - error_backoffice
+
+    TelemetryEventIngestRequest:
+      type: object
+      required: [origin, message]
+      properties:
+        origin:
+          $ref: '#/components/schemas/TelemetryOrigin'
+        source:
+          type: string
+          enum: [discord, backoffice]
+          nullable: true
+        session_key:
+          type: string
+          maxLength: 200
+          nullable: true
+        user_id:
+          type: string
+          maxLength: 128
+          nullable: true
+        message:
+          type: string
+          minLength: 1
+          maxLength: 8000
+        detail:
+          type: string
+          maxLength: 16000
+          nullable: true
+        error_code:
+          type: string
+          maxLength: 100
+          nullable: true
+        guardrail_layer:
+          type: string
+          enum: [input, tool_guard, output_verifier, runtime]
+          nullable: true
+        failure_type:
+          type: string
+          enum: [security, content, structural, validation, runtime]
+          nullable: true
+        latency_ms:
+          type: number
+          minimum: 0
+          nullable: true
+
+    TelemetryEventIngestResponse:
+      type: object
+      required: [accepted, record_type, origin]
+      properties:
+        accepted:
+          type: boolean
+        record_type:
+          $ref: '#/components/schemas/TelemetryRecordType'
+        origin:
+          $ref: '#/components/schemas/TelemetryOrigin'
+
     TelemetrySelectionExportRequest:
       type: object
       required: [format, interaction_ids]
@@ -302,7 +445,7 @@ components:
           minItems: 1
           items:
             type: string
-          description: Identificadores únicos de las interacciones seleccionadas manualmente
+          description: Identificadores únicos de registros seleccionados manualmente
 
     TelemetrySourceRef:
       type: object
@@ -322,7 +465,8 @@ components:
       required:
         - interaction_id
         - created_at
-        - source
+        - record_type
+        - origin
         - session_key
         - query
         - query_truncated
@@ -342,9 +486,14 @@ components:
         created_at:
           type: string
           format: date-time
+        record_type:
+          $ref: '#/components/schemas/TelemetryRecordType'
+        origin:
+          $ref: '#/components/schemas/TelemetryOrigin'
         source:
           type: string
           enum: [discord, backoffice]
+          nullable: true
         session_key:
           type: string
         user_id_hash:
@@ -424,7 +573,8 @@ components:
       required:
         - interaction_id
         - created_at
-        - source
+        - record_type
+        - origin
         - session_key
         - query_preview
         - intent
@@ -441,9 +591,14 @@ components:
         created_at:
           type: string
           format: date-time
+        record_type:
+          $ref: '#/components/schemas/TelemetryRecordType'
+        origin:
+          $ref: '#/components/schemas/TelemetryOrigin'
         source:
           type: string
           enum: [discord, backoffice]
+          nullable: true
         session_key:
           type: string
         user_id_hash:
@@ -498,14 +653,21 @@ components:
       type: object
       required:
         - total_interactions
+        - log_count
+        - error_count
         - error_fallback_count
         - error_fallback_rate
         - guardrail_triggered_count
         - timeout_risk_counts
         - decision_counts
+        - origin_counts
         - source_counts
       properties:
         total_interactions:
+          type: integer
+        log_count:
+          type: integer
+        error_count:
           type: integer
         avg_latency_ms:
           type: number
@@ -524,6 +686,10 @@ components:
           additionalProperties:
             type: integer
         decision_counts:
+          type: object
+          additionalProperties:
+            type: integer
+        origin_counts:
           type: object
           additionalProperties:
             type: integer

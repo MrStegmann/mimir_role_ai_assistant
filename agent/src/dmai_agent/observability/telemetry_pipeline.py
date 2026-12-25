@@ -12,9 +12,17 @@ from uuid import uuid4
 
 from loguru import logger
 
-from dmai_agent.api.schemas import TelemetryRecord, TelemetrySource, TelemetrySourceRef
+from dmai_agent.api.schemas import (
+    ORIGIN_TO_RECORD_TYPE,
+    TelemetryEventIngestRequest,
+    TelemetryOrigin,
+    TelemetryRecord,
+    TelemetryRecordType,
+    TelemetrySource,
+    TelemetrySourceRef,
+)
 from dmai_agent.observability.logging_setup import sanitize_log_text
-from dmai_agent.persistence.telemetry_store import TelemetryStore
+from dmai_agent.persistence.telemetry_store import ERROR_FALLBACK_DECISIONS, TelemetryStore
 
 _VALID_FAILURE_TYPES = frozenset({"security", "content", "structural", "validation", "runtime"})
 _VALID_GUARDRAIL_LAYERS = frozenset({"input", "tool_guard", "output_verifier", "runtime"})
@@ -171,16 +179,41 @@ class TelemetryPipeline:
             hashlib.sha256,
         ).hexdigest()
 
+    def classify_interaction(
+        self,
+        decision: str,
+        *,
+        record_type_override: TelemetryRecordType | None = None,
+        origin_override: TelemetryOrigin | None = None,
+    ) -> tuple[TelemetryRecordType, TelemetryOrigin]:
+        """Classify an interaction strictly into telemetry_logs or telemetry_errors using the closed catalog."""
+        if origin_override is not None:
+            if origin_override not in ORIGIN_TO_RECORD_TYPE:
+                raise ValueError(f"origin fuera del catálogo cerrado: {origin_override!r}")
+            expected_rt = ORIGIN_TO_RECORD_TYPE[origin_override]
+            if record_type_override is not None and record_type_override != expected_rt:
+                raise ValueError(
+                    f"record_type={record_type_override!r} incoherente con origin={origin_override!r}"
+                )
+            return expected_rt, origin_override
+
+        is_error = decision in ERROR_FALLBACK_DECISIONS or record_type_override == "error"
+        if is_error:
+            return "error", "error_agent_api"
+        return "log", "log_interaction"
+
     def build_record(
         self,
         *,
-        source: TelemetrySource,
+        source: TelemetrySource | None,
         session_key: str,
         query: str,
         state: dict[str, Any] | None = None,
         user_id: str | None = None,
         latency_ms: float | None = None,
         decision_override: str | None = None,
+        record_type_override: TelemetryRecordType | None = None,
+        origin_override: TelemetryOrigin | None = None,
         error_code: str | None = None,
         failure_type_override: str | None = None,
         guardrail_layer_override: str | None = None,
@@ -214,6 +247,11 @@ class TelemetryPipeline:
 
         decision = str(decision_override or st.get("decision") or "no_data_cutoff").strip() or "no_data_cutoff"
         intent = str(st.get("intent") or "rules_query").strip() or "rules_query"
+        record_type, origin = self.classify_interaction(
+            decision,
+            record_type_override=record_type_override,
+            origin_override=origin_override,
+        )
 
         timeout_risk_raw = str(st.get("timeout_risk") or "ok").strip()
         timeout_risk = timeout_risk_raw if timeout_risk_raw in _VALID_TIMEOUT_RISKS else "ok"
@@ -251,6 +289,8 @@ class TelemetryPipeline:
         return TelemetryRecord(
             interaction_id=interaction_id or str(uuid4()),
             created_at=record_ts,
+            record_type=record_type,
+            origin=origin,
             source=source,
             session_key=sanitized_session,
             user_id_hash=user_id_hash,
@@ -289,6 +329,104 @@ class TelemetryPipeline:
             error_code=safe_error_code,
         )
 
+    def build_event_record(
+        self,
+        event: TelemetryEventIngestRequest,
+        *,
+        interaction_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> TelemetryRecord:
+        """Build a sanitized TelemetryRecord from a centralized component log/error ingestion request."""
+        if event.origin not in ORIGIN_TO_RECORD_TYPE:
+            raise ValueError(f"origin fuera del catálogo cerrado: {event.origin!r}")
+        record_type = ORIGIN_TO_RECORD_TYPE[event.origin]
+        is_error = record_type == "error"
+
+        sanitized_session = sanitize_log_text(str(event.session_key or "system").strip()) or "system"
+        sanitized_query = sanitize_log_text(str(event.message or ""))
+        final_query, query_truncated = _truncate_text(sanitized_query, self.max_query_chars)
+
+        if event.detail is None:
+            final_response: str | None = None
+            response_truncated = False
+        else:
+            sanitized_detail = sanitize_log_text(str(event.detail))
+            final_response, response_truncated = _truncate_text(
+                sanitized_detail, self.max_response_chars
+            )
+
+        raw_user = _extract_raw_user_id(sanitized_session, event.user_id)
+        user_id_hash = self.pseudonymize_user_id(raw_user)
+
+        safe_error_code: str | None = None
+        if event.error_code is not None:
+            cleaned_code = sanitize_log_text(str(event.error_code).strip())
+            if cleaned_code:
+                safe_error_code = cleaned_code[:100]
+
+        failure_type = event.failure_type if event.failure_type in _VALID_FAILURE_TYPES else ("runtime" if is_error else None)
+        guardrail_layer = event.guardrail_layer if event.guardrail_layer in _VALID_GUARDRAIL_LAYERS else ("runtime" if is_error else None)
+
+        record_ts = created_at or datetime.now(timezone.utc)
+        if record_ts.tzinfo is None:
+            record_ts = record_ts.replace(tzinfo=timezone.utc)
+        else:
+            record_ts = record_ts.astimezone(timezone.utc)
+
+        return TelemetryRecord(
+            interaction_id=interaction_id or str(uuid4()),
+            created_at=record_ts,
+            record_type=record_type,
+            origin=event.origin,
+            source=event.source,
+            session_key=sanitized_session,
+            user_id_hash=user_id_hash,
+            query=final_query,
+            query_truncated=query_truncated,
+            response=final_response,
+            response_truncated=response_truncated,
+            intent="system_event",
+            decision="component_error" if is_error else "component_log",
+            llm_invoked=False,
+            persistence_available=True,
+            latency_ms=_safe_float(event.latency_ms, non_negative=True),
+            queue_wait_ms=None,
+            generation_ms=None,
+            timeout_risk="ok",
+            generation_timeout_budget_ms=None,
+            queue_timeout_budget_ms=None,
+            generation_timeout_ratio=None,
+            queue_timeout_ratio=None,
+            retrieved_count=0,
+            max_score=None,
+            sources=[],
+            executed_tools=[],
+            guardrail_triggered=False,
+            failure_type=failure_type,  # type: ignore[arg-type]
+            guardrail_layer=guardrail_layer,  # type: ignore[arg-type]
+            guardrail_reason=final_query[:300] if is_error and final_query else None,
+            error_code=safe_error_code,
+        )
+
+    def enqueue_event(self, event: TelemetryEventIngestRequest) -> asyncio.Task[None] | None:
+        """Schedule non-blocking persistence for a centralized component event; never raises."""
+        if not self.enabled:
+            return None
+        try:
+            record = self.build_event_record(event)
+            loop = asyncio.get_running_loop()
+        except Exception as exc:
+            logger.bind(
+                event="telemetry_event_enqueue_skipped",
+                error_type=type(exc).__name__,
+            ).warning("No se pudo encolar el evento de telemetría.")
+            return None
+
+        task = loop.create_task(self._persist_record(record))
+        self._pending_tasks.add(task)
+        task.add_done_callback(self._pending_tasks.discard)
+        return task
+
     def enqueue(self, **kwargs: Any) -> asyncio.Task[None] | None:
         """Schedule non-blocking telemetry persistence; never raises to callers."""
         if not self.enabled:
@@ -317,6 +455,8 @@ class TelemetryPipeline:
             logger.bind(
                 event="telemetry_recorded",
                 interaction_id=record.interaction_id,
+                record_type=record.record_type,
+                origin=record.origin,
                 source=record.source,
                 decision=record.decision,
                 timeout_risk=record.timeout_risk,
@@ -325,6 +465,8 @@ class TelemetryPipeline:
             logger.bind(
                 event="telemetry_write_timeout",
                 interaction_id=record.interaction_id,
+                record_type=record.record_type,
+                origin=record.origin,
                 source=record.source,
                 timeout_seconds=self.write_timeout_seconds,
             ).warning("Timeout al persistir telemetría en MongoDB; respuesta al usuario no afectada.")
@@ -332,6 +474,8 @@ class TelemetryPipeline:
             logger.bind(
                 event="telemetry_write_failed",
                 interaction_id=record.interaction_id,
+                record_type=record.record_type,
+                origin=record.origin,
                 source=record.source,
                 error_type=type(exc).__name__,
             ).warning("Error al persistir telemetría en MongoDB; respuesta al usuario no afectada.")

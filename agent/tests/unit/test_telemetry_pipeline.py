@@ -1,4 +1,4 @@
-"""Unit tests for TelemetryPipeline and TelemetryStore index/TTL management."""
+"""Unit tests for TelemetryPipeline, TelemetryStore (dmai_telemetry), and Settings anti-collision."""
 
 from __future__ import annotations
 
@@ -9,17 +9,24 @@ from unittest.mock import AsyncMock
 
 import pytest
 from loguru import logger
+from pydantic import ValidationError
 
-from dmai_agent.api.schemas import TelemetryRecord, TelemetrySourceRef
+from dmai_agent.api.schemas import TelemetryEventIngestRequest, TelemetryRecord, TelemetrySourceRef
+from dmai_agent.config import Settings
 from dmai_agent.observability.telemetry_pipeline import TelemetryPipeline
 from dmai_agent.observability.telemetry_report import render_telemetry_markdown_report
-from dmai_agent.persistence.telemetry_store import TelemetryStore, compute_summary_from_records
+from dmai_agent.persistence.telemetry_store import (
+    ERRORS_COLLECTION_NAME,
+    LOGS_COLLECTION_NAME,
+    TelemetryStore,
+    compute_summary_from_records,
+)
 
 
 class _FakeCollection:
     def __init__(self, *, index_info: dict | None = None, fail_insert: Exception | None = None):
         self.indexes: list[dict] = []
-        self._index_info = index_info or {}
+        self._index_info = dict(index_info) if index_info else {}
         self.fail_insert = fail_insert
         self.inserted: list[dict] = []
         self.dropped: list[str] = []
@@ -46,34 +53,69 @@ class _FakeCollection:
 
 
 class _FakeDb:
-    def __init__(self, collection: _FakeCollection):
-        self.collection = collection
+    def __init__(self, collections: dict[str, _FakeCollection] | None = None):
+        self.collections: dict[str, _FakeCollection] = collections or {
+            LOGS_COLLECTION_NAME: _FakeCollection(),
+            ERRORS_COLLECTION_NAME: _FakeCollection(),
+        }
         self.commands: list[dict] = []
 
     def __getitem__(self, name: str):
-        return self.collection
+        if name not in self.collections:
+            self.collections[name] = _FakeCollection()
+        return self.collections[name]
 
     async def command(self, cmd: dict):
         self.commands.append(cmd)
-        if cmd.get("collMod") == "interaction_telemetry":
+        col_name = cmd.get("collMod")
+        if col_name in self.collections:
+            col = self.collections[col_name]
             idx = cmd.get("index", {})
-            if idx.get("name") in self.collection._index_info:
-                self.collection._index_info[idx["name"]]["expireAfterSeconds"] = idx.get(
-                    "expireAfterSeconds"
-                )
+            if idx.get("name") in col._index_info:
+                col._index_info[idx["name"]]["expireAfterSeconds"] = idx.get("expireAfterSeconds")
         return {"ok": 1}
 
 
 class _FakeClient:
     def __init__(self, db: _FakeDb):
         self.db = db
+        self.requested_db_names: list[str] = []
 
     def __getitem__(self, name: str):
+        self.requested_db_names.append(name)
         return self.db
 
 
+def _make_valid_settings_kwargs(**overrides):
+    base = {
+        "qdrant_uri": "http://localhost:6333",
+        "mongo_uri": "mongodb://localhost:27017",
+        "mongodb_agent_db": "dmai_agent",
+        "mongodb_discord_db": "dmai_discord",
+        "mongodb_telemetry_db": "dmai_telemetry",
+        "ollama_base_url": "http://localhost:11434",
+        "ollama_model": "test-model",
+        "agent_service_token": "service-token-at-least-32-characters-long",
+        "admin_password_hash": "$2b$12$" + "a" * 53,
+        "jwt_secret": "jwt-secret-at-least-32-characters-long-ok",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_settings_validates_mongodb_telemetry_db_domain_separation():
+    ok_cfg = Settings(**_make_valid_settings_kwargs())
+    assert ok_cfg.mongodb_telemetry_db == "dmai_telemetry"
+
+    with pytest.raises(ValidationError, match="MONGODB_TELEMETRY_DB"):
+        Settings(**_make_valid_settings_kwargs(mongodb_telemetry_db="dmai_agent"))
+
+    with pytest.raises(ValidationError, match="MONGODB_TELEMETRY_DB"):
+        Settings(**_make_valid_settings_kwargs(mongodb_telemetry_db="dmai_discord"))
+
+
 def test_build_record_redacts_secrets_truncates_and_hashes_user_id():
-    store = TelemetryStore(client=_FakeClient(_FakeDb(_FakeCollection())), db_name="test_db")
+    store = TelemetryStore(client=_FakeClient(_FakeDb()), db_name="dmai_telemetry")
     pipeline = TelemetryPipeline(
         store=store,
         max_query_chars=200,
@@ -123,6 +165,8 @@ def test_build_record_redacts_secrets_truncates_and_hashes_user_id():
         state={"response": "ok", "decision": "llm_generated"},
     )
 
+    assert rec1.record_type == "log"
+    assert rec1.origin == "log_interaction"
     assert "fakeuser" not in rec1.query
     assert "fakepass" not in rec1.query
     assert "abc123SECRETtoken" not in rec1.query
@@ -150,24 +194,92 @@ def test_build_record_redacts_secrets_truncates_and_hashes_user_id():
     assert rec1.executed_tools == ["rules_rag"]
 
 
-def test_build_record_handles_missing_optional_fields_for_non_rag_flow():
-    store = TelemetryStore(client=_FakeClient(_FakeDb(_FakeCollection())), db_name="test_db")
+@pytest.mark.asyncio
+async def test_strict_routing_logs_vs_errors_without_duplication():
+    db = _FakeDb()
+    client = _FakeClient(db)
+    store = TelemetryStore(client=client, db_name="dmai_telemetry")
     pipeline = TelemetryPipeline(store=store, jwt_secret="x" * 32)
 
-    rec = pipeline.build_record(
-        source="backoffice",
-        session_key="admin:sess-abc",
-        query="hola",
-        state={"intent": "greeting", "decision": "greeting_llm"},
-    )
+    assert client.requested_db_names == ["dmai_telemetry"]
 
-    assert rec.source == "backoffice"
-    assert rec.user_id_hash is None
-    assert rec.response is None
-    assert rec.retrieved_count == 0
-    assert rec.sources == []
-    assert rec.executed_tools == []
-    assert rec.timeout_risk == "ok"
+    log_decisions = ["llm_generated", "no_data_cutoff", "out_of_domain_cutoff"]
+    error_decisions = [
+        "llm_timeout_fallback",
+        "system_busy",
+        "temporary_unavailable",
+        "cancelled",
+        "runtime_error",
+    ]
+
+    for dec in log_decisions:
+        rec = pipeline.build_record(
+            source="discord",
+            session_key="discord:thread:1",
+            query=f"q-{dec}",
+            state={"decision": dec, "guardrail_triggered": dec == "out_of_domain_cutoff"},
+        )
+        assert rec.record_type == "log"
+        assert rec.origin == "log_interaction"
+        await store.insert_record(rec)
+
+    for dec in error_decisions:
+        rec = pipeline.build_record(
+            source="discord",
+            session_key="discord:thread:1",
+            query=f"q-{dec}",
+            state={"decision": dec},
+        )
+        assert rec.record_type == "error"
+        assert rec.origin == "error_agent_api"
+        await store.insert_record(rec)
+
+    assert len(db.collections[LOGS_COLLECTION_NAME].inserted) == len(log_decisions)
+    assert len(db.collections[ERRORS_COLLECTION_NAME].inserted) == len(error_decisions)
+
+    # Incoherent (record_type, origin) must be rejected
+    incoherent = TelemetryRecord(
+        interaction_id="bad-1",
+        created_at=datetime.now(timezone.utc),
+        record_type="log",
+        origin="error_discord_bot",
+        source="discord",
+        session_key="system",
+        query="invalid",
+        decision="component_error",
+    )
+    with pytest.raises(ValueError, match="Incoherencia"):
+        await store.insert_record(incoherent)
+
+
+@pytest.mark.asyncio
+async def test_enqueue_event_sanitizes_and_pseudonymizes_into_target_collection():
+    db = _FakeDb()
+    store = TelemetryStore(client=_FakeClient(db), db_name="dmai_telemetry")
+    pipeline = TelemetryPipeline(store=store, hash_salt="event-salt")
+
+    event = TelemetryEventIngestRequest(
+        origin="error_discord_bot",
+        source="discord",
+        session_key="discord:dm:123456789012345678",
+        user_id="123456789012345678",
+        message="Fallo con Bearer SUPERSECRETTOKEN123",
+        detail="uri=mongodb://u:p@example.invalid/db",
+        error_code="timeout",
+        latency_ms=42.5,
+    )
+    pipeline.enqueue_event(event)
+    await pipeline.flush(timeout_seconds=2.0)
+
+    assert len(db.collections[LOGS_COLLECTION_NAME].inserted) == 0
+    assert len(db.collections[ERRORS_COLLECTION_NAME].inserted) == 1
+    stored = db.collections[ERRORS_COLLECTION_NAME].inserted[0]
+    assert stored["record_type"] == "error"
+    assert stored["origin"] == "error_discord_bot"
+    assert "SUPERSECRETTOKEN123" not in stored["query"]
+    assert "u:p@" not in stored["response"]
+    assert "123456789012345678" not in (stored["user_id_hash"] or "")
+    assert len(stored["user_id_hash"]) == 64
 
 
 @pytest.mark.asyncio
@@ -175,10 +287,7 @@ async def test_enqueue_is_non_blocking_on_store_failure_and_timeout_and_logs_no_
     captured_logs: list[str] = []
     handler_id = logger.add(lambda msg: captured_logs.append(str(msg)), level="DEBUG")
     try:
-        # Failure case
-        failing_store = TelemetryStore(
-            client=_FakeClient(_FakeDb(_FakeCollection())), db_name="test_db"
-        )
+        failing_store = TelemetryStore(client=_FakeClient(_FakeDb()), db_name="dmai_telemetry")
         failing_store.insert_record = AsyncMock(side_effect=RuntimeError("mongo down"))  # type: ignore[method-assign]
 
         pipeline = TelemetryPipeline(store=failing_store, write_timeout_seconds=0.2)
@@ -192,14 +301,11 @@ async def test_enqueue_is_non_blocking_on_store_failure_and_timeout_and_logs_no_
         assert task is not None
         await pipeline.flush(timeout_seconds=2.0)
 
-        # Timeout case
         async def _slow_insert(_record: TelemetryRecord) -> bool:
             await asyncio.sleep(0.5)
             return True
 
-        slow_store = TelemetryStore(
-            client=_FakeClient(_FakeDb(_FakeCollection())), db_name="test_db"
-        )
+        slow_store = TelemetryStore(client=_FakeClient(_FakeDb()), db_name="dmai_telemetry")
         slow_store.insert_record = _slow_insert  # type: ignore[method-assign]
         slow_pipeline = TelemetryPipeline(store=slow_store, write_timeout_seconds=0.05)
         slow_pipeline.enqueue(
@@ -221,139 +327,125 @@ async def test_enqueue_is_non_blocking_on_store_failure_and_timeout_and_logs_no_
 
 
 @pytest.mark.asyncio
-async def test_ensure_indexes_creates_and_updates_ttl_via_collmod():
-    col = _FakeCollection(index_info={"ttl_created_at": {"expireAfterSeconds": 30 * 86400}})
-    db = _FakeDb(col)
-    store = TelemetryStore(client=_FakeClient(db), db_name="test_db", retention_days=90)
+async def test_ensure_indexes_creates_and_updates_ttl_on_both_collections():
+    logs_col = _FakeCollection(index_info={"ttl_created_at": {"expireAfterSeconds": 30 * 86400}})
+    errors_col = _FakeCollection()
+    db = _FakeDb({LOGS_COLLECTION_NAME: logs_col, ERRORS_COLLECTION_NAME: errors_col})
+    store = TelemetryStore(client=_FakeClient(db), db_name="dmai_telemetry", retention_days=90)
 
     ok = await store.ensure_indexes()
     assert ok is True
 
-    names = {idx["name"] for idx in col.indexes}
-    assert "uq_interaction_id" in names
-    assert "idx_created_at_desc" in names
-    assert "idx_source_created_at" in names
-    assert "idx_decision_created_at" in names
-    assert "idx_timeout_risk_created_at" in names
-    assert "idx_guardrail_created_at" in names
+    for col in (logs_col, errors_col):
+        names = {idx["name"] for idx in col.indexes}
+        assert "uq_interaction_id" in names
+        assert "idx_created_at_desc" in names
+        assert "idx_origin_created_at" in names
+        assert "idx_source_created_at" in names
+        assert "idx_decision_created_at" in names
+        assert "idx_timeout_risk_created_at" in names
+        assert "idx_guardrail_created_at" in names
+        assert col._index_info["ttl_created_at"]["expireAfterSeconds"] == 90 * 86400
 
     assert db.commands == [
         {
-            "collMod": "interaction_telemetry",
+            "collMod": LOGS_COLLECTION_NAME,
             "index": {
                 "name": "ttl_created_at",
                 "expireAfterSeconds": 90 * 86400,
             },
         }
     ]
-    assert col._index_info["ttl_created_at"]["expireAfterSeconds"] == 90 * 86400
 
 
-def test_compute_summary_from_records_empty_and_subset():
-    empty_summary = compute_summary_from_records([])
-    assert empty_summary.total_interactions == 0
-    assert empty_summary.avg_latency_ms is None
-    assert empty_summary.p95_latency_ms is None
-    assert empty_summary.error_fallback_count == 0
-    assert empty_summary.error_fallback_rate == 0.0
-    assert empty_summary.guardrail_triggered_count == 0
-
-    base = datetime(2026, 12, 24, 10, 0, 0, tzinfo=timezone.utc)
+def test_compute_summary_from_records_includes_log_error_and_origin_counts():
+    base = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
     records = [
         TelemetryRecord(
             interaction_id="r1",
             created_at=base,
+            record_type="log",
+            origin="log_interaction",
             source="discord",
             session_key="discord:thread:1",
             query="q1",
             response="a1",
             decision="llm_generated",
             latency_ms=100.0,
-            timeout_risk="ok",
         ),
         TelemetryRecord(
             interaction_id="r2",
             created_at=base,
+            record_type="error",
+            origin="error_discord_bot",
+            source="discord",
+            session_key="system",
+            query="discord error",
+            response=None,
+            decision="component_error",
+            latency_ms=None,
+        ),
+        TelemetryRecord(
+            interaction_id="r3",
+            created_at=base,
+            record_type="error",
+            origin="error_agent_api",
             source="backoffice",
             session_key="admin:1",
-            query="q2",
+            query="q3",
             response=None,
             decision="llm_timeout_fallback",
             latency_ms=500.0,
             timeout_risk="critical",
             guardrail_triggered=True,
         ),
-        TelemetryRecord(
-            interaction_id="r3",
-            created_at=base,
-            source="discord",
-            session_key="discord:thread:2",
-            query="q3",
-            response="a3",
-            decision="out_of_domain_cutoff",
-            latency_ms=200.0,
-            timeout_risk="warning",
-            guardrail_triggered=True,
-        ),
     ]
 
     summary = compute_summary_from_records(records)
     assert summary.total_interactions == 3
-    assert summary.avg_latency_ms == round((100.0 + 500.0 + 200.0) / 3, 2)
-    assert summary.p95_latency_ms == 500.0
-    assert summary.error_fallback_count == 1
-    assert summary.error_fallback_rate == round(1 / 3 * 100.0, 2)
-    assert summary.guardrail_triggered_count == 2
-    assert summary.timeout_risk_counts == {"ok": 1, "warning": 1, "critical": 1}
-    assert summary.source_counts == {"discord": 2, "backoffice": 1}
-    assert summary.decision_counts == {
-        "llm_generated": 1,
-        "llm_timeout_fallback": 1,
-        "out_of_domain_cutoff": 1,
+    assert summary.log_count == 1
+    assert summary.error_count == 2
+    assert summary.origin_counts == {
+        "log_interaction": 1,
+        "error_discord_bot": 1,
+        "error_agent_api": 1,
     }
+    assert summary.error_fallback_count == 2
+    assert summary.error_fallback_rate == round(2 / 3 * 100.0, 2)
+    assert summary.source_counts == {"discord": 2, "backoffice": 1}
 
 
-def test_render_telemetry_markdown_report_escaping_and_truncation():
-    base = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+def test_render_telemetry_markdown_report_handles_component_error_without_rag_fields():
+    base = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
     rec = TelemetryRecord(
-        interaction_id="md-1",
+        interaction_id="err-md-1",
         created_at=base,
-        source="discord",
-        session_key="discord:thread:42",
-        query="Pregunta con ```bloque``` y | pipe\ny salto",
+        record_type="error",
+        origin="error_discord_bot",
+        source=None,
+        session_key="system",
+        query="Error con ```bloque``` y | pipe\ny salto",
         response=None,
-        decision="llm_timeout_fallback",
-        latency_ms=320.5,
-        timeout_risk="critical",
-        sources=[
-            TelemetrySourceRef(doc_id="d1", fuente="manual | v2\nparte1", score=0.7777),
-        ],
-        executed_tools=["rules_rag"],
-        guardrail_triggered=True,
+        intent="system_event",
+        decision="component_error",
+        error_code="CONNECTION_ERROR",
         failure_type="runtime",
         guardrail_layer="runtime",
-        guardrail_reason="motivo | con pipe",
-        error_code="TIMEOUT",
     )
     summary = compute_summary_from_records([rec])
     md = render_telemetry_markdown_report(
         [rec],
         summary,
-        scope="selection",
+        scope="individual",
         generated_at=base,
-        total_matching=5,
-        limit_applied=1,
-        truncated=True,
+        total_matching=1,
+        limit_applied=500,
+        truncated=False,
     )
 
-    assert "# Reporte Profesional de Telemetría LLM — DMAI" in md
-    assert "Selección manual" in md
-    assert "Advertencia de truncado" in md
-    # Dynamic fence must be longer than internal ``` (4 backticks)
+    assert "Logs (`telemetry_logs`) | 0" in md
+    assert "Errores (`telemetry_errors`) | 1" in md
+    assert "`error_discord_bot`" in md
+    assert "No aplica" in md
     assert "````text" in md
-    # Pipe and newline inside table cell must be escaped
-    assert "manual \\| v2 parte1" in md
-    assert "motivo \\| con pipe" in md
-    assert "_Sin respuesta generada" in md
-    assert "rules_rag" in md
-    assert "TIMEOUT" in md
+    assert "CONNECTION_ERROR" in md

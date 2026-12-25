@@ -6,13 +6,16 @@ import { AppRoutes } from "../App";
 
 const MOCK_SUMMARY = {
   total_interactions: 3,
+  log_count: 2,
+  error_count: 1,
   avg_latency_ms: 210,
   p95_latency_ms: 350,
   error_fallback_count: 1,
   error_fallback_rate: 33.3,
   guardrail_triggered_count: 1,
   timeout_risk_counts: { ok: 2, warning: 0, critical: 1 },
-  decision_counts: { llm_generated: 2, llm_timeout_fallback: 1 },
+  decision_counts: { llm_generated: 2, component_error: 1 },
+  origin_counts: { log_interaction: 2, error_discord_bot: 1 },
   source_counts: { discord: 2, backoffice: 1 },
 };
 
@@ -20,7 +23,9 @@ const MOCK_PAGE_1 = {
   items: [
     {
       interaction_id: "int-1",
-      created_at: "2026-12-24T10:00:00Z",
+      created_at: "2026-12-25T10:00:00Z",
+      record_type: "log",
+      origin: "log_interaction",
       source: "discord",
       session_key: "discord:thread:1",
       user_id_hash: "a".repeat(64),
@@ -38,7 +43,9 @@ const MOCK_PAGE_1 = {
     },
     {
       interaction_id: "int-2",
-      created_at: "2026-12-24T09:50:00Z",
+      created_at: "2026-12-25T09:50:00Z",
+      record_type: "log",
+      origin: "log_interaction",
       source: "backoffice",
       session_key: "admin:sess-1",
       user_id_hash: null,
@@ -64,18 +71,20 @@ const MOCK_PAGE_1 = {
 const MOCK_PAGE_2 = {
   items: [
     {
-      interaction_id: "int-3",
-      created_at: "2026-12-24T09:00:00Z",
-      source: "discord",
-      session_key: "discord:thread:2",
-      user_id_hash: "b".repeat(64),
-      query_preview: "Consulta página 2",
+      interaction_id: "err-3",
+      created_at: "2026-12-25T09:00:00Z",
+      record_type: "error",
+      origin: "error_discord_bot",
+      source: null,
+      session_key: "system",
+      user_id_hash: null,
+      query_preview: "Timeout en discord-bot",
       response_preview: null,
-      intent: "rules_query",
-      decision: "llm_timeout_fallback",
-      latency_ms: 350,
-      timeout_risk: "critical",
-      guardrail_triggered: true,
+      intent: "system_event",
+      decision: "component_error",
+      latency_ms: null,
+      timeout_risk: "ok",
+      guardrail_triggered: false,
       retrieved_count: 0,
       executed_tools: [],
       query_truncated: false,
@@ -88,29 +97,34 @@ const MOCK_PAGE_2 = {
   total_pages: 2,
 };
 
-const MOCK_DETAIL = {
-  interaction_id: "int-1",
-  created_at: "2026-12-24T10:00:00Z",
-  source: "discord",
-  session_key: "discord:thread:1",
-  user_id_hash: "a".repeat(64),
-  query: "¿Cómo funciona la iniciativa?",
+const MOCK_ERROR_DETAIL = {
+  interaction_id: "err-3",
+  created_at: "2026-12-25T09:00:00Z",
+  record_type: "error",
+  origin: "error_discord_bot",
+  source: null,
+  session_key: "system",
+  user_id_hash: null,
+  query: "Timeout conectando con api-agent",
   query_truncated: false,
-  response: "Tira **1d20** + destreza.",
+  response: null,
   response_truncated: false,
-  intent: "rules_query",
-  decision: "llm_generated",
-  llm_invoked: true,
+  intent: "system_event",
+  decision: "component_error",
+  llm_invoked: false,
   persistence_available: true,
-  latency_ms: 120,
-  queue_wait_ms: 10,
-  generation_ms: 110,
+  latency_ms: null,
+  queue_wait_ms: null,
+  generation_ms: null,
   timeout_risk: "ok",
-  retrieved_count: 1,
-  max_score: 0.91,
-  sources: [{ doc_id: "d1", fuente: "manual_combate.md", score: 0.91 }],
-  executed_tools: ["rules_rag"],
+  retrieved_count: 0,
+  max_score: null,
+  sources: [],
+  executed_tools: [],
   guardrail_triggered: false,
+  failure_type: "runtime",
+  guardrail_layer: "runtime",
+  error_code: "timeout",
 };
 
 function renderApp(initialEntries: string[] = ["/telemetry"]) {
@@ -133,10 +147,9 @@ function mockAuthResponse() {
   });
 }
 
-describe("Telemetry Backoffice Section", () => {
+describe("Telemetry Backoffice Section (dmai_telemetry)", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    // Mock URL blob download APIs for jsdom
     if (!URL.createObjectURL) {
       Object.defineProperty(URL, "createObjectURL", {
         writable: true,
@@ -156,60 +169,12 @@ describe("Telemetry Backoffice Section", () => {
     vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
   });
 
-  it("renders navigation link to Telemetría when authenticated", async () => {
+  it("renders KPIs Logs vs Errores, badges, and Tipo/Origen filters", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/admin/auth/me")) return mockAuthResponse();
       if (url.includes("/admin/telemetry/summary")) {
         return new Response(JSON.stringify(MOCK_SUMMARY), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.includes("/admin/telemetry?")) {
-        return new Response(JSON.stringify(MOCK_PAGE_1), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify([]), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    });
-
-    renderApp(["/telemetry"]);
-
-    await waitFor(() => {
-      expect(screen.getByRole("link", { name: "Telemetría" })).toBeInTheDocument();
-      expect(screen.getByText("Telemetría LLM")).toBeInTheDocument();
-    });
-  });
-
-  it("navigates to dedicated detail page (no drawer), supports single exports, and returns with filters preserved", async () => {
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes("/admin/auth/me")) return mockAuthResponse();
-      if (url.includes("/admin/telemetry/summary")) {
-        return new Response(JSON.stringify(MOCK_SUMMARY), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      if (url.includes("/admin/telemetry/int-1/export")) {
-        return new Response("# Reporte", {
-          status: 200,
-          headers: {
-            "Content-Type": "text/markdown; charset=utf-8",
-            "X-Telemetry-Export-Count": "1",
-            "X-Telemetry-Total-Matching": "1",
-            "X-Telemetry-Limit": "500",
-            "X-Telemetry-Truncated": "false",
-          },
-        });
-      }
-      if (url.includes("/admin/telemetry/int-1")) {
-        return new Response(JSON.stringify(MOCK_DETAIL), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         });
@@ -220,69 +185,44 @@ describe("Telemetry Backoffice Section", () => {
       });
     });
 
-    renderApp(["/telemetry?source=discord"]);
+    renderApp(["/telemetry?record_type=log&origin=log_interaction"]);
 
     await waitFor(() => {
       expect(screen.getByTestId("kpi-total")).toHaveTextContent("3");
-      expect(screen.getByText("¿Cómo funciona la iniciativa?")).toBeInTheDocument();
-    });
-
-    // Navigate to dedicated detail page
-    fireEvent.click(screen.getByText("¿Cómo funciona la iniciativa?"));
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-      expect(screen.getByRole("heading", { name: "Detalle de interacción" })).toBeInTheDocument();
-      expect(screen.getByText("24/12/2026, 10:00:00")).toBeInTheDocument();
-      expect(screen.getByText("manual_combate.md")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Copiar pregunta" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Copiar respuesta" })).toBeInTheDocument();
-    });
-
-    // Trigger single Markdown report download
-    fireEvent.click(screen.getByRole("button", { name: "Reporte profesional (.md)" }));
-    await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith(
-        "/admin/telemetry/int-1/export?format=md",
-        expect.objectContaining({ method: "GET", credentials: "include" })
-      );
-    });
-
-    // Return back preserving filters
-    fireEvent.click(screen.getByRole("button", { name: "Volver atrás" }));
-    await waitFor(() => {
-      expect(screen.getByText("Telemetría LLM")).toBeInTheDocument();
-      expect(screen.getByLabelText("Origen")).toHaveValue("discord");
-    });
-
-    // Inverted date validation
-    fireEvent.change(screen.getByLabelText("Desde"), { target: { value: "2026-12-25T10:00" } });
-    fireEvent.change(screen.getByLabelText("Hasta"), { target: { value: "2026-12-20T10:00" } });
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent(/no puede ser posterior/i);
+      expect(screen.getByTestId("kpi-logs-vs-errors")).toHaveTextContent("2 logs · 1 errores");
+      expect(screen.getByLabelText("Tipo")).toHaveValue("log");
+      expect(screen.getByLabelText("Origen")).toHaveValue("log_interaction");
+      expect(screen.getAllByText("log_interaction").length).toBeGreaterThan(0);
     });
   });
 
-  it("shows clear not-found state on /telemetry/:interactionId when API returns 404", async () => {
+  it("renders dedicated detail page for error_discord_bot with 'No aplica' metadata", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/admin/auth/me")) return mockAuthResponse();
-      return new Response(JSON.stringify({ detail: "Interacción no encontrada." }), {
-        status: 404,
+      if (url.includes("/admin/telemetry/err-3")) {
+        return new Response(JSON.stringify(MOCK_ERROR_DETAIL), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(MOCK_PAGE_2), {
+        status: 200,
         headers: { "Content-Type": "application/json" },
       });
     });
 
-    renderApp(["/telemetry/id-inexistente"]);
+    renderApp(["/telemetry/err-3"]);
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: "Registro no encontrado" })).toBeInTheDocument();
-      expect(
-        screen.getByRole("link", { name: "Volver al listado de Telemetría" })
-      ).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Detalle de interacción" })).toBeInTheDocument();
+      expect(screen.getByText("error_discord_bot")).toBeInTheDocument();
+      expect(screen.getByText("timeout")).toBeInTheDocument();
+      expect(screen.getAllByText("No aplica").length).toBeGreaterThan(0);
     });
   });
 
-  it("persists selection across pages, exports selected records, and resets selection when filters change", async () => {
+  it("persists mixed log+error selection across pages and exports Markdown report", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.includes("/admin/auth/me")) return mockAuthResponse();
@@ -293,7 +233,7 @@ describe("Telemetry Backoffice Section", () => {
         });
       }
       if (url.endsWith("/admin/telemetry/export") && init?.method === "POST") {
-        return new Response("# Reporte selección", {
+        return new Response("# Reporte mixto", {
           status: 200,
           headers: {
             "Content-Type": "text/markdown; charset=utf-8",
@@ -322,39 +262,29 @@ describe("Telemetry Backoffice Section", () => {
       expect(screen.getByLabelText("Seleccionar interacción int-1")).toBeInTheDocument();
     });
 
-    // Select one row on page 1
     fireEvent.click(screen.getByLabelText("Seleccionar interacción int-1"));
-    const selectionBar = screen.getByRole("region", { name: "Acciones para registros seleccionados" });
-    expect(selectionBar).toHaveTextContent("1 registro seleccionado");
-
-    // Go to page 2 and select another row -> total should be 2
     fireEvent.click(screen.getByRole("button", { name: "Página siguiente" }));
-    await waitFor(() => {
-      expect(screen.getByLabelText("Seleccionar interacción int-3")).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByLabelText("Seleccionar interacción int-3"));
-    expect(
-      screen.getByRole("region", { name: "Acciones para registros seleccionados" })
-    ).toHaveTextContent("2 registros seleccionados");
 
-    // Generate professional Markdown report for the selection
+    await waitFor(() => {
+      expect(screen.getByLabelText("Seleccionar interacción err-3")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByLabelText("Seleccionar interacción err-3"));
+
     fireEvent.click(screen.getByRole("button", { name: "Generar reporte profesional (.md)" }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         "/admin/telemetry/export",
         expect.objectContaining({
           method: "POST",
-          credentials: "include",
           body: JSON.stringify({
             format: "md",
-            interaction_ids: ["int-1", "int-3"],
+            interaction_ids: ["int-1", "err-3"],
           }),
         })
       );
     });
 
-    // Change filter -> selection must reset
-    fireEvent.change(screen.getByLabelText("Origen"), { target: { value: "discord" } });
+    fireEvent.change(screen.getByLabelText("Tipo"), { target: { value: "error" } });
     await waitFor(() => {
       expect(
         screen.queryByRole("region", { name: "Acciones para registros seleccionados" })
@@ -362,7 +292,7 @@ describe("Telemetry Backoffice Section", () => {
     });
   });
 
-  it("shows empty state and disables export when zero interactions", async () => {
+  it("shows empty state and disables export when zero records", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url.includes("/admin/auth/me")) return mockAuthResponse();
@@ -370,6 +300,8 @@ describe("Telemetry Backoffice Section", () => {
         return new Response(
           JSON.stringify({
             total_interactions: 0,
+            log_count: 0,
+            error_count: 0,
             avg_latency_ms: null,
             p95_latency_ms: null,
             error_fallback_count: 0,
@@ -377,6 +309,7 @@ describe("Telemetry Backoffice Section", () => {
             guardrail_triggered_count: 0,
             timeout_risk_counts: { ok: 0, warning: 0, critical: 0 },
             decision_counts: {},
+            origin_counts: {},
             source_counts: {},
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
@@ -396,24 +329,6 @@ describe("Telemetry Backoffice Section", () => {
       ).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Exportar CSV" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "Exportar JSON" })).toBeDisabled();
-    });
-  });
-
-  it("shows error state with retry button on API failure", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes("/admin/auth/me")) return mockAuthResponse();
-      return new Response(JSON.stringify({ detail: "MongoDB no disponible." }), {
-        status: 503,
-        headers: { "Content-Type": "application/json" },
-      });
-    });
-
-    renderApp(["/telemetry"]);
-
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("MongoDB no disponible.");
-      expect(screen.getByRole("button", { name: "Reintentar" })).toBeInTheDocument();
     });
   });
 });

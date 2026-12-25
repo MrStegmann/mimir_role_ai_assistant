@@ -17,9 +17,12 @@ import {
   exportTelemetrySingle,
   fetchTelemetryList,
   fetchTelemetrySummary,
+  TELEMETRY_ORIGINS,
   type TelemetryExportFormat,
   type TelemetryExportMeta,
   type TelemetryFilterParams,
+  type TelemetryOrigin,
+  type TelemetryRecordType,
   type TelemetrySource,
   type TelemetryTimeoutRisk,
 } from "../api/telemetry";
@@ -29,6 +32,14 @@ import { TelemetrySummaryCards } from "../components/TelemetrySummaryCards";
 const PAGE_SIZE = 25;
 
 function parseFiltersFromSearchParams(params: URLSearchParams): TelemetryFilterParams {
+  const recordTypeRaw = params.get("record_type");
+  const record_type: "all" | TelemetryRecordType =
+    recordTypeRaw === "log" || recordTypeRaw === "error" ? recordTypeRaw : "all";
+  const originRaw = params.get("origin");
+  const origin: TelemetryOrigin | "" =
+    originRaw && TELEMETRY_ORIGINS.includes(originRaw as TelemetryOrigin)
+      ? (originRaw as TelemetryOrigin)
+      : "";
   const source = params.get("source");
   const timeoutRisk = params.get("timeout_risk");
   const guardrailRaw = params.get("guardrail_triggered");
@@ -39,6 +50,8 @@ function parseFiltersFromSearchParams(params: URLSearchParams): TelemetryFilterP
   return {
     from_date: params.get("from_date") || undefined,
     to_date: params.get("to_date") || undefined,
+    record_type,
+    origin,
     source: source === "discord" || source === "backoffice" ? (source as TelemetrySource) : "",
     decision: params.get("decision") || "",
     timeout_risk:
@@ -59,6 +72,10 @@ function writeStateToSearchParams(filters: TelemetryFilterParams, page: number):
   const params = new URLSearchParams();
   if (filters.from_date) params.set("from_date", filters.from_date);
   if (filters.to_date) params.set("to_date", filters.to_date);
+  if (filters.record_type && filters.record_type !== "all") {
+    params.set("record_type", filters.record_type);
+  }
+  if (filters.origin) params.set("origin", filters.origin);
   if (filters.source) params.set("source", filters.source);
   if (filters.decision) params.set("decision", filters.decision);
   if (filters.timeout_risk) params.set("timeout_risk", filters.timeout_risk);
@@ -394,7 +411,8 @@ export function TelemetryPage() {
                   />
                 </th>
                 <th className="px-3 py-2.5">Fecha</th>
-                <th className="px-3 py-2.5">Origen</th>
+                <th className="px-3 py-2.5">Tipo / Origen</th>
+                <th className="px-3 py-2.5">Canal</th>
                 <th className="px-3 py-2.5">Pregunta</th>
                 <th className="px-3 py-2.5">Respuesta</th>
                 <th className="px-3 py-2.5">Decisión</th>
@@ -407,13 +425,13 @@ export function TelemetryPage() {
             <tbody className="divide-y divide-slate-800/80">
               {listQuery.isLoading && items.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan={11} className="px-4 py-10 text-center text-slate-400">
                     Cargando interacciones...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="px-4 py-10 text-center text-slate-400">
+                  <td colSpan={11} className="px-4 py-10 text-center text-slate-400">
                     No hay registros de telemetría para los filtros actuales.
                   </td>
                 </tr>
@@ -444,15 +462,35 @@ export function TelemetryPage() {
                         {formatDate(item.created_at)}
                       </td>
                       <td className="px-3 py-2.5">
-                        <span
-                          className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-                            item.source === "discord"
-                              ? "border-indigo-500/30 bg-indigo-500/15 text-indigo-300"
-                              : "border-sky-500/30 bg-sky-500/15 text-sky-300"
-                          }`}
-                        >
-                          {item.source}
-                        </span>
+                        <div className="flex flex-col items-start gap-1">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                              item.record_type === "error"
+                                ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                                : "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                            }`}
+                          >
+                            {item.record_type}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-300">
+                            {item.origin}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        {item.source ? (
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                              item.source === "discord"
+                                ? "border-indigo-500/30 bg-indigo-500/15 text-indigo-300"
+                                : "border-sky-500/30 bg-sky-500/15 text-sky-300"
+                            }`}
+                          >
+                            {item.source}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] italic text-slate-500">No aplica</span>
+                        )}
                       </td>
                       <td className="max-w-[220px] truncate px-3 py-2.5 text-slate-100">
                         {item.query_preview}

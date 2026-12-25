@@ -586,9 +586,27 @@ class DMAIDiscordBot(commands.Bot):
                     f"Error de cliente api-agent manejado "
                     f"(session_key={session_key}, reason={exc.reason}, status_code={exc.status_code}, detail={exc})"
                 )
+                if self.agent_client is not None and hasattr(self.agent_client, "report_error"):
+                    await self.agent_client.report_error(
+                        message=f"Error de cliente api-agent: {exc.reason}",
+                        detail=f"status_code={exc.status_code}, error_type={type(exc).__name__}",
+                        session_key=session_key,
+                        user_id=str(user_id) if user_id is not None else None,
+                        error_code=exc.reason,
+                        origin="error_discord_bot",
+                    )
                 await channel.send(exc.user_message)
                 return
             except Exception as exc:
+                if self.agent_client is not None and hasattr(self.agent_client, "report_error"):
+                    await self.agent_client.report_error(
+                        message=f"Error inesperado en discord-bot: {type(exc).__name__}",
+                        detail=str(exc)[:1000],
+                        session_key=session_key,
+                        user_id=str(user_id) if user_id is not None else None,
+                        error_code=type(exc).__name__,
+                        origin="error_discord_bot",
+                    )
                 if hasattr(exc, "user_message"):
                     await channel.send(getattr(exc, "user_message"))
                     return

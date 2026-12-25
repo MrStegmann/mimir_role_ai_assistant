@@ -84,7 +84,12 @@ class Settings(BaseSettings):
     mongodb_discord_db: str | None = Field(
         default=None,
         validation_alias=AliasChoices("MONGODB_DISCORD_DB", "mongodb_discord_db"),
-        description="Opcional; leído solo para validar anti-colisión con MONGODB_AGENT_DB.",
+        description="Opcional; leído solo para validar anti-colisión con MONGODB_AGENT_DB y MONGODB_TELEMETRY_DB.",
+    )
+    mongodb_telemetry_db: str = Field(
+        default="dmai_telemetry",
+        validation_alias=AliasChoices("MONGODB_TELEMETRY_DB", "mongodb_telemetry_db"),
+        description="Base de datos lógica separada exclusiva para telemetría en el cluster MongoDB.",
     )
     session_history_window: int = Field(
         default=10,
@@ -302,7 +307,7 @@ class Settings(BaseSettings):
         default=90,
         ge=1,
         validation_alias=AliasChoices("TELEMETRY_RETENTION_DAYS", "telemetry_retention_days"),
-        description="Días de retención automática del índice TTL en interaction_telemetry.",
+        description="Días de retención automática del índice TTL en telemetry_logs y telemetry_errors.",
     )
     telemetry_max_query_chars: int = Field(
         default=8000,
@@ -340,7 +345,7 @@ class Settings(BaseSettings):
         description="Salt opcional para HMAC-SHA256 de user_id_hash (si se omite, deriva de JWT_SECRET).",
     )
 
-    @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_agent_db", "ollama_model", mode="before")
+    @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_agent_db", "mongodb_telemetry_db", "ollama_model", mode="before")
     @classmethod
     def _validate_non_empty_str(cls, value: Any) -> str:
         if not isinstance(value, str) or not value.strip():
@@ -548,13 +553,22 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_mongodb_domain_separation(self) -> Settings:
-        if (
-            self.mongodb_discord_db is not None
-            and self.mongodb_agent_db.strip().lower() == self.mongodb_discord_db.strip().lower()
-        ):
+        agent_db = self.mongodb_agent_db.strip().lower()
+        telemetry_db = self.mongodb_telemetry_db.strip().lower()
+        if agent_db == telemetry_db:
             raise ValueError(
-                "MONGODB_AGENT_DB y MONGODB_DISCORD_DB deben apuntar a bases de datos distintas."
+                "MONGODB_TELEMETRY_DB debe apuntar a una base de datos distinta de MONGODB_AGENT_DB."
             )
+        if self.mongodb_discord_db is not None:
+            discord_db = self.mongodb_discord_db.strip().lower()
+            if agent_db == discord_db:
+                raise ValueError(
+                    "MONGODB_AGENT_DB y MONGODB_DISCORD_DB deben apuntar a bases de datos distintas."
+                )
+            if telemetry_db == discord_db:
+                raise ValueError(
+                    "MONGODB_TELEMETRY_DB debe apuntar a una base de datos distinta de MONGODB_DISCORD_DB."
+                )
         return self
 
 

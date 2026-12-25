@@ -1,73 +1,75 @@
 # Research: Sección de Telemetría en Backoffice y Pipeline de Registro de Interacciones LLM
 
-**Feature**: `011-telemetry-backoffice-reports` | **Date**: 2026-12-24
+**Feature**: `011-telemetry-backoffice-reports` | **Date**: 2026-12-25
 
 ## Decisions
 
-### 1. Colección MongoDB dedicada y política de retención TTL
-- **Decision**: Mantener la colección `interaction_telemetry` en la base de datos MongoDB (`MONGODB_DB`) conectada por URI (`MONGO_URI` vía `motor`), administrada por `TelemetryStore` en `agent/src/dmai_agent/persistence/telemetry_store.py`. Índice TTL sobre `created_at` con `expireAfterSeconds = retention_days * 86400` (por defecto `90` días vía `TELEMETRY_RETENTION_DAYS`), más índices compuestos (`(created_at desc)`, `(source, created_at desc)`, `(decision, created_at desc)`, `(timeout_risk, created_at desc)`, `(guardrail_triggered, created_at desc)`).
-- **Rationale**: Reutiliza el único cliente `AsyncIOMotorClient` y `WriteSerializer` de `AgentRuntime`, cumple el Principio IV de la Constitución (persistencia unificada en MongoDB por URI, sin TinyDB ni JSON locales) y delega el borrado automático al TTL nativo de MongoDB.
+### 1. Base de datos lógica separada `dmai_telemetry` (reutilizando `AsyncIOMotorClient`)
+- **Decision**: Configurar `MONGODB_TELEMETRY_DB` (default `dmai_telemetry`) en `agent/src/dmai_agent/config.py`, siguiendo la convención canónica `dmai_xxxx` junto a `dmai_agent` y `dmai_discord`. Extender `_validate_mongodb_domain_separation` para garantizar que las tres variables apunten a bases de datos distintas cuando estén presentes. `TelemetryStore` reutiliza el mismo `AsyncIOMotorClient` y `WriteSerializer` de `AgentRuntime`, pero selecciona `client[settings.mongodb_telemetry_db]`.
+- **Rationale**: Aísla el dominio de observabilidad/auditoría de los datos de negocio (`dmai_agent`, `dmai_discord`) sin añadir pools de conexión ni infraestructura nueva. Cumple FR-016 y SC-008.
 - **Alternatives considered**:
-  - Cron/tarea en background de Python para borrar registros antiguos: más frágil ante reinicios.
-  - Guardar telemetría dentro de `messages` del Backoffice: mezclaría chats de prueba con tráfico real de Discord.
+  - Mantener `interaction_telemetry` en `dmai_agent`: descartado explícitamente en las clarificaciones de la sesión 2026-12-25.
+  - Usar un segundo `MONGO_TELEMETRY_URI` obligatorio: innecesario porque `dmai_telemetry` vive en el mismo cluster `dmai-db` (se mantiene el mismo `MONGO_URI`).
 
-### 2. Pipeline de captura asíncrona, no bloqueante y desacoplada
-- **Decision**: `TelemetryPipeline` en `agent/src/dmai_agent/observability/telemetry_pipeline.py` sanitiza `query`/`response` con `sanitize_log_text`, trunca según `TELEMETRY_MAX_QUERY_CHARS` (`8000`) / `TELEMETRY_MAX_RESPONSE_CHARS` (`16000`), seudonimiza `user_id` con `HMAC-SHA256` estable (`TELEMETRY_HASH_SALT` o clave derivada de `JWT_SECRET`), y encola la escritura en MongoDB en una tarea `asyncio` con timeout de `3.0s` (`TELEMETRY_WRITE_TIMEOUT_SECONDS`).
-- **Rationale**: Garantiza SC-002 (0% de impacto en la tasa de entrega de respuestas ante fallos de MongoDB) y SC-005 (logs operativos de consola libres de texto crudo o secretos).
+### 2. Separación física en dos colecciones (`telemetry_logs` y `telemetry_errors`)
+- **Decision**: Dentro de `dmai_telemetry` crear dos colecciones estrictamente separadas con idénticos índices TTL (`expireAfterSeconds = TELEMETRY_RETENTION_DAYS * 86400`, default `90` días) e índices compuestos:
+  - `telemetry_logs`: interacciones normales, controles de dominio/calidad (`fuera_de_dominio`, `no_encontrado`, guardrails) y logs operativos de `api-agent`.
+  - `telemetry_errors`: **exclusivamente** fallos técnicos, excepciones y timeouts (`llm_timeout_fallback`, `system_busy`, `temporary_unavailable`, `cancelled`, `runtime_error` y errores reportados por `api-agent`, `discord-bot` o `backoffice`).
+- **Rationale**: Evita duplicar registros y garantiza que un error técnico nunca se mezcle con un log operativo ni viceversa (FR-017, SC-008). Las consultas unificadas (`record_type="all"`) se realizan exclusivamente en lectura.
 - **Alternatives considered**:
-  - Escritura `await` síncrona en `/agent/query`: penaliza latencia y arriesga timeouts en Discord.
-  - Broker externo (Redis/Kafka): fuera del stack aprobado en la Constitución.
+  - Una sola colección con un campo `level`/`type`: descartado explícitamente por la sesión 2026-12-25.
+  - Duplicar las interacciones con timeout en ambas colecciones: descartado (Opción A en `spec.md`).
 
-### 3. Puntos de integración en la API (cobertura total de `discord` y `backoffice`)
-- **Decision**: Invocar `runtime.telemetry_pipeline.enqueue(...)` en `POST /agent/query` (`app.py`) y `POST /admin/sessions/{session_id}/chat` (`admin_chat.py`), envolviendo `ainvoke` para capturar cancelaciones, timeouts y excepciones antes de propagar el error HTTP.
-- **Rationale**: En la Constitución v4.0.0 todo tráfico pasa por `api-agent`, cubriendo el 100% de interacciones sin modificar `discord-bot`.
+### 3. Catálogo cerrado de `origin` y coherencia estricta con la colección de destino
+- **Decision**: Definir dos enums `Literal` estrictos en Pydantic v2 (`schemas.py`):
+  - `TelemetryRecordType = Literal["log", "error"]`
+  - `TelemetryOrigin = Literal["log_interaction", "log_agent_api", "error_agent_api", "error_discord_bot", "error_backoffice"]`
+  - Mapa canónico `ORIGIN_TO_RECORD_TYPE`:
+    - `log_interaction` → `"log"` (`telemetry_logs`)
+    - `log_agent_api` → `"log"` (`telemetry_logs`)
+    - `error_agent_api` → `"error"` (`telemetry_errors`)
+    - `error_discord_bot` → `"error"` (`telemetry_errors`)
+    - `error_backoffice` → `"error"` (`telemetry_errors`)
+  - Regla de enrutamiento para turnos de interacción: si `decision` está en `ERROR_FALLBACK_DECISIONS` (`llm_timeout_fallback`, `system_busy`, `temporary_unavailable`, `cancelled`, `runtime_error`), el registro se clasifica como `record_type="error"` y `origin="error_agent_api"` y se inserta exclusivamente en `telemetry_errors`. En cualquier otro caso (incluyendo `no_data_cutoff`, `out_of_domain_cutoff` y guardrails), se clasifica como `record_type="log"` y `origin="log_interaction"` y se inserta exclusivamente en `telemetry_logs`.
+- **Rationale**: Cumple FR-017 y FR-018, garantiza filtros limpios en el Backoffice y elimina errores de clasificación en tiempo de escritura.
 - **Alternatives considered**:
-  - Instrumentar solo `AgentWorkflow._log_turn`: varios early-returns no pasan por ahí.
+  - Etiquetas libres `<tipo>_<componente>`: descartado en `spec.md` (Opción A).
 
-### 4. Agregación de métricas sobre filtros y sobre selección manual
+### 4. Escritura centralizada en `api-agent` para `discord-bot` y `backoffice`
 - **Decision**:
-  - Para consultas filtradas (`GET /admin/telemetry/summary`): agregación MongoDB (`$match` + `$facet`) con `$percentile` para `p95_latency_ms` y fallback en Python para compatibilidad con MongoDB < 7.0 o dobles de prueba.
-  - Para exportaciones/reportes sobre selección manual o registro individual: calcular `TelemetrySummary` en Python mediante un helper puro `compute_summary_from_records(records)` que reutiliza `_compute_p95` y `ERROR_FALLBACK_DECISIONS`, garantizando exactitud del 100% sobre el subconjunto exacto seleccionado (SC-007).
-- **Rationale**: Mantiene `< 2 s` para 10.000 registros en consultas globales (SC-004) y evita consultas extra a la base de datos cuando ya tenemos en memoria los registros seleccionados (≤ 500).
-
-### 5. Exportación en tres alcances (`CSV`, `JSON`) y Reporte Profesional en Markdown (`.md`)
-- **Decision**: Soportar tres alcances de exportación y un reporte ejecutivo profesional en **Markdown (`.md`)**:
-  1. **Por filtros activos** (`GET /admin/telemetry/export?format=csv|json&...filtros`): límite `TELEMETRY_EXPORT_MAX_RECORDS` (default `5000`).
-  2. **Individual** (`GET /admin/telemetry/{interaction_id}/export?format=csv|json|md`): descarga logs (`CSV`/`JSON`) o reporte profesional (`.md`) exclusivamente de esa interacción.
-  3. **Por selección manual** (`POST /admin/telemetry/export` con `{ format: "csv" | "json" | "md", interaction_ids: [...] }`): devuelve únicamente los registros seleccionados (sin duplicados), aplicando `TELEMETRY_EXPORT_MAX_RECORDS` para `csv`/`json` y `TELEMETRY_REPORT_MAX_RECORDS` (default `500`) para `md`.
-- **Formato del reporte Markdown (`.md`)**:
-  - Encabezado con título, fecha de generación UTC y alcance (cantidad de registros y rango temporal cubierto).
-  - Resumen ejecutivo en tablas Markdown calculado exclusivamente sobre el conjunto incluido: total, latencia media y p95, tasa de errores/fallbacks, guardrails activados, distribución por decisión, origen y nivel de riesgo de tiempo de espera.
-  - Fichas detalladas de cada interacción: pregunta completa, respuesta completa, métricas de latencia, fuentes recuperadas con sus puntuaciones, herramientas/flujos ejecutados y detalles de guardrails/fallos.
-  - Protección de formato: el contenido de usuario/LLM se envuelve en bloques de código Markdown con delimitadores dinámicos (más largos que cualquier secuencia de backticks interna) y las celdas de tabla escapan `|` y saltos de línea para evitar romper el documento.
-  - Si se trunca por límite máximo, se incluye nota explícita en el encabezado y cabeceras HTTP `X-Telemetry-Export-Count`, `X-Telemetry-Total-Matching`, `X-Telemetry-Limit`, `X-Telemetry-Truncated`.
-- **Rationale**: Cumple FR-010, FR-011, FR-014, SC-005 y SC-007 con generación determinista en backend sin nuevas dependencias externas.
+  - Exponer `POST /telemetry/events` en `api-agent` (router `telemetry_ingest.py`), autenticado con `AGENT_SERVICE_TOKEN` (mismo mecanismo que `POST /agent/query`), para que `discord-bot` remita `error_discord_bot` (y cualquier futuro evento autorizado).
+  - Exponer `POST /admin/telemetry/events` en `admin_telemetry.py`, autenticado con cookie `dmai_admin_session` (`Depends(get_current_admin)`), para que el Backoffice remita `error_backoffice`.
+  - Ambos endpoints validan el catálogo cerrado, sanitizan texto con `sanitize_log_text`, seudonimizan `user_id` con `HMAC-SHA256`, truncan campos y encolan la escritura de forma no bloqueante (`202 Accepted`).
+  - Los clientes (`discord/src/dmai_discord/agent_client.py` y `backoffice/src/api/telemetry.ts`) usan envíos fire-and-forget con timeout corto y descarte silencioso de fallos para no degradar la experiencia de usuario.
+- **Rationale**: Centraliza permisos de MongoDB, sanitización y validación en `api-agent` como único escritor de `dmai_telemetry` (FR-016, Opción A en `spec.md`).
 - **Alternatives considered**:
-  - Generar `.md` solo en el navegador: obligaría a descargar previamente todos los registros completos en la tabla paginada o a hacer múltiples peticiones por ID.
-  - Exportar selección vía query string (`GET ?ids=...`): falla con selecciones grandes por límite de longitud de URL; `POST /admin/telemetry/export` con cuerpo JSON es limpio y robusto.
+  - Permitir que `discord-bot` escriba directamente en `dmai_telemetry`: descartado por duplicar lógica de sanitización y ampliar superficie de permisos DB.
 
-### 6. Navegación a página única de detalle y preservación de contexto en el Backoffice
+### 5. Lectura unificada en `TelemetryStore` con paginación y agregación precisas
 - **Decision**:
-  - Sustituir `TelemetryDetailDrawer.tsx` (panel lateral superpuesto con blur) por una **página única y dedicada** `TelemetryDetailPage.tsx` en la ruta protegida `/telemetry/:interactionId`.
-  - Sincronizar los filtros activos y el número de página en los **URL search params** de `/telemetry` (`useSearchParams` de React Router v6). Al abrir una fila, pasar la URL de retorno (`location.search`) en el estado de navegación (con fallback a `/telemetry` si el usuario entró directamente por URL).
-  - El botón explícito **Volver atrás** navega a `/telemetry` con los mismos filtros y página; el botón Atrás del navegador funciona de forma natural porque `/telemetry` lee sus filtros y página desde la URL.
-  - Si el `interaction_id` no existe, es inválido o fue eliminado por TTL (`404`), mostrar un estado claro de **Registro no encontrado** con acción para volver a `/telemetry`.
-- **Rationale**: Cumple exactamente FR-009, FR-015 y US3 (sin superposición lateral ni desenfoque de fondo, lectura cómoda en página completa, conservación de filtros/página al volver y descarga directa de `JSON`, `CSV` y `.md`).
+  - Cuando `record_type="log"`, consultar únicamente `telemetry_logs`.
+  - Cuando `record_type="error"`, consultar únicamente `telemetry_errors`.
+  - Cuando `record_type="all"` y `origin` está presente, deducir la colección exacta vía `ORIGIN_TO_RECORD_TYPE[origin]` y consultar solo esa colección.
+  - Cuando `record_type="all"` y `origin` es `None`, consultar ambas colecciones en paralelo (`asyncio.gather`):
+    - **Listado paginado**: `total = total_logs + total_errors`; recuperar `top (skip + page_size)` de cada colección ordenados por `created_at DESC`, fusionar en memoria, ordenar por `(created_at DESC, interaction_id ASC)` y rebanar `[skip : skip + page_size]`. (Para volúmenes típicos de Backoffice ≤ 10.000 registros y páginas pequeñas, es exacto, simple y muy rápido con índice `idx_created_at_desc`.)
+    - **Resumen agregado**: calcular conteos/latencias/distribuciones sobre `telemetry_logs` y `telemetry_errors` y combinar `log_count`, `error_count`, `origin_counts`, `decision_counts`, `source_counts`, `timeout_risk_counts`, `avg_latency_ms` y `p95_latency_ms`.
+    - **Detalle por ID / Exportación individual**: buscar primero en `telemetry_logs` y si no existe en `telemetry_errors`.
+    - **Exportación por selección (`POST /admin/telemetry/export`)**: buscar IDs deduplicados en ambas colecciones y combinar sin duplicados antes de calcular `compute_summary_from_records(...)`.
+- **Rationale**: Evita `$unionWith` (dependiente de versión de MongoDB y más difícil de simular en pruebas) manteniendo compatibilidad total, manejo natural de colecciones asimétricas (una vacía y otra con datos) y `< 2 s` para 10.000 registros (SC-004).
 - **Alternatives considered**:
-  - Mantener el drawer lateral: prohibido explícitamente por FR-009.
-  - Guardar filtros solo en `useState` local: se pierden al desmontar `TelemetryPage` al navegar a `/telemetry/:interactionId`.
+  - Pipeline `$unionWith` en MongoDB: menos portable para dobles de prueba en memoria y requiere MongoDB 4.4+ con restricciones en índices.
 
-### 7. Selección persistente entre páginas en la tabla de Telemetría
-- **Decision**: Gestionar la selección en `TelemetryPage.tsx` como un `Set<string>` de `interaction_id`s:
-  - Casilla por fila para alternar selección individual (con `e.stopPropagation()` para no abrir el detalle).
-  - Casilla de encabezado que selecciona o deselecciona todos los registros visibles de la **página actual** (conservando los seleccionados de otras páginas).
-  - Al cambiar de página, la selección **se mantiene**.
-  - Al cambiar cualquier filtro activo o pulsar **Limpiar selección**, la selección **se reinicia**.
-  - Barra contextual visible cuando `selectedIds.size > 0` con contador exacto, **Limpiar selección**, **Exportar logs seleccionados (CSV / JSON)** y **Generar reporte profesional (.md)**.
-- **Rationale**: Cumple FR-013 y la clarificación de la sesión 2026-12-24.
-- **Alternatives considered**:
-  - Reiniciar selección al cambiar de página: descartado explícitamente en las clarificaciones de `spec.md`.
+### 6. Pipeline no bloqueante, exportación en tres alcances y reporte `.md`
+- **Decision**: Se mantienen las decisiones de diseño ya implementadas y validadas:
+  - `TelemetryPipeline` con cola `asyncio` y timeout `TELEMETRY_WRITE_TIMEOUT_SECONDS` (`3.0s`), `sanitize_log_text`, truncado (`8000` / `16000`), y `HMAC-SHA256` para `user_id_hash`.
+  - Exportaciones `CSV` (protección contra inyección de fórmulas) y `JSON` en tres alcances: filtros activos (`GET /admin/telemetry/export`, límite `5000`), individual (`GET /admin/telemetry/{id}/export`) y selección manual (`POST /admin/telemetry/export`).
+  - Reporte profesional Markdown (`.md`) con tablas y resumen ejecutivo recalculado exclusivamente sobre el conjunto seleccionado (`TELEMETRY_REPORT_MAX_RECORDS`, default `500`), ahora enriquecido con `record_type`, `origin`, desglose `logs` vs `errores` y soporte limpio para errores sin campos RAG/LLM.
+- **Rationale**: Cumple FR-003, FR-004, FR-005, FR-010, FR-011, FR-014, SC-002, SC-005 y SC-007.
+
+### 7. Página única de detalle (`/telemetry/:interactionId`) y selección persistente entre páginas
+- **Decision**: Se mantiene `TelemetryDetailPage.tsx` (sin drawer ni blur) con URL search params para conservar filtros/página al volver atrás, `404` limpio y descargas individuales `JSON`/`CSV`/`.md`. Se mantiene `Set<string>` en `TelemetryPage.tsx` para selección persistente entre páginas y reinicio al cambiar filtros. Se añaden filtros de **Tipo** (`all` / `log` / `error`) y **Origen** (catálogo cerrado filtrado coherentemente por `Tipo`), además de indicadores `Logs` vs `Errores`.
+- **Rationale**: Cumple FR-007, FR-008, FR-009, FR-013 y FR-015.
 
 ## Unresolved Clarifications
 
-Ninguna. Todas las preguntas de diseño y alcance fueron resueltas en `spec.md` (Session 2026-12-24).
+Ninguna. Todas las decisiones de diseño de las sesiones 2026-12-24 y 2026-12-25 están resueltas.

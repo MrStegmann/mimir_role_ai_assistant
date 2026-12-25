@@ -11,7 +11,9 @@ description: "Task list for feature 011-telemetry-backoffice-reports"
 
 **Tests**: Se incluyen tareas de pruebas unitarias e integración porque la Constitución (Principio V), `plan.md` y `quickstart.md` exigen verificación automatizada con `pytest` y `vitest`.
 
-**Organization**: Las tareas están agrupadas por historia de usuario (US1–US5) para permitir implementación y validación incremental. La base de captura en MongoDB, resumen, listado y exportación filtrada ya existe en el repositorio; las tareas distinguen claramente los deltas nuevos (`[NEW]`, modificaciones y retirada de `TelemetryDetailDrawer.tsx`) de la verificación de la base existente.
+**Organization**: Las tareas están agrupadas por historia de usuario (US1–US5) para reflejar el delta acordado en las clarificaciones de la sesión **2026-12-25**: base de datos lógica separada `dmai_telemetry`, colecciones físicamente separadas `telemetry_logs` y `telemetry_errors`, catálogo cerrado de `origin`, ingesta centralizada en `api-agent`, reporte de errores desde `discord-bot` y filtros/KPIs/detalle actualizados en el Backoffice.
+
+> **Base ya implementada**: La captura asíncrona, sanitización, seudonimización `HMAC-SHA256`, página única `/telemetry/:interactionId`, selección persistente entre páginas, exportaciones `CSV`/`JSON` en tres alcances, reporte profesional `.md` y corrección de formato UTC (`timeZone: "UTC"`) ya existen en el repositorio. Estas tareas cubren la evolución hacia la arquitectura `dmai_telemetry` y la verificación completa.
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -19,103 +21,117 @@ description: "Task list for feature 011-telemetry-backoffice-reports"
 - **[Story]**: Historia de usuario a la que pertenece la tarea (`[US1]`–`[US5]`)
 - Cada tarea incluye rutas exactas de archivo
 
+## Path Conventions
+
+- **Backend Agent (`api-agent`)**: `agent/src/dmai_agent/`, `agent/tests/`
+- **Discord Bot (`discord-bot`)**: `discord/src/dmai_discord/`, `discord/tests/`
+- **Frontend Backoffice (`backoffice-web`)**: `backoffice/src/`, `backoffice/src/__tests__/`
+
+---
+
 ## Phase 1: Setup (Shared Configuration & Contracts)
 
-**Purpose**: Actualizar configuración de entorno y esquemas compartidos para soportar reportes profesionales en Markdown (`.md`) y exportaciones por alcance (`filtered`, `individual`, `selection`).
+**Purpose**: Configuración de la base de datos lógica separada `dmai_telemetry` y actualización de esquemas Pydantic v2 con el catálogo cerrado de `record_type` y `origin`.
 
-- [X] T001 Añadir `telemetry_report_max_records` (`TELEMETRY_REPORT_MAX_RECORDS`, default `500`, `ge=1`) en `agent/src/dmai_agent/config.py` conforme a la sección de configuración de `data-model.md` (`TELEMETRY_REPORT_MAX_RECORDS`)
-- [X] T002 [P] Añadir `TelemetryExportScope`, `TelemetryExportFormat` (`csv`, `json`, `md`), el modelo `TelemetrySelectionExportRequest` (citando `data-model.md`: `TelemetrySelectionExportRequest.format`, `TelemetrySelectionExportRequest.interaction_ids`) y el campo `scope` en `TelemetryExportReport` (citando `data-model.md`: `TelemetryExportReport.scope`, `TelemetryExportReport.filters`) en `agent/src/dmai_agent/api/schemas.py`
-- [X] T003 [P] Actualizar `agent/src/dmai_agent/api/schemas.py` y verificar que los campos restringidos existentes de `TelemetrySourceRef` (`data-model.md`: `TelemetrySourceRef.doc_id`, `TelemetrySourceRef.fuente`, `TelemetrySourceRef.score`) y `TelemetryRecord` (`data-model.md`: `TelemetryRecord.interaction_id`, `TelemetryRecord.created_at`, `TelemetryRecord.source`, `TelemetryRecord.session_key`, `TelemetryRecord.user_id_hash`, `TelemetryRecord.query`, `TelemetryRecord.query_truncated`, `TelemetryRecord.response`, `TelemetryRecord.response_truncated`, `TelemetryRecord.intent`, `TelemetryRecord.decision`, `TelemetryRecord.latency_ms`, `TelemetryRecord.queue_wait_ms`, `TelemetryRecord.generation_ms`, `TelemetryRecord.timeout_risk`, `TelemetryRecord.retrieved_count`, `TelemetryRecord.max_score`, `TelemetryRecord.sources`, `TelemetryRecord.executed_tools`, `TelemetryRecord.guardrail_triggered`, `TelemetryRecord.failure_type`, `TelemetryRecord.guardrail_layer`, `TelemetryRecord.guardrail_reason`, `TelemetryRecord.error_code`) coinciden con `contracts/telemetry-api.yaml`
+- [X] T001 Añadir `mongodb_telemetry_db` (`MONGODB_TELEMETRY_DB`, default `dmai_telemetry`) y extender `_validate_mongodb_domain_separation` en `agent/src/dmai_agent/config.py` para validar que sea no vacía y distinta de `MONGODB_AGENT_DB` y `MONGODB_DISCORD_DB` conforme a `data-model.md` (`MONGODB_TELEMETRY_DB`)
+- [X] T002 [P] Añadir `MONGODB_TELEMETRY_DB=dmai_telemetry` en `.env.example` (sin credenciales reales) y verificar documentación de variables opcionales de telemetría (`TELEMETRY_ENABLED`, `TELEMETRY_RETENTION_DAYS`, `TELEMETRY_MAX_QUERY_CHARS`, `TELEMETRY_MAX_RESPONSE_CHARS`, `TELEMETRY_WRITE_TIMEOUT_SECONDS`, `TELEMETRY_EXPORT_MAX_RECORDS`, `TELEMETRY_REPORT_MAX_RECORDS`, `TELEMETRY_HASH_SALT`) conforme a `data-model.md`
+- [X] T003 [P] Actualizar `agent/src/dmai_agent/api/schemas.py` añadiendo `TelemetryRecordType`, `TelemetryOrigin`, `ORIGIN_TO_RECORD_TYPE`, `TelemetryEventIngestRequest` (citando `data-model.md`: `TelemetryEventIngestRequest.origin`, `TelemetryEventIngestRequest.source`, `TelemetryEventIngestRequest.session_key`, `TelemetryEventIngestRequest.user_id`, `TelemetryEventIngestRequest.message`, `TelemetryEventIngestRequest.detail`, `TelemetryEventIngestRequest.error_code`, `TelemetryEventIngestRequest.guardrail_layer`, `TelemetryEventIngestRequest.failure_type`, `TelemetryEventIngestRequest.latency_ms`) y `TelemetryEventIngestResponse` conforme a `contracts/telemetry-api.yaml`
+- [X] T004 Actualizar `TelemetryRecord`, `TelemetryListItem` y `TelemetrySummary` en `agent/src/dmai_agent/api/schemas.py` añadiendo los campos `record_type` y `origin`, haciendo opcional `source`, e incorporando `log_count`, `error_count` y `origin_counts` (citando `data-model.md`: `TelemetryRecord.record_type`, `TelemetryRecord.origin`, `TelemetryRecord.source`, `TelemetryRecord.intent`, `TelemetryRecord.decision`, `TelemetryRecord.llm_invoked`, `TelemetryRecord.persistence_available`, `TelemetryRecord.latency_ms`, `TelemetryRecord.queue_wait_ms`, `TelemetryRecord.generation_ms`, `TelemetryRecord.timeout_risk`, `TelemetryRecord.generation_timeout_budget_ms`, `TelemetryRecord.queue_timeout_budget_ms`, `TelemetryRecord.generation_timeout_ratio`, `TelemetryRecord.queue_timeout_ratio`, `TelemetryRecord.retrieved_count`, `TelemetryRecord.max_score`, `TelemetryRecord.sources`, `TelemetryRecord.executed_tools`, `TelemetryRecord.guardrail_triggered`, `TelemetryRecord.failure_type`, `TelemetryRecord.guardrail_layer`, `TelemetryRecord.guardrail_reason`, `TelemetryRecord.error_code`, `TelemetryListItem.record_type`, `TelemetryListItem.origin`, `TelemetryListItem.source`, `TelemetrySummary.total_interactions`, `TelemetrySummary.log_count`, `TelemetrySummary.error_count`, `TelemetrySummary.avg_latency_ms`, `TelemetrySummary.p95_latency_ms`, `TelemetrySummary.error_fallback_count`, `TelemetrySummary.error_fallback_rate`, `TelemetrySummary.guardrail_triggered_count`, `TelemetrySummary.timeout_risk_counts`, `TelemetrySummary.decision_counts`, `TelemetrySummary.origin_counts`, `TelemetrySummary.source_counts`, `TelemetrySourceRef.doc_id`, `TelemetrySourceRef.fuente`, `TelemetrySourceRef.score`, `TelemetryExportReport.scope`, `TelemetrySelectionExportRequest.format`, `TelemetrySelectionExportRequest.interaction_ids`)
 
 ---
 
 ## Phase 2: Foundational (Blocking Prerequisites)
 
-**Purpose**: Helpers de repositorio y renderizador de reportes profesionales requeridos por las historias US3 y US4.
+**Purpose**: Refactorizar `TelemetryStore` a `dmai_telemetry` con dos colecciones físicamente separadas (`telemetry_logs` y `telemetry_errors`), actualizar `TelemetryPipeline` con clasificación y `enqueue_event(...)`, y enriquecer `telemetry_report.py`.
 
-**⚠️ CRITICAL**: Completar esta fase antes de implementar los nuevos endpoints de exportación y las pantallas dependientes.
+**⚠️ CRITICAL**: Ninguna historia de usuario con cambios de backend puede completarse hasta finalizar esta fase.
 
-- [X] T004 Añadir `compute_summary_from_records(records: list[TelemetryRecord]) -> TelemetrySummary` (reutilizando `_compute_p95` y `ERROR_FALLBACK_DECISIONS`) en `agent/src/dmai_agent/persistence/telemetry_store.py`, garantizando cálculo exacto para `data-model.md` (`TelemetrySummary.total_interactions`, `TelemetrySummary.avg_latency_ms`, `TelemetrySummary.p95_latency_ms`, `TelemetrySummary.error_fallback_count`, `TelemetrySummary.error_fallback_rate`, `TelemetrySummary.guardrail_triggered_count`, `TelemetrySummary.timeout_risk_counts`, `TelemetrySummary.decision_counts`, `TelemetrySummary.source_counts`)
-- [X] T005 Añadir `get_records_by_ids(interaction_ids: list[str], limit: int) -> tuple[list[TelemetryRecord], int]` (deduplicando IDs, preservando orden por `created_at` descendente y devolviendo `(records, total_matching)`) en `agent/src/dmai_agent/persistence/telemetry_store.py` (depende de T004)
-- [X] T006 [P] Crear el renderizador determinista de reportes profesionales Markdown en `agent/src/dmai_agent/observability/telemetry_report.py` (`render_telemetry_markdown_report`) siguiendo la estructura de `data-model.md` (Entity 7): encabezado con alcance y rango temporal, advertencia de truncado cuando aplique, tablas ejecutivas de KPIs/decisiones/orígenes/riesgos de timeout, fichas auditables por interacción con bloques de código dinámicos seguros frente a backticks internos y escape de `|` y saltos de línea en celdas de tabla
+- [X] T005 Refactorizar `agent/src/dmai_agent/persistence/telemetry_store.py` para operar exclusivamente sobre `client[settings.mongodb_telemetry_db]` (`dmai_telemetry`) con dos colecciones separadas (`telemetry_logs` y `telemetry_errors`), enrutando escrituras estrictamente según `TelemetryRecord.record_type` y validando coherencia con `ORIGIN_TO_RECORD_TYPE[record.origin]` (citando `data-model.md`: `TelemetryRecord.interaction_id`, `TelemetryRecord.created_at`, `TelemetryRecord.record_type`, `TelemetryRecord.origin`)
+- [X] T006 Aplicar todos los índices de `data-model.md` (`uq_interaction_id`, `ttl_created_at` con `TELEMETRY_RETENTION_DAYS * 86400`, `idx_created_at_desc`, `idx_origin_created_at`, `idx_source_created_at`, `idx_decision_created_at`, `idx_timeout_risk_created_at`, `idx_guardrail_created_at`) sobre **ambas** colecciones (`telemetry_logs` y `telemetry_errors`) en `ensure_indexes()` dentro de `agent/src/dmai_agent/persistence/telemetry_store.py` (depende de T005)
+- [X] T007 Actualizar los métodos de lectura de `agent/src/dmai_agent/persistence/telemetry_store.py` (`list_records`, `get_summary`, `compute_summary_from_records`, `get_by_id`, `get_records_by_ids`) para soportar filtros `record_type` (`all`/`log`/`error`) y `origin`, consulta paralela con `asyncio.gather` cuando `record_type="all"` y `origin` es `None`, merge ordenado por `(created_at DESC, interaction_id ASC)`, búsqueda deduplicada en ambas colecciones, cálculo de `TelemetrySummary.log_count`, `TelemetrySummary.error_count` y `TelemetrySummary.origin_counts` (citando `data-model.md`), y tolerancia a colecciones asimétricas (depende de T005)
+- [X] T008 Actualizar `agent/src/dmai_agent/observability/telemetry_pipeline.py` para clasificar automáticamente cada turno de interacción (`decision in ERROR_FALLBACK_DECISIONS` → `record_type="error"`, `origin="error_agent_api"`; en caso contrario, incluyendo `no_data_cutoff`, `out_of_domain_cutoff` y guardrails → `record_type="log"`, `origin="log_interaction"`), validar catálogo cerrado `ORIGIN_TO_RECORD_TYPE` y añadir `enqueue_event(event: TelemetryEventIngestRequest)` con sanitización, truncado y seudonimización `HMAC-SHA256` (citando `data-model.md`: `TelemetryRecord.user_id_hash`, `TelemetryRecord.query`, `TelemetryRecord.query_truncated`, `TelemetryRecord.response`, `TelemetryRecord.response_truncated`, `TelemetryRecord.session_key`, `TelemetryRecord.guardrail_reason`, `TelemetryRecord.error_code`) (depende de T003, T004, T005)
+- [X] T009 [P] Actualizar `agent/src/dmai_agent/observability/telemetry_report.py` (`render_telemetry_markdown_report`) para incluir `record_type`, `origin`, desglose `Logs` vs `Errores`, distribución por `origin` y representación segura (`No aplica`) cuando un registro de error de componente carece de metadatos RAG/LLM (depende de T004)
 
-**Checkpoint**: Fundamentos de backend listos — las historias de usuario pueden avanzar.
+**Checkpoint**: Fundamentos de almacenamiento `dmai_telemetry`, enrutamiento estricto, pipeline de clasificación y renderizador `.md` listos.
 
 ---
 
-## Phase 3: User Story 1 - Registro Automático de Preguntas, Respuestas y Telemetría en MongoDB (Priority: P1) 🎯 MVP
+## Phase 3: User Story 1 - Registro Automático de Logs, Errores y Telemetría en `dmai_telemetry` (Priority: P1) 🎯 MVP
 
-**Goal**: Garantizar que cada interacción de `discord` y `backoffice` (exitosa, controlada o con fallo/timeout) queda registrada en la colección MongoDB `interaction_telemetry` de forma asíncrona y no bloqueante.
+**Goal**: Garantizar que `api-agent` actúa como único escritor en `dmai_telemetry`, clasificando turnos e incidentes en `telemetry_logs` o `telemetry_errors` sin duplicación, exponiendo endpoints de ingesta centralizada para `discord-bot` y `backoffice`, y enviando errores desde `discord-bot`.
 
-**Independent Test**: Enviar consultas desde `POST /agent/query` y `POST /admin/sessions/{session_id}/chat` (incluyendo respuestas normales, fuera de dominio y fallos inducidos de MongoDB) y confirmar que se persiste un documento correlacionable por turno sin bloquear ni alterar la respuesta al usuario.
+**Independent Test**: Enviar consultas desde `POST /agent/query` y `POST /admin/sessions/{session_id}/chat`, reportar un evento válido a `POST /telemetry/events` (`origin="error_discord_bot"`) y a `POST /admin/telemetry/events` (`origin="error_backoffice"`), intentar un `origin` inválido (`422`), y confirmar en almacenamiento que los logs van solo a `telemetry_logs` y los errores solo a `telemetry_errors` sin afectar la entrega de respuestas al usuario.
 
-### Verification & Hardening for User Story 1
+### Backend Central Ingestion (`api-agent`)
 
-- [X] T007 [US1] Verificar que `agent/src/dmai_agent/observability/telemetry_pipeline.py` aplica sanitización, truncado y seudonimización `HMAC-SHA256` antes de encolar en `TelemetryStore` con timeout `TELEMETRY_WRITE_TIMEOUT_SECONDS` (`data-model.md`: `TelemetryRecord.user_id_hash`, `TelemetryRecord.query`, `TelemetryRecord.query_truncated`, `TelemetryRecord.response`, `TelemetryRecord.response_truncated`, `TelemetryRecord.guardrail_reason`, `TelemetryRecord.session_key`)
-- [X] T008 [P] [US1] Verificar los enganches de `telemetry_pipeline.enqueue(...)` en `agent/src/dmai_agent/api/app.py` (`POST /agent/query`) y `agent/src/dmai_agent/api/admin_chat.py` (`POST /admin/sessions/{session_id}/chat`) incluyendo captura de cancelaciones, timeouts y excepciones controladas
-- [X] T009 [P] [US1] Ampliar `agent/tests/unit/test_telemetry_pipeline.py` si falta cobertura de `compute_summary_from_records` (subconjunto exacto, lista vacía, cálculo de p95 y tasa de errores/fallbacks) y de `render_telemetry_markdown_report` (escape de backticks anidados, pipes en tablas, ausencia de respuesta y advertencia de truncado)
+- [X] T010 [US1] Crear el router `agent/src/dmai_agent/api/telemetry_ingest.py` con `POST /telemetry/events` protegido por `AGENT_SERVICE_TOKEN` conforme a `contracts/telemetry-api.yaml` (`ingestTelemetryEvent`), validando `TelemetryEventIngestRequest` contra catálogo cerrado (`422` ante origen inválido), respondiendo `202 Accepted` con `TelemetryEventIngestResponse` y encolando de forma no bloqueante vía `telemetry_pipeline.enqueue_event(...)` (depende de T003, T008)
+- [X] T011 [US1] Añadir `POST /admin/telemetry/events` protegido por `Depends(get_current_admin)` en `agent/src/dmai_agent/api/admin_telemetry.py` conforme a `contracts/telemetry-api.yaml` (`ingestBackofficeTelemetryEvent`), validando `TelemetryEventIngestRequest` contra catálogo cerrado (permitiendo `error_backoffice` por defecto si se solicita), respondiendo `202 Accepted` con `TelemetryEventIngestResponse` y encolando vía `telemetry_pipeline.enqueue_event(...)` (depende de T003, T008)
+- [X] T012 [US1] Actualizar `agent/src/dmai_agent/api/app.py` para inicializar `TelemetryStore` conectado a `settings.mongodb_telemetry_db` (`dmai_telemetry`) reutilizando el `AsyncIOMotorClient` y `WriteSerializer` existentes, y registrar `telemetry_ingest_router` (depende de T001, T005, T010)
 
-**Checkpoint**: User Story 1 verificada y con cobertura unitaria de los nuevos helpers.
+### Discord Bot Error Reporting (`discord-bot`)
+
+- [X] T013 [P] [US1] Añadir el helper fire-and-forget `report_error(...)` en `discord/src/dmai_discord/agent_client.py` que envíe eventos con `origin="error_discord_bot"` a `POST /telemetry/events` usando `AGENT_SERVICE_TOKEN`, timeout corto y tolerancia total a fallos sin propagar excepciones (depende de T010)
+- [X] T014 [US1] Actualizar `discord/src/dmai_discord/bot.py` para invocar `agent_client.report_error(...)` con `origin="error_discord_bot"` en fallos técnicos y excepciones operativas sanitizadas (depende de T013)
+
+### Unit & Integration Tests for User Story 1
+
+- [X] T015 [P] [US1] Actualizar `agent/tests/unit/test_telemetry_pipeline.py` cubriendo: anti-colisión de `MONGODB_TELEMETRY_DB`, enrutamiento estricto `telemetry_logs` vs `telemetry_errors` sin duplicación (`no_data_cutoff`/`out_of_domain_cutoff`/guardrail → `telemetry_logs`; `llm_timeout_fallback`/`system_busy`/`temporary_unavailable`/`cancelled`/`runtime_error` → `telemetry_errors`), validación del catálogo cerrado `ORIGIN_TO_RECORD_TYPE`, `enqueue_event(...)`, `compute_summary_from_records` con `log_count`/`error_count`/`origin_counts` y `render_telemetry_markdown_report` con errores sin campos RAG/LLM (depende de T001, T006, T007, T008, T009)
+- [X] T016 [P] [US1] Crear `agent/tests/integration/test_telemetry_ingest_api.py` cubriendo `POST /telemetry/events` (auth `AGENT_SERVICE_TOKEN`, `401` sin/con token inválido, `202` para `error_discord_bot` persistido en `telemetry_errors`, `422` ante `origin` fuera de catálogo) (depende de T010, T012)
+- [X] T017 [P] [US1] Crear `discord/tests/unit/test_agent_client_telemetry.py` verificando el envío no bloqueante de `report_error(...)` con `origin="error_discord_bot"` y el descarte silencioso ante errores de red o timeouts (depende de T013)
+
+**Checkpoint**: User Story 1 completa — `dmai_telemetry` recibe logs y errores separados exclusivamente a través de `api-agent`.
 
 ---
 
 ## Phase 4: User Story 2 - Consulta y Filtrado de Telemetría en el Backoffice (Priority: P1)
 
-**Goal**: Mantener la sección **Telemetría** en el Backoffice con KPIs agregados y tabla paginada filtrable, sincronizando los filtros activos y la página actual con los URL search params para conservar el contexto al navegar a páginas de detalle y volver atrás.
+**Goal**: Permitir al administrador autenticado consultar de forma unificada o separada `telemetry_logs` y `telemetry_errors`, visualizando KPIs `Logs` vs `Errores`, distribución por `origin` y filtros combinables por **Tipo** (`all`/`log`/`error`) y **Origen** (catálogo cerrado) sincronizados en URL.
 
-**Independent Test**: Iniciar sesión en el Backoffice, navegar a `/telemetry`, aplicar filtros combinados por fechas, origen, decisión, riesgo y texto, cambiar de página y comprobar que la URL refleja exactamente el estado activo y que los KPIs/tabla se actualizan correctamente.
+**Independent Test**: Cargar datos en `telemetry_logs` y `telemetry_errors` (incluyendo escenario asimétrico con una colección vacía), acceder a `/telemetry` y comprobar KPIs, tabla unificada y filtros combinados `Tipo = Errores` + `Origen = error_discord_bot` y `Tipo = Logs` + `Origen = log_interaction`.
 
-### Implementation for User Story 2
+### Backend Query Updates
 
-- [X] T010 [US2] Actualizar `backoffice/src/pages/TelemetryPage.tsx` para leer y escribir filtros activos (`from_date`, `to_date`, `source`, `decision`, `timeout_risk`, `guardrail_triggered`, `q`) y página (`page`) mediante `useSearchParams` de React Router v6, manteniendo la validación de rango de fechas, los estados vacíos y el manejo de errores `401`/`503`
-- [X] T011 [P] [US2] Verificar que `backoffice/src/components/TelemetrySummaryCards.tsx` y `backoffice/src/components/TelemetryFiltersBar.tsx` muestran correctamente las etiquetas en español y permiten limpiar filtros activos sin afectar la navegación
+- [X] T018 [US2] Actualizar `GET /admin/telemetry/summary` y `GET /admin/telemetry` en `agent/src/dmai_agent/api/admin_telemetry.py` para aceptar los query params `record_type` (`all`/`log`/`error`, default `all`) y `origin` (catálogo cerrado), validando coherencia `(record_type, origin)` con respuesta `422` cuando sean incompatibles conforme a `contracts/telemetry-api.yaml` (depende de T004, T007)
 
-**Checkpoint**: User Stories 1 y 2 operativas de forma independiente con estado de filtros persistido en URL.
+### Frontend API & UI Updates
+
+- [X] T019 [P] [US2] Actualizar `backoffice/src/api/telemetry.ts` añadiendo los tipos `TelemetryRecordType`, `TelemetryOrigin`, los campos `record_type`/`origin` en `TelemetryRecord`/`TelemetryListItem` (`source` opcional), `log_count`/`error_count`/`origin_counts` en `TelemetrySummary`, filtros `record_type`/`origin` en llamadas de listado/resumen/exportación y el helper fire-and-forget `reportBackofficeError(...)` hacia `POST /admin/telemetry/events` (depende de T011, T018)
+- [X] T020 [P] [US2] Actualizar `backoffice/src/components/TelemetrySummaryCards.tsx` para mostrar el desglose de **Logs** vs **Errores** y la distribución por etiqueta `origin` (catálogo cerrado) junto a los KPIs existentes (depende de T019)
+- [X] T021 [P] [US2] Actualizar `backoffice/src/components/TelemetryFiltersBar.tsx` añadiendo selectores de **Tipo** (`Todos`, `Logs`, `Errores`) y **Origen** (`log_interaction`, `log_agent_api`, `error_agent_api`, `error_discord_bot`, `error_backoffice`) filtrados coherentemente según el tipo activo (depende de T019)
+- [X] T022 [US2] Actualizar `backoffice/src/pages/TelemetryPage.tsx` para sincronizar `record_type` y `origin` en URL search params (`useSearchParams`), mostrar badges diferenciados de `record_type` y `origin` en cada fila, reiniciar `selectedIds` al cambiar `record_type`/`origin` o cualquier filtro, y manejar `source` nulo como `No aplica` (depende de T019, T020, T021)
+
+**Checkpoint**: User Stories 1 y 2 operativas de extremo a extremo con lectura unificada y filtros coherentes por tipo y origen.
 
 ---
 
 ## Phase 5: User Story 3 - Inspección Detallada en Página Única de una Interacción del LLM (Priority: P2)
 
-**Goal**: Reemplazar el panel lateral superpuesto (`TelemetryDetailDrawer.tsx`) por una página única y dedicada `/telemetry/:interactionId` con lectura completa de pregunta/respuesta, metadatos operativos, estado `404` / registro no encontrado, copia rápida, descargas individuales (`JSON`, `CSV`, `.md`) y botón **Volver atrás** que conserva filtros y página previos.
+**Goal**: Mostrar en la página única `/telemetry/:interactionId` (sin panel lateral ni blur) la categoría (`log`/`error`), el origen exacto y valores `No aplica` claros para errores de componente sin metadatos RAG/LLM, conservando descargas individuales (`JSON`, `CSV`, `.md`) y **Volver atrás** con filtros `record_type`/`origin`.
 
-**Independent Test**: Pulsar cualquier fila en `/telemetry`, confirmar que se navega a `/telemetry/:interactionId` sin superposición lateral ni desenfoque de fondo, probar copia rápida y descargas individuales (`JSON`, `CSV`, `.md`), pulsar **Volver atrás** comprobando que filtros y página se conservan, y visitar `/telemetry/id-inexistente` verificando el estado de registro no encontrado.
+**Independent Test**: Abrir un registro de `telemetry_logs` y un registro `error_discord_bot` de `telemetry_errors` en `/telemetry/:interactionId`, confirmar que ambos renderizan sin errores ni drawer lateral, verificando `No aplica` en campos RAG/LLM ausentes, descargas individuales y retorno al listado conservando los filtros `record_type` y `origin`.
 
-### Backend Endpoint for User Story 3
+### Implementation for User Story 3
 
-- [X] T012 [US3] Implementar `GET /admin/telemetry/{interaction_id}/export?format=csv|json|md` en `agent/src/dmai_agent/api/admin_telemetry.py` conforme a `contracts/telemetry-api.yaml` (`exportTelemetrySingle`), devolviendo `404` si no existe, `scope="individual"` en JSON, CSV seguro con `_csv_safe`, Markdown generado con `render_telemetry_markdown_report`, y cabeceras `X-Telemetry-Export-Count=1`, `X-Telemetry-Total-Matching=1`, `X-Telemetry-Limit`, `X-Telemetry-Truncated=false`
+- [X] T023 [US3] Actualizar `backoffice/src/pages/TelemetryDetailPage.tsx` para mostrar badges de `record_type` (`log`/`error`) y `origin`, renderizar `No aplica` cuando `source`, tiempos RAG/LLM o fuentes estén vacíos/nulos en errores de componente, y mantener la copia rápida, descargas individuales (`JSON`, `CSV`, `.md`), estado `404` y botón **Volver atrás** con URL previa (depende de T019)
 
-### Frontend Implementation for User Story 3
-
-- [X] T013 [P] [US3] Añadir el tipo `"md"` en `TelemetryExportFormat` y la función `exportTelemetrySingle(interactionId, format)` en `backoffice/src/api/telemetry.ts` (descarga con `credentials: "include"` y parseo de cabeceras `X-Telemetry-*`)
-- [X] T014 [US3] Crear la página única `backoffice/src/pages/TelemetryDetailPage.tsx` (sin `aside` ni backdrop difuminado) mostrando pregunta y respuesta completas con opción de copia rápida, metadatos temporales/sesión/`user_id_hash`, latencias y presupuesto de timeout, tabla de fuentes recuperadas con puntuaciones, herramientas/flujos ejecutados, detalle de guardrails/fallos, acciones directas de descarga (`JSON`, `CSV`, reporte profesional `.md`), botón **Volver atrás** que restaura la URL `/telemetry?...` recibida en `location.state`, y vista clara de registro no encontrado ante `404` (depende de T013)
-- [X] T015 [US3] Registrar la ruta protegida `<Route path="/telemetry/:interactionId" element={<TelemetryDetailPage />} />` en `backoffice/src/App.tsx` (depende de T014)
-- [X] T016 [US3] Actualizar `backoffice/src/pages/TelemetryPage.tsx` para navegar a `/telemetry/${interactionId}` (pasando `location.search` en `state`) al hacer clic en una fila y eliminar el uso de `TelemetryDetailDrawer` (depende de T014, T015)
-- [X] T017 [US3] Eliminar el componente reemplazado `backoffice/src/components/TelemetryDetailDrawer.tsx` (depende de T016)
-
-**Checkpoint**: La inspección de detalle funciona exclusivamente como página única dedicada con descargas individuales y retorno con contexto conservado.
+**Checkpoint**: Página única de detalle compatible con logs de interacción y errores de cualquier componente del ecosistema.
 
 ---
 
 ## Phase 6: User Story 4 - Exportación Individual, Selección de Registros y Reportes Profesionales de Telemetría (Priority: P2)
 
-**Goal**: Permitir seleccionar registros en la tabla de Telemetría (selección persistente entre páginas, reinicio al cambiar filtros o limpiar manualmente), exportar logs individuales o seleccionados (`CSV`/`JSON`), y generar reportes profesionales en **Markdown (`.md`)** con métricas ejecutivas recalculadas exactamente sobre la selección.
+**Goal**: Incorporar `record_type` y `origin` en las exportaciones `CSV`/`JSON` y en los reportes profesionales `.md` en sus tres alcances (`filtered`, `individual`, `selection`), soportando selección mixta de logs y errores entre páginas.
 
-**Independent Test**: Marcar registros en la página 1, cambiar a la página 2 y marcar otros, verificar que el contador total acumula ambos, descargar `CSV`/`JSON` y reporte `.md` verificando que incluyen exactamente los registros seleccionados y KPIs fieles a ese subconjunto; luego cambiar un filtro y confirmar que la selección se reinicia.
+**Independent Test**: Seleccionar al menos un log y un error de páginas distintas, exportar `CSV`/`JSON` y generar reporte profesional `.md`, comprobando columnas `record_type`/`origin`, cálculo exacto de `log_count`/`error_count`/`origin_counts` sobre el subconjunto y validación `422` ante filtros incoherentes.
 
-### Backend Endpoint for User Story 4
+### Backend Export Updates
 
-- [X] T018 [US4] Implementar `POST /admin/telemetry/export` en `agent/src/dmai_agent/api/admin_telemetry.py` conforme a `contracts/telemetry-api.yaml` (`exportTelemetrySelection`), aceptando `TelemetrySelectionExportRequest`, aplicando `TELEMETRY_EXPORT_MAX_RECORDS` para `csv`/`json` y `TELEMETRY_REPORT_MAX_RECORDS` para `md`, devolviendo `404` si ningún ID existe, `scope="selection"` con `summary=compute_summary_from_records(records)` en JSON/MD, y cabeceras `X-Telemetry-Export-Count`, `X-Telemetry-Total-Matching`, `X-Telemetry-Limit`, `X-Telemetry-Truncated` (depende de T001, T002, T004, T005, T006)
-- [X] T019 [US4] Actualizar `GET /admin/telemetry/export` en `agent/src/dmai_agent/api/admin_telemetry.py` para incluir `scope="filtered"` en el reporte JSON (`TelemetryExportReport.scope` en `data-model.md`) preservando el comportamiento existente de CSV seguro y límites
-
-### Frontend Implementation for User Story 4
-
-- [X] T020 [P] [US4] Añadir `exportTelemetrySelection(format, interactionIds)` en `backoffice/src/api/telemetry.ts` consumiendo `POST /admin/telemetry/export` con `credentials: "include"` y parseo de cabeceras `X-Telemetry-*`
-- [X] T021 [US4] Actualizar `backoffice/src/pages/TelemetryPage.tsx` para añadir: estado `selectedIds` (`Set<string>`) que persiste al cambiar de página y se reinicia al cambiar filtros activos o pulsar **Limpiar selección**, casilla por fila (`stopPropagation`), casilla de encabezado para seleccionar/deseleccionar la página actual, barra contextual cuando `selectedIds.size > 0` con contador exacto, **Limpiar selección**, **Exportar logs seleccionados** (`CSV`/`JSON`) y **Generar reporte profesional** (`.md`), y acciones rápidas de descarga individual desde cada fila (`JSON`/`CSV`) (depende de T013, T016, T020)
+- [X] T024 [US4] Actualizar `GET /admin/telemetry/export` (añadiendo filtros `record_type` y `origin` con validación de coherencia) y las columnas `CSV` de `filtered`, `individual` y `selection` en `agent/src/dmai_agent/api/admin_telemetry.py` para incluir `record_type` y `origin` y tolerar `source=None` conforme a `contracts/telemetry-api.yaml` (depende de T004, T007, T009, T018)
 
 ### Integration & Frontend Tests for User Stories 2, 3 & 4
 
-- [X] T022 [P] [US4] Ampliar `agent/tests/integration/test_admin_telemetry_api.py` con pruebas para: `GET /admin/telemetry/{interaction_id}/export` (`csv`, `json`, `md`, `404`, `401`), `POST /admin/telemetry/export` (`csv`, `json`, `md`, deduplicación de IDs, validación de selección vacía `422`, `404` cuando ningún ID existe, KPIs exactos sobre subconjunto, truncado por `TELEMETRY_REPORT_MAX_RECORDS`) y `scope="filtered"` en `GET /admin/telemetry/export`
-- [X] T023 [P] [US3] Ampliar `backoffice/src/__tests__/telemetry.test.tsx` cubriendo: navegación a página única `/telemetry/:interactionId` (sin drawer lateral ni blur), botón **Volver atrás** conservando filtros/página, estado `404` / registro no encontrado, descargas individuales (`JSON`, `CSV`, `.md`), selección persistente entre páginas, casilla seleccionar/deseleccionar página actual, reinicio al cambiar filtros, barra contextual y acciones de exportación por selección
+- [X] T025 [P] [US4] Ampliar `agent/tests/integration/test_admin_telemetry_api.py` cubriendo: filtros `record_type` y `origin` (y `422` por incoherencia), lectura unificada y asimetría (una colección vacía y la otra con datos), `POST /admin/telemetry/events` (`401` sin sesión admin, `202` para `error_backoffice`, `422` para origen inválido), columnas `record_type`/`origin` en CSV (`filtered`, `individual`, `selection`), selección mixta log+error con `log_count`/`error_count`/`origin_counts` exactos y detalle de error sin campos RAG/LLM (depende de T011, T018, T024)
+- [X] T026 [P] [US3] Ampliar `backoffice/src/__tests__/telemetry.test.tsx` cubriendo: KPIs `Logs` vs `Errores`, filtros **Tipo** y **Origen** (y sincronización en URL), badges en tabla, asimetría (solo logs o solo errores), página única `/telemetry/:interactionId` para registro `error_discord_bot` con campos `No aplica`, y selección persistente mixta entre páginas (depende de T020, T021, T022, T023)
 
 **Checkpoint**: User Stories 1–4 implementadas y cubiertas por pruebas automatizadas.
 
@@ -123,26 +139,27 @@ description: "Task list for feature 011-telemetry-backoffice-reports"
 
 ## Phase 7: User Story 5 - Privacidad, Retención y Sanitización de Secretos (Priority: P3)
 
-**Goal**: Verificar que no hay fugas de secretos en MongoDB ni de texto crudo en logs operativos de consola, que la retención TTL (90 días configurable) está activa y que CSV y Markdown escapan correctamente entradas peligrosas.
+**Goal**: Verificar que los secretos se redactan también en la nueva ingesta centralizada (`POST /telemetry/events` y `POST /admin/telemetry/events`), que el TTL de 90 días (configurable) se crea en ambas colecciones (`telemetry_logs` y `telemetry_errors`) y que CSV/Markdown escapan correctamente contenido peligroso de errores de componente.
 
-**Independent Test**: Comprobar en pruebas automatizadas la redacción de credenciales en `query`/`response`, el uso exclusivo de `user_id_hash` (sin ID real de Discord), la creación del índice TTL `ttl_created_at`, la protección contra inyección de fórmulas en CSV y el escape de Markdown en reportes `.md`.
+**Independent Test**: Comprobar mediante `pytest` que los índices `ttl_created_at` existen en ambas colecciones con `TELEMETRY_RETENTION_DAYS * 86400`, que secretos ficticios en `message`/`detail` se redactan antes de persistir, que los logs de consola no exponen texto crudo y que CSV/MD neutralizan fórmulas y backticks/pipes.
 
 ### Verification Tasks for User Story 5
 
-- [X] T024 [US5] Verificar en `agent/tests/unit/test_telemetry_pipeline.py` y `agent/src/dmai_agent/persistence/telemetry_store.py` que el índice TTL `ttl_created_at` usa `TELEMETRY_RETENTION_DAYS * 86400`, que los secretos ficticios se redactan antes de persistir y que los logs operativos de consola no exponen texto crudo de preguntas ni respuestas
-- [X] T025 [P] [US5] Verificar en `agent/tests/integration/test_admin_telemetry_api.py` la protección contra inyección de fórmulas (`=`, `+`, `-`, `@`) en exportaciones `CSV` (filtrada, individual y por selección) y el escape seguro de backticks/pipes en reportes Markdown (`.md`)
+- [X] T027 [US5] Verificar en `agent/tests/unit/test_telemetry_pipeline.py` que `ensure_indexes()` crea `ttl_created_at` (`TELEMETRY_RETENTION_DAYS * 86400`) en **ambas** colecciones (`telemetry_logs` y `telemetry_errors`), que `enqueue_event(...)` redacta secretos en `message`/`detail`/`session_key` y seudonimiza `user_id` con `HMAC-SHA256`, y que los logs operativos de consola no filtran contenido crudo (depende de T006, T008)
+- [X] T028 [P] [US5] Verificar en `agent/tests/integration/test_admin_telemetry_api.py` y `agent/tests/integration/test_telemetry_ingest_api.py` que la protección contra inyección de fórmulas (`=`, `+`, `-`, `@`) en CSV y el escape Markdown en `.md` aplican también a registros de error ingeridos por `POST /telemetry/events` y `POST /admin/telemetry/events` (depende de T016, T025)
 
-**Checkpoint**: Todos los controles de privacidad, retención y sanitización verificados.
+**Checkpoint**: Todos los controles de privacidad, retención y sanitización verificados en ambas colecciones.
 
 ---
 
 ## Phase 8: Polish & Cross-Cutting Concerns
 
-**Purpose**: Verificación integral de pruebas backend/frontend, compilación TypeScript/Vite y validación contra `quickstart.md`.
+**Purpose**: Verificación integral de pruebas en los tres servicios, compilación TypeScript/Vite y validación contra `quickstart.md`.
 
-- [X] T026 Ejecutar la suite de pruebas backend `uv run pytest tests/unit/test_telemetry_pipeline.py tests/integration/test_admin_telemetry_api.py -v` desde `agent/` y corregir cualquier fallo detectado
-- [X] T027 [P] Ejecutar `npm test` y `npm run build` desde `backoffice/` verificando que `vitest`, `tsc -b` y `vite build` finalizan sin errores ni advertencias críticas de tipos
-- [X] T028 Validar que el comportamiento implementado coincide con los escenarios descritos en `specs/011-telemetry-backoffice-reports/quickstart.md` y que no quedan referencias residuales a `TelemetryDetailDrawer` en `backoffice/`
+- [X] T029 Ejecutar `uv run pytest tests/unit/test_telemetry_pipeline.py tests/integration/test_admin_telemetry_api.py tests/integration/test_telemetry_ingest_api.py -v` desde `agent/` y corregir cualquier fallo detectado
+- [X] T030 [P] Ejecutar `uv run pytest tests/unit/test_agent_client_telemetry.py -v` desde `discord/` y confirmar que pasa sin errores
+- [X] T031 [P] Ejecutar `npm test` y `npm run build` desde `backoffice/` verificando que `vitest`, `tsc -b` y `vite build` finalizan sin errores
+- [X] T032 Validar los pasos de `specs/011-telemetry-backoffice-reports/quickstart.md` (separación física `dmai_telemetry`/`telemetry_logs`/`telemetry_errors`, ausencia de escrituras en `dmai_agent`/`dmai_discord`, filtros combinados y reportes `.md`)
 
 ---
 
@@ -150,74 +167,61 @@ description: "Task list for feature 011-telemetry-backoffice-reports"
 
 ### Phase Dependencies
 
-- **Phase 1 (Setup)**: Sin dependencias — puede iniciarse de inmediato.
-- **Phase 2 (Foundational)**: Depende de Phase 1 (T001, T002).
-- **Phase 3 (US1 - P1)**: Solo verificación/pruebas de la pipeline existente; T009 depende de T004 y T006.
-- **Phase 4 (US2 - P1)**: Independiente de backend nuevo; puede iniciarse en paralelo con Phase 2.
-- **Phase 5 (US3 - P2)**: Backend (T012) depende de Phase 2 (T004, T006); Frontend (T013–T017) depende de Phase 4 (T010) y puede desarrollarse en paralelo con T012.
-- **Phase 6 (US4 - P2)**: Backend (T018–T019) depende de Phase 2 (T004–T006); Frontend (T020–T021) depende de T013 y T016; Tests (T022–T023) dependen de sus implementaciones respectivas.
-- **Phase 7 (US5 - P3)**: Verificación final de privacidad/retención/escape; puede ejecutarse en paralelo con T022–T023.
+- **Phase 1 (Setup)**: Sin dependencias — iniciar de inmediato (T001, T002 y T003 en paralelo; luego T004).
+- **Phase 2 (Foundational)**: Depende de Phase 1 (T001, T003, T004) — bloquea la implementación del backend en US1–US4.
+- **Phase 3 (US1 - P1)**: Depende de Phase 2 (T005–T008). `discord-bot` (T013–T014) y sus tests (T017) dependen del contrato de T010.
+- **Phase 4 (US2 - P1)**: Backend (T018) depende de T004 y T007. Frontend (T019–T022) depende de T011 y T018.
+- **Phase 5 (US3 - P2)**: Depende de T019 (tipos actualizados en `backoffice/src/api/telemetry.ts`).
+- **Phase 6 (US4 - P2)**: Backend (T024) depende de T004, T007, T009 y T018. Tests (T025, T026) dependen de sus respectivas implementaciones.
+- **Phase 7 (US5 - P3)**: Depende de T006, T008, T016 y T025.
 - **Phase 8 (Polish)**: Depende de todas las fases anteriores.
-
-### User Story Dependencies
-
-- **US1 (P1)**: Independiente (base ya existente).
-- **US2 (P1)**: Independiente (solo frontend sobre endpoints ya existentes).
-- **US3 (P2)**: Reutiliza URL search params de US2 para el botón **Volver atrás** y el renderizador `.md` de Phase 2.
-- **US4 (P2)**: Reutiliza `exportTelemetrySingle` / `TelemetryExportFormat` de US3 y los helpers de Phase 2.
-- **US5 (P3)**: Transversal sobre US1, US3 y US4.
 
 ### Parallel Opportunities
 
-- Phase 1: T001 y T002 en paralelo.
-- Phase 2: T004→T005 en paralelo con T006 (`telemetry_report.py`).
-- Phase 3: T007, T008 y T009 en paralelo (una vez completada Phase 2).
-- Phase 4: T010 y T011 en paralelo con Phase 2.
-- Phase 5: T012 (backend) en paralelo con T013 (frontend API); luego T014→T015→T016→T017.
-- Phase 6: T018–T019 (backend) en paralelo con T020 (frontend API); T022 y T023 en paralelo.
-- Phase 8: T026 (`pytest`) y T027 (`vitest` + build) en paralelo.
+- **Phase 1**: T001, T002 y T003 en paralelo.
+- **Phase 2**: T009 (`telemetry_report.py`) en paralelo con T005→T006→T007 (`telemetry_store.py`).
+- **Phase 3**: T015, T016 y T017 en paralelo tras implementar los endpoints y `agent_client.py`.
+- **Phase 4**: T020 (`TelemetrySummaryCards.tsx`) y T021 (`TelemetryFiltersBar.tsx`) en paralelo tras T019.
+- **Phase 6**: T025 (`pytest`) y T026 (`vitest`) en paralelo.
+- **Phase 8**: T029 (`agent/`), T030 (`discord/`) y T031 (`backoffice/`) en paralelo.
 
 ---
 
-## Parallel Example: Backend Delta + Frontend API
+## Parallel Example: Foundational & Multi-Service Verification
 
 ```bash
-# En paralelo tras Phase 1:
-Task: "T004/T005 - compute_summary_from_records y get_records_by_ids en agent/src/dmai_agent/persistence/telemetry_store.py"
-Task: "T006 - render_telemetry_markdown_report en agent/src/dmai_agent/observability/telemetry_report.py"
-Task: "T010 - URL search params en backoffice/src/pages/TelemetryPage.tsx"
-```
+# Phase 1 en paralelo:
+Task: "T001 - MONGODB_TELEMETRY_DB + anti-colisión en agent/src/dmai_agent/config.py"
+Task: "T002 - Documentar MONGODB_TELEMETRY_DB en .env.example"
+Task: "T003 - TelemetryRecordType, TelemetryOrigin, TelemetryEventIngestRequest en agent/src/dmai_agent/api/schemas.py"
 
-```bash
-# En paralelo en US3/US4:
-Task: "T012 - GET /admin/telemetry/{interaction_id}/export en agent/src/dmai_agent/api/admin_telemetry.py"
-Task: "T013 - exportTelemetrySingle en backoffice/src/api/telemetry.ts"
-Task: "T022 - Pruebas integración en agent/tests/integration/test_admin_telemetry_api.py"
-Task: "T023 - Pruebas frontend en backoffice/src/__tests__/telemetry.test.tsx"
+# Phase 8 verificación en los 3 servicios en paralelo:
+Task: "T029 - pytest en agent/"
+Task: "T030 - pytest en discord/"
+Task: "T031 - vitest + build en backoffice/"
 ```
 
 ---
 
 ## Implementation Strategy
 
-### MVP First (US1 + US2)
+### MVP First (Phase 1 + Phase 2 + User Story 1)
 
-1. Confirmar **Phase 1** y **Phase 3 (US1)** para validar la pipeline de captura en MongoDB.
-2. Completar **Phase 4 (US2)** para sincronizar filtros y página en URL en `/telemetry`.
-3. **STOP and VALIDATE**: Confirmar que la consulta, filtrado y captura funcionan de extremo a extremo.
+1. Completar **Phase 1** (`config.py`, `.env.example`, `schemas.py`).
+2. Completar **Phase 2** (`telemetry_store.py` con `dmai_telemetry` + `telemetry_logs`/`telemetry_errors`, `telemetry_pipeline.py`, `telemetry_report.py`).
+3. Completar **Phase 3 (US1)** (`POST /telemetry/events`, `POST /admin/telemetry/events`, `app.py`, `discord-bot` `report_error`, pruebas).
+4. **STOP and VALIDATE**: Confirmar separación física estricta en `dmai_telemetry`, catálogo cerrado `origin` e ingesta centralizada.
 
 ### Incremental Delivery
 
-1. Phase 1 + Phase 2 → Configuración, esquemas, helpers de selección y renderizador `.md`.
-2. US3 (Phase 5) → Página única dedicada `/telemetry/:interactionId` con descargas individuales y retirada del drawer lateral.
-3. US4 (Phase 6) → Selección persistente entre páginas, exportación por selección y reportes profesionales `.md`.
-4. US5 (Phase 7) + Polish (Phase 8) → Auditoría de privacidad/escape, `pytest`, `vitest`, `npm run build` y validación de `quickstart.md`.
+1. Phase 1 + Phase 2 + US1 → Escritura centralizada en `dmai_telemetry` (`telemetry_logs` y `telemetry_errors`) operativa.
+2. US2 (Phase 4) → Consulta unificada, KPIs `Logs` vs `Errores` y filtros `Tipo`/`Origen` en Backoffice.
+3. US3 (Phase 5) → Página única de detalle compatible con logs y errores sin RAG/LLM.
+4. US4 (Phase 6) → Exportaciones `CSV`/`JSON` y reportes `.md` actualizados con `record_type`/`origin`.
+5. US5 (Phase 7) + Polish (Phase 8) → Auditoría TTL/sanitización/escape y ejecución completa de pruebas en `agent/`, `discord/` y `backoffice/`.
 
 ## Notes
 
-- Todos los cambios deben respetar la Constitución v4.0.0: sin nuevas dependencias externas, sin valores hardcodeados para Ollama/Mongo/Qdrant, sin TinyDB ni almacenamiento en archivos locales, y sin exponer credenciales reales ni IDs reales de Discord en código, logs o tests.
+- Todo el código nuevo o modificado debe respetar la Constitución v4.1.0 (sin nuevas dependencias externas, sin valores hardcodeados para Ollama/Mongo/Qdrant, sin TinyDB ni almacenamiento en archivos locales, sin exponer credenciales ni IDs reales de Discord).
+- Se recomienda alinear posteriormente `.specify/memory/constitution.md` (Principio IV) para reflejar la base de datos lógica separada `MONGODB_TELEMETRY_DB=dmai_telemetry` con colecciones `telemetry_logs` y `telemetry_errors` (actualmente sigue citando `interaction_telemetry` dentro de `dmai_agent`).
 - El formato de `tasks.md` sigue estrictamente `- [ ] TXXX [P?] [US?] Descripción con ruta de archivo`.
-
-## Phase 9: Convergence
-
-- [X] T029 Fix UTC timestamp formatting (`timeZone: "UTC"`) in `formatDate` within `backoffice/src/pages/TelemetryDetailPage.tsx` so the value matches the `Fecha (UTC)` label per FR-009 (partial)

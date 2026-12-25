@@ -1,7 +1,8 @@
-"""MongoDB persistence repository for LLM interaction telemetry (interaction_telemetry)."""
+"""MongoDB persistence repository for LLM telemetry in dmai_telemetry (telemetry_logs & telemetry_errors)."""
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from dataclasses import dataclass
@@ -14,14 +15,19 @@ from pymongo import ASCENDING, DESCENDING
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from dmai_agent.api.schemas import (
+    ORIGIN_TO_RECORD_TYPE,
     TelemetryListItem,
     TelemetryListResponse,
+    TelemetryOrigin,
     TelemetryRecord,
+    TelemetryRecordType,
     TelemetrySummary,
 )
 from dmai_agent.concurrency.write_serializer import WriteSerializer
 
-COLLECTION_NAME = "interaction_telemetry"
+DEFAULT_TELEMETRY_DB = "dmai_telemetry"
+LOGS_COLLECTION_NAME = "telemetry_logs"
+ERRORS_COLLECTION_NAME = "telemetry_errors"
 PREVIEW_MAX_CHARS = 160
 ERROR_FALLBACK_DECISIONS: frozenset[str] = frozenset(
     {
@@ -60,12 +66,41 @@ def _compute_p95(values: list[float]) -> float | None:
     return round(float(sorted_vals[idx]), 2)
 
 
+def _record_sort_key(created_at: datetime | None, interaction_id: str) -> tuple[float, str]:
+    ts = _ensure_utc(created_at) or datetime.fromtimestamp(0, tz=timezone.utc)
+    # Negate timestamp so ascending sort orders newest first, ties broken by interaction_id ASC.
+    return (-ts.timestamp(), interaction_id)
+
+
+def validate_record_type_and_origin(
+    record_type: str | None,
+    origin: str | None,
+) -> tuple[str | None, str | None]:
+    """Validate coherence between record_type ('all'/'log'/'error') and closed-catalog origin."""
+    rt = (record_type or "all").strip().lower()
+    if rt not in ("all", "log", "error"):
+        raise ValueError(f"record_type inválido: {record_type!r}. Valores permitidos: all, log, error.")
+
+    orig = origin.strip() if isinstance(origin, str) and origin.strip() else None
+    if orig is not None:
+        if orig not in ORIGIN_TO_RECORD_TYPE:
+            raise ValueError(f"origin fuera del catálogo cerrado: {orig!r}.")
+        expected_rt = ORIGIN_TO_RECORD_TYPE[orig]  # type: ignore[index]
+        if rt != "all" and rt != expected_rt:
+            raise ValueError(
+                f"Combinación incoherente: record_type={rt!r} no admite origin={orig!r} (esperado {expected_rt!r})."
+            )
+    return rt, orig
+
+
 @dataclass(frozen=True)
 class TelemetryFilters:
     """Validated filter parameters shared by summary, list, and export queries."""
 
     from_date: datetime | None = None
     to_date: datetime | None = None
+    record_type: str | None = "all"
+    origin: str | None = None
     source: str | None = None
     decision: str | None = None
     timeout_risk: str | None = None
@@ -80,6 +115,10 @@ class TelemetryFilters:
             payload["from_date"] = from_utc.isoformat()
         if to_utc is not None:
             payload["to_date"] = to_utc.isoformat()
+        if self.record_type and self.record_type != "all":
+            payload["record_type"] = self.record_type
+        if self.origin:
+            payload["origin"] = self.origin
         if self.source:
             payload["source"] = self.source
         if self.decision:
@@ -109,6 +148,8 @@ def build_mongo_filter(filters: TelemetryFilters | None) -> dict[str, Any]:
             date_filter["$lte"] = to_utc
         query["created_at"] = date_filter
 
+    if filters.origin:
+        query["origin"] = filters.origin
     if filters.source:
         query["source"] = filters.source
     if filters.decision:
@@ -128,21 +169,30 @@ def build_mongo_filter(filters: TelemetryFilters | None) -> dict[str, Any]:
     return query
 
 
-def _doc_to_record(doc: dict[str, Any]) -> TelemetryRecord:
+def _doc_to_record(doc: dict[str, Any], *, default_record_type: TelemetryRecordType = "log") -> TelemetryRecord:
     cleaned = {k: v for k, v in doc.items() if k != "_id"}
     if isinstance(cleaned.get("created_at"), datetime):
         cleaned["created_at"] = _ensure_utc(cleaned["created_at"])
+    cleaned.setdefault("record_type", default_record_type)
+    if "origin" not in cleaned or cleaned["origin"] is None:
+        cleaned["origin"] = "error_agent_api" if cleaned["record_type"] == "error" else "log_interaction"
     return TelemetryRecord.model_validate(cleaned)
 
 
-def _doc_to_list_item(doc: dict[str, Any]) -> TelemetryListItem:
+def _doc_to_list_item(doc: dict[str, Any], *, default_record_type: TelemetryRecordType = "log") -> TelemetryListItem:
     created_at = doc.get("created_at")
     if isinstance(created_at, datetime):
         created_at = _ensure_utc(created_at)
+    record_type: TelemetryRecordType = doc.get("record_type") or default_record_type
+    origin: TelemetryOrigin = doc.get("origin") or (
+        "error_agent_api" if record_type == "error" else "log_interaction"
+    )
     return TelemetryListItem(
         interaction_id=str(doc["interaction_id"]),
         created_at=created_at,
-        source=doc["source"],
+        record_type=record_type,
+        origin=origin,
+        source=doc.get("source"),
         session_key=str(doc["session_key"]),
         user_id_hash=doc.get("user_id_hash"),
         query_preview=_truncate_preview(str(doc.get("query") or "")) or "",
@@ -162,46 +212,64 @@ def _doc_to_list_item(doc: dict[str, Any]) -> TelemetryListItem:
 def compute_summary_from_records(records: list[TelemetryRecord]) -> TelemetrySummary:
     """Compute exact aggregated KPIs purely in memory for a subset of TelemetryRecords."""
     total = len(records)
+    log_count = 0
+    error_count = 0
     latencies: list[float] = []
     guardrail_count = 0
-    error_count = 0
+    error_fallback_count = 0
     timeout_risk_counts: dict[str, int] = {"ok": 0, "warning": 0, "critical": 0}
     decision_counts: dict[str, int] = {}
+    origin_counts: dict[str, int] = {}
     source_counts: dict[str, int] = {}
 
     for rec in records:
+        if rec.record_type == "error":
+            error_count += 1
+        else:
+            log_count += 1
+
+        origin = str(rec.origin or ("error_agent_api" if rec.record_type == "error" else "log_interaction"))
+        origin_counts[origin] = origin_counts.get(origin, 0) + 1
+
         if rec.latency_ms is not None and not isinstance(rec.latency_ms, bool):
             latencies.append(float(rec.latency_ms))
         if rec.guardrail_triggered:
             guardrail_count += 1
+
         decision = str(rec.decision or "unknown")
         decision_counts[decision] = decision_counts.get(decision, 0) + 1
-        if decision in ERROR_FALLBACK_DECISIONS:
-            error_count += 1
-        source = str(rec.source or "discord")
-        source_counts[source] = source_counts.get(source, 0) + 1
+        if rec.record_type == "error" or decision in ERROR_FALLBACK_DECISIONS:
+            error_fallback_count += 1
+
+        if rec.source:
+            source = str(rec.source)
+            source_counts[source] = source_counts.get(source, 0) + 1
+
         risk = str(rec.timeout_risk or "ok")
         timeout_risk_counts[risk] = timeout_risk_counts.get(risk, 0) + 1
 
     avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else None
     p95_latency = _compute_p95(latencies)
-    error_rate = round((error_count / total) * 100.0, 2) if total > 0 else 0.0
+    error_rate = round((error_fallback_count / total) * 100.0, 2) if total > 0 else 0.0
 
     return TelemetrySummary(
         total_interactions=total,
+        log_count=log_count,
+        error_count=error_count,
         avg_latency_ms=avg_latency,
         p95_latency_ms=p95_latency,
-        error_fallback_count=error_count,
+        error_fallback_count=error_fallback_count,
         error_fallback_rate=error_rate,
         guardrail_triggered_count=guardrail_count,
         timeout_risk_counts=timeout_risk_counts,
         decision_counts=decision_counts,
+        origin_counts=origin_counts,
         source_counts=source_counts,
     )
 
 
 class TelemetryStore:
-    """Async MongoDB repository over 'interaction_telemetry' via motor."""
+    """Async MongoDB repository over dmai_telemetry with separated telemetry_logs and telemetry_errors."""
 
     def __init__(
         self,
@@ -214,7 +282,7 @@ class TelemetryStore:
     ) -> None:
         if client is None and (not uri or not uri.strip()):
             raise ValueError("MONGO_URI es obligatorio cuando no se inyecta un cliente MongoDB.")
-        resolved_db = (db_name or "dmai_agent").strip() or "dmai_agent"
+        resolved_db = (db_name or DEFAULT_TELEMETRY_DB).strip() or DEFAULT_TELEMETRY_DB
         self.uri = (uri or "").strip()
         self.db_name = resolved_db
         self.retention_days = max(1, int(retention_days))
@@ -226,48 +294,77 @@ class TelemetryStore:
             connectTimeoutMS=server_selection_timeout_ms,
         )
         self._db = self._client[resolved_db]
-        self.collection = self._db[COLLECTION_NAME]
+        self.logs_collection = self._db[LOGS_COLLECTION_NAME]
+        self.errors_collection = self._db[ERRORS_COLLECTION_NAME]
         self._indexes_ensured = False
 
+    def _target_collections(
+        self,
+        filters: TelemetryFilters | None,
+    ) -> list[tuple[TelemetryRecordType, Any]]:
+        rt_raw = filters.record_type if filters else "all"
+        orig_raw = filters.origin if filters else None
+        rt, orig = validate_record_type_and_origin(rt_raw, orig_raw)
+
+        if orig is not None:
+            expected = ORIGIN_TO_RECORD_TYPE[orig]  # type: ignore[index]
+            if expected == "error":
+                return [("error", self.errors_collection)]
+            return [("log", self.logs_collection)]
+
+        if rt == "log":
+            return [("log", self.logs_collection)]
+        if rt == "error":
+            return [("error", self.errors_collection)]
+        return [("log", self.logs_collection), ("error", self.errors_collection)]
+
     async def ensure_indexes(self) -> bool:
-        """Idempotently create required indexes and sync ttl_created_at expireAfterSeconds."""
+        """Idempotently create required indexes and sync ttl_created_at on BOTH collections."""
         expire_seconds = self.retention_days * 86400
         try:
-            await self.collection.create_index(
-                [("interaction_id", ASCENDING)],
-                unique=True,
-                name="uq_interaction_id",
-            )
-            await self._ensure_ttl_index(expire_seconds)
-            await self.collection.create_index(
-                [("created_at", DESCENDING)],
-                name="idx_created_at_desc",
-            )
-            await self.collection.create_index(
-                [("source", ASCENDING), ("created_at", DESCENDING)],
-                name="idx_source_created_at",
-            )
-            await self.collection.create_index(
-                [("decision", ASCENDING), ("created_at", DESCENDING)],
-                name="idx_decision_created_at",
-            )
-            await self.collection.create_index(
-                [("timeout_risk", ASCENDING), ("created_at", DESCENDING)],
-                name="idx_timeout_risk_created_at",
-            )
-            await self.collection.create_index(
-                [("guardrail_triggered", ASCENDING), ("created_at", DESCENDING)],
-                name="idx_guardrail_created_at",
-            )
+            for col_name, col in (
+                (LOGS_COLLECTION_NAME, self.logs_collection),
+                (ERRORS_COLLECTION_NAME, self.errors_collection),
+            ):
+                await col.create_index(
+                    [("interaction_id", ASCENDING)],
+                    unique=True,
+                    name="uq_interaction_id",
+                )
+                await self._ensure_ttl_index(col_name, col, expire_seconds)
+                await col.create_index(
+                    [("created_at", DESCENDING)],
+                    name="idx_created_at_desc",
+                )
+                await col.create_index(
+                    [("origin", ASCENDING), ("created_at", DESCENDING)],
+                    name="idx_origin_created_at",
+                )
+                await col.create_index(
+                    [("source", ASCENDING), ("created_at", DESCENDING)],
+                    name="idx_source_created_at",
+                )
+                await col.create_index(
+                    [("decision", ASCENDING), ("created_at", DESCENDING)],
+                    name="idx_decision_created_at",
+                )
+                await col.create_index(
+                    [("timeout_risk", ASCENDING), ("created_at", DESCENDING)],
+                    name="idx_timeout_risk_created_at",
+                )
+                await col.create_index(
+                    [("guardrail_triggered", ASCENDING), ("created_at", DESCENDING)],
+                    name="idx_guardrail_created_at",
+                )
             self._indexes_ensured = True
             return True
         except PyMongoError as exc:
             logger.warning(f"No se pudieron crear índices de telemetría en MongoDB: {type(exc).__name__}")
             return False
 
-    async def _ensure_ttl_index(self, expire_seconds: int) -> None:
+    async def _ensure_ttl_index(self, col_name: str, col: Any, expire_seconds: int) -> None:
         index_info: dict[str, Any] = {}
-        index_info_fn = getattr(self.collection, "index_information", None)
+        index_info_fn = getattr(col, "index_information", None)
         if callable(index_info_fn):
             try:
                 index_info = await index_info_fn()
@@ -282,7 +379,7 @@ class TelemetryStore:
             try:
                 await self._db.command(
                     {
-                        "collMod": COLLECTION_NAME,
+                        "collMod": col_name,
                         "index": {
                             "name": "ttl_created_at",
                             "expireAfterSeconds": expire_seconds,
@@ -291,34 +388,46 @@ class TelemetryStore:
                 )
                 return
             except PyMongoError:
-                # Fallback: recreate index if collMod is unavailable
-                drop_fn = getattr(self.collection, "drop_index", None)
+                drop_fn = getattr(col, "drop_index", None)
                 if callable(drop_fn):
                     await drop_fn("ttl_created_at")
 
-        await self.collection.create_index(
+        await col.create_index(
             [("created_at", ASCENDING)],
             name="ttl_created_at",
             expireAfterSeconds=expire_seconds,
         )
 
     async def insert_record(self, record: TelemetryRecord) -> bool:
-        """Idempotently persist one TelemetryRecord; duplicates are safely ignored."""
+        """Strictly route and idempotently persist one TelemetryRecord into telemetry_logs or telemetry_errors."""
+        expected_type = ORIGIN_TO_RECORD_TYPE.get(record.origin)
+        if expected_type is None:
+            raise ValueError(f"origin fuera del catálogo cerrado: {record.origin!r}")
+        if record.record_type != expected_type:
+            raise ValueError(
+                f"Incoherencia entre record_type={record.record_type!r} y origin={record.origin!r} "
+                f"(esperado {expected_type!r})."
+            )
+
+        target_col = self.errors_collection if record.record_type == "error" else self.logs_collection
         doc = record.model_dump(mode="python")
         doc["created_at"] = _ensure_utc(record.created_at) or datetime.now(timezone.utc)
         try:
             async with self.write_serializer.write():
-                await self.collection.insert_one(doc)
+                await target_col.insert_one(doc)
             return True
         except DuplicateKeyError:
             return False
 
     async def get_record_by_id(self, interaction_id: str) -> TelemetryRecord | None:
-        """Return a single full TelemetryRecord by interaction_id or None."""
-        doc = await self.collection.find_one({"interaction_id": interaction_id})
-        if doc is None:
-            return None
-        return _doc_to_record(doc)
+        """Return a single full TelemetryRecord searching telemetry_logs then telemetry_errors."""
+        doc = await self.logs_collection.find_one({"interaction_id": interaction_id})
+        if doc is not None:
+            return _doc_to_record(doc, default_record_type="log")
+        err_doc = await self.errors_collection.find_one({"interaction_id": interaction_id})
+        if err_doc is not None:
+            return _doc_to_record(err_doc, default_record_type="error")
+        return None
 
     async def get_records_by_ids(
         self,
@@ -326,7 +435,7 @@ class TelemetryStore:
         *,
         limit: int = 500,
     ) -> tuple[list[TelemetryRecord], int]:
-        """Return (records, total_matching) for deduplicated interaction_ids ordered by created_at DESC."""
+        """Return deduplicated (records, total_matching) across BOTH collections ordered by created_at DESC."""
         seen: set[str] = set()
         deduped: list[str] = []
         for raw in interaction_ids:
@@ -339,18 +448,31 @@ class TelemetryStore:
 
         safe_limit = max(1, int(limit))
         mongo_filter = {"interaction_id": {"$in": deduped}}
-        total_matching = int(await self.collection.count_documents(mongo_filter))
-        if total_matching == 0:
-            return [], 0
 
-        cursor = (
-            self.collection.find(mongo_filter)
-            .sort("created_at", DESCENDING)
-            .limit(safe_limit)
+        async def _fetch(col: Any, rt: TelemetryRecordType) -> list[TelemetryRecord]:
+            docs = await col.find(mongo_filter).sort("created_at", DESCENDING).to_list(length=safe_limit)
+            return [_doc_to_record(doc, default_record_type=rt) for doc in docs]
+
+        (log_count, err_count, log_records, err_records) = await asyncio.gather(
+            self.logs_collection.count_documents(mongo_filter),
+            self.errors_collection.count_documents(mongo_filter),
+            _fetch(self.logs_collection, "log"),
+            _fetch(self.errors_collection, "error"),
         )
-        raw_docs = await cursor.to_list(length=safe_limit)
-        records = [_doc_to_record(doc) for doc in raw_docs]
-        return records, total_matching
+
+        # Deduplicate defensively across collections by interaction_id
+        merged_by_id: dict[str, TelemetryRecord] = {}
+        for rec in log_records:
+            merged_by_id[rec.interaction_id] = rec
+        for rec in err_records:
+            merged_by_id.setdefault(rec.interaction_id, rec)
+
+        merged = sorted(
+            merged_by_id.values(),
+            key=lambda r: _record_sort_key(r.created_at, r.interaction_id),
+        )
+        total_matching = int(log_count) + int(err_count)
+        return merged[:safe_limit], max(total_matching, len(merged))
 
     async def list_records(
         self,
@@ -359,19 +481,19 @@ class TelemetryStore:
         page: int = 1,
         page_size: int = 25,
     ) -> TelemetryListResponse:
-        """Return a paginated, descending-ordered list of compact TelemetryListItems."""
+        """Return a paginated, descending-ordered list merged across target collection(s)."""
         safe_page = max(1, int(page))
         safe_page_size = max(1, min(100, int(page_size)))
+        targets = self._target_collections(filters)
         mongo_filter = build_mongo_filter(filters)
-
-        total = int(await self.collection.count_documents(mongo_filter))
-        total_pages = math.ceil(total / safe_page_size) if total > 0 else 0
         skip = (safe_page - 1) * safe_page_size
 
         projection = {
             "_id": 0,
             "interaction_id": 1,
             "created_at": 1,
+            "record_type": 1,
+            "origin": 1,
             "source": 1,
             "session_key": 1,
             "user_id_hash": 1,
@@ -387,17 +509,52 @@ class TelemetryStore:
             "query_truncated": 1,
             "response_truncated": 1,
         }
-        cursor = (
-            self.collection.find(mongo_filter, projection)
-            .sort("created_at", DESCENDING)
-            .skip(skip)
-            .limit(safe_page_size)
-        )
-        raw_docs = await cursor.to_list(length=safe_page_size)
-        items = [_doc_to_list_item(doc) for doc in raw_docs]
+
+        if len(targets) == 1:
+            rt, col = targets[0]
+            total = int(await col.count_documents(mongo_filter))
+            total_pages = math.ceil(total / safe_page_size) if total > 0 else 0
+            cursor = (
+                col.find(mongo_filter, projection)
+                .sort("created_at", DESCENDING)
+                .skip(skip)
+                .limit(safe_page_size)
+            )
+            raw_docs = await cursor.to_list(length=safe_page_size)
+            items = [_doc_to_list_item(doc, default_record_type=rt) for doc in raw_docs]
+            return TelemetryListResponse(
+                items=items,
+                total=total,
+                page=safe_page,
+                page_size=safe_page_size,
+                total_pages=total_pages,
+            )
+
+        fetch_limit = skip + safe_page_size
+
+        async def _query_one(rt: TelemetryRecordType, col: Any) -> tuple[int, list[TelemetryListItem]]:
+            count = int(await col.count_documents(mongo_filter))
+            if count == 0:
+                return 0, []
+            docs = (
+                await col.find(mongo_filter, projection)
+                .sort("created_at", DESCENDING)
+                .limit(fetch_limit)
+                .to_list(length=fetch_limit)
+            )
+            return count, [_doc_to_list_item(doc, default_record_type=rt) for doc in docs]
+
+        results = await asyncio.gather(*(_query_one(rt, col) for rt, col in targets))
+        total = sum(count for count, _ in results)
+        total_pages = math.ceil(total / safe_page_size) if total > 0 else 0
+        merged_items: list[TelemetryListItem] = []
+        for _, batch in results:
+            merged_items.extend(batch)
+        merged_items.sort(key=lambda item: _record_sort_key(item.created_at, item.interaction_id))
+        page_items = merged_items[skip : skip + safe_page_size]
 
         return TelemetryListResponse(
-            items=items,
+            items=page_items,
             total=total,
             page=safe_page,
             page_size=safe_page_size,
@@ -405,159 +562,87 @@ class TelemetryStore:
         )
 
     async def get_summary(self, filters: TelemetryFilters | None = None) -> TelemetrySummary:
-        """Calculate aggregated KPIs using $facet with $percentile and Python fallback."""
+        """Calculate exact aggregated KPIs across target collection(s) including log_count, error_count, origin_counts."""
+        targets = self._target_collections(filters)
         mongo_filter = build_mongo_filter(filters)
 
-        pipeline: list[dict[str, Any]] = [
-            {"$match": mongo_filter},
-            {
-                "$facet": {
-                    "stats": [
-                        {
-                            "$group": {
-                                "_id": None,
-                                "total_interactions": {"$sum": 1},
-                                "avg_latency_ms": {"$avg": "$latency_ms"},
-                                "guardrail_triggered_count": {
-                                    "$sum": {"$cond": [{"$eq": ["$guardrail_triggered", True]}, 1, 0]}
-                                },
-                                "error_fallback_count": {
-                                    "$sum": {
-                                        "$cond": [
-                                            {"$in": ["$decision", list(ERROR_FALLBACK_DECISIONS)]},
-                                            1,
-                                            0,
-                                        ]
-                                    }
-                                },
-                            }
-                        }
-                    ],
-                    "timeout_risk": [
-                        {"$group": {"_id": "$timeout_risk", "count": {"$sum": 1}}}
-                    ],
-                    "decisions": [
-                        {"$group": {"_id": "$decision", "count": {"$sum": 1}}}
-                    ],
-                    "sources": [
-                        {"$group": {"_id": "$source", "count": {"$sum": 1}}}
-                    ],
-                    "p95": [
-                        {"$match": {"latency_ms": {"$ne": None}}},
-                        {
-                            "$group": {
-                                "_id": None,
-                                "p95": {
-                                    "$percentile": {
-                                        "input": "$latency_ms",
-                                        "p": [0.95],
-                                        "method": "approximate",
-                                    }
-                                },
-                            }
-                        },
-                    ],
-                }
-            },
-        ]
-
-        try:
-            agg_cursor = self.collection.aggregate(pipeline)
-            results = await agg_cursor.to_list(length=1)
-            facet = results[0] if results else {}
-            stats_list = facet.get("stats") or []
-            stats = stats_list[0] if stats_list else {}
-            total = int(stats.get("total_interactions") or 0)
-            avg_raw = stats.get("avg_latency_ms")
-            avg_latency = round(float(avg_raw), 2) if avg_raw is not None else None
-            guardrail_count = int(stats.get("guardrail_triggered_count") or 0)
-            error_count = int(stats.get("error_fallback_count") or 0)
-
-            timeout_risk_counts = {"ok": 0, "warning": 0, "critical": 0}
-            for row in facet.get("timeout_risk") or []:
-                key = str(row.get("_id") or "ok")
-                timeout_risk_counts[key] = int(row.get("count") or 0)
-
-            decision_counts = {
-                str(row.get("_id")): int(row.get("count") or 0)
-                for row in facet.get("decisions") or []
-                if row.get("_id") is not None
-            }
-            source_counts = {
-                str(row.get("_id")): int(row.get("count") or 0)
-                for row in facet.get("sources") or []
-                if row.get("_id") is not None
-            }
-
-            p95_latency: float | None = None
-            p95_rows = facet.get("p95") or []
-            if p95_rows and isinstance(p95_rows[0].get("p95"), list) and p95_rows[0]["p95"]:
-                raw_p95 = p95_rows[0]["p95"][0]
-                if raw_p95 is not None:
-                    p95_latency = round(float(raw_p95), 2)
-
-            error_rate = round((error_count / total) * 100.0, 2) if total > 0 else 0.0
-            return TelemetrySummary(
-                total_interactions=total,
-                avg_latency_ms=avg_latency,
-                p95_latency_ms=p95_latency,
-                error_fallback_count=error_count,
-                error_fallback_rate=error_rate,
-                guardrail_triggered_count=guardrail_count,
-                timeout_risk_counts=timeout_risk_counts,
-                decision_counts=decision_counts,
-                source_counts=source_counts,
-            )
-        except Exception:
-            # Fallback for MongoDB < 7.0 (no $percentile) or in-memory test doubles
-            return await self._get_summary_python_fallback(mongo_filter)
-
-    async def _get_summary_python_fallback(self, mongo_filter: dict[str, Any]) -> TelemetrySummary:
         projection = {
             "_id": 0,
+            "record_type": 1,
+            "origin": 1,
             "latency_ms": 1,
             "decision": 1,
             "source": 1,
             "timeout_risk": 1,
             "guardrail_triggered": 1,
         }
-        docs = await self.collection.find(mongo_filter, projection).to_list(length=None)
-        total = len(docs)
+
+        async def _fetch_docs(rt: TelemetryRecordType, col: Any) -> list[tuple[TelemetryRecordType, dict[str, Any]]]:
+            docs = await col.find(mongo_filter, projection).to_list(length=None)
+            return [(rt, doc) for doc in docs]
+
+        batches = await asyncio.gather(*(_fetch_docs(rt, col) for rt, col in targets))
+        all_docs = [item for batch in batches for item in batch]
+
+        total = len(all_docs)
+        log_count = 0
+        error_count = 0
         latencies: list[float] = []
         guardrail_count = 0
-        error_count = 0
-        timeout_risk_counts = {"ok": 0, "warning": 0, "critical": 0}
+        error_fallback_count = 0
+        timeout_risk_counts: dict[str, int] = {"ok": 0, "warning": 0, "critical": 0}
         decision_counts: dict[str, int] = {}
+        origin_counts: dict[str, int] = {}
         source_counts: dict[str, int] = {}
 
-        for doc in docs:
+        for default_rt, doc in all_docs:
+            rt = str(doc.get("record_type") or default_rt)
+            if rt == "error":
+                error_count += 1
+            else:
+                log_count += 1
+
+            origin = str(
+                doc.get("origin")
+                or ("error_agent_api" if rt == "error" else "log_interaction")
+            )
+            origin_counts[origin] = origin_counts.get(origin, 0) + 1
+
             lat = doc.get("latency_ms")
             if isinstance(lat, (int, float)) and not isinstance(lat, bool):
                 latencies.append(float(lat))
             if doc.get("guardrail_triggered"):
                 guardrail_count += 1
+
             decision = str(doc.get("decision") or "unknown")
             decision_counts[decision] = decision_counts.get(decision, 0) + 1
-            if decision in ERROR_FALLBACK_DECISIONS:
-                error_count += 1
-            source = str(doc.get("source") or "discord")
-            source_counts[source] = source_counts.get(source, 0) + 1
+            if rt == "error" or decision in ERROR_FALLBACK_DECISIONS:
+                error_fallback_count += 1
+
+            raw_source = doc.get("source")
+            if raw_source:
+                source = str(raw_source)
+                source_counts[source] = source_counts.get(source, 0) + 1
+
             risk = str(doc.get("timeout_risk") or "ok")
             timeout_risk_counts[risk] = timeout_risk_counts.get(risk, 0) + 1
 
         avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else None
         p95_latency = _compute_p95(latencies)
-        error_rate = round((error_count / total) * 100.0, 2) if total > 0 else 0.0
+        error_rate = round((error_fallback_count / total) * 100.0, 2) if total > 0 else 0.0
 
         return TelemetrySummary(
             total_interactions=total,
+            log_count=log_count,
+            error_count=error_count,
             avg_latency_ms=avg_latency,
             p95_latency_ms=p95_latency,
-            error_fallback_count=error_count,
+            error_fallback_count=error_fallback_count,
             error_fallback_rate=error_rate,
             guardrail_triggered_count=guardrail_count,
             timeout_risk_counts=timeout_risk_counts,
             decision_counts=decision_counts,
+            origin_counts=origin_counts,
             source_counts=source_counts,
         )
 
@@ -567,20 +652,33 @@ class TelemetryStore:
         *,
         limit: int = 5000,
     ) -> tuple[list[TelemetryRecord], int, bool]:
-        """Return (records, total_matching, truncated) ordered by created_at DESC."""
+        """Return (records, total_matching, truncated) ordered by created_at DESC across target collection(s)."""
         safe_limit = max(1, int(limit))
+        targets = self._target_collections(filters)
         mongo_filter = build_mongo_filter(filters)
-        total_matching = int(await self.collection.count_documents(mongo_filter))
+
+        async def _export_one(rt: TelemetryRecordType, col: Any) -> tuple[int, list[TelemetryRecord]]:
+            count = int(await col.count_documents(mongo_filter))
+            if count == 0:
+                return 0, []
+            docs = (
+                await col.find(mongo_filter)
+                .sort("created_at", DESCENDING)
+                .limit(safe_limit)
+                .to_list(length=safe_limit)
+            )
+            return count, [_doc_to_record(doc, default_record_type=rt) for doc in docs]
+
+        results = await asyncio.gather(*(_export_one(rt, col) for rt, col in targets))
+        total_matching = sum(count for count, _ in results)
         if total_matching == 0:
             return [], 0, False
 
-        cursor = (
-            self.collection.find(mongo_filter)
-            .sort("created_at", DESCENDING)
-            .limit(safe_limit)
-        )
-        raw_docs = await cursor.to_list(length=safe_limit)
-        records = [_doc_to_record(doc) for doc in raw_docs]
+        merged: list[TelemetryRecord] = []
+        for _, batch in results:
+            merged.extend(batch)
+        merged.sort(key=lambda r: _record_sort_key(r.created_at, r.interaction_id))
+        records = merged[:safe_limit]
         truncated = total_matching > safe_limit
         return records, total_matching, truncated
 

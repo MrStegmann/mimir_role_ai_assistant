@@ -1,5 +1,26 @@
 import { ApiError, apiFetch } from "./client";
 
+export type TelemetryRecordType = "log" | "error";
+export type TelemetryOrigin =
+  | "log_interaction"
+  | "log_agent_api"
+  | "error_agent_api"
+  | "error_discord_bot"
+  | "error_backoffice";
+export const ORIGIN_TO_RECORD_TYPE: Record<TelemetryOrigin, TelemetryRecordType> = {
+  log_interaction: "log",
+  log_agent_api: "log",
+  error_agent_api: "error",
+  error_discord_bot: "error",
+  error_backoffice: "error",
+};
+export const TELEMETRY_ORIGINS: TelemetryOrigin[] = [
+  "log_interaction",
+  "log_agent_api",
+  "error_agent_api",
+  "error_discord_bot",
+  "error_backoffice",
+];
 export type TelemetrySource = "discord" | "backoffice";
 export type TelemetryTimeoutRisk = "ok" | "warning" | "critical";
 export type TelemetryExportFormat = "csv" | "json" | "md";
@@ -13,7 +34,9 @@ export interface TelemetrySourceRef {
 export interface TelemetryRecord {
   interaction_id: string;
   created_at: string;
-  source: TelemetrySource;
+  record_type: TelemetryRecordType;
+  origin: TelemetryOrigin;
+  source?: TelemetrySource | null;
   session_key: string;
   user_id_hash?: string | null;
   query: string;
@@ -46,7 +69,9 @@ export interface TelemetryRecord {
 export interface TelemetryListItem {
   interaction_id: string;
   created_at: string;
-  source: TelemetrySource;
+  record_type: TelemetryRecordType;
+  origin: TelemetryOrigin;
+  source?: TelemetrySource | null;
   session_key: string;
   user_id_hash?: string | null;
   query_preview: string;
@@ -72,6 +97,8 @@ export interface TelemetryListResponse {
 
 export interface TelemetrySummary {
   total_interactions: number;
+  log_count: number;
+  error_count: number;
   avg_latency_ms?: number | null;
   p95_latency_ms?: number | null;
   error_fallback_count: number;
@@ -79,12 +106,15 @@ export interface TelemetrySummary {
   guardrail_triggered_count: number;
   timeout_risk_counts: Record<string, number>;
   decision_counts: Record<string, number>;
+  origin_counts: Record<string, number>;
   source_counts: Record<string, number>;
 }
 
 export interface TelemetryFilterParams {
   from_date?: string;
   to_date?: string;
+  record_type?: "all" | TelemetryRecordType;
+  origin?: TelemetryOrigin | "";
   source?: TelemetrySource | "";
   decision?: string;
   timeout_risk?: TelemetryTimeoutRisk | "";
@@ -105,6 +135,10 @@ function buildFilterSearchParams(filters: TelemetryFilterParams): URLSearchParam
   const params = new URLSearchParams();
   if (filters.from_date) params.set("from_date", filters.from_date);
   if (filters.to_date) params.set("to_date", filters.to_date);
+  if (filters.record_type && filters.record_type !== "all") {
+    params.set("record_type", filters.record_type);
+  }
+  if (filters.origin) params.set("origin", filters.origin);
   if (filters.source) params.set("source", filters.source);
   if (filters.decision) params.set("decision", filters.decision);
   if (filters.timeout_risk) params.set("timeout_risk", filters.timeout_risk);
@@ -236,4 +270,29 @@ export async function exportTelemetrySelection(
 
   const fallbackBase = format === "md" ? "reporte-telemetria-dmai" : "telemetria-seleccion-dmai";
   return triggerTelemetryDownload(response, format, fallbackBase);
+}
+
+export async function reportBackofficeError(payload: {
+  message: string;
+  detail?: string;
+  error_code?: string;
+  session_key?: string;
+}): Promise<void> {
+  try {
+    await fetch("/admin/telemetry/events", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        origin: "error_backoffice",
+        source: "backoffice",
+        message: payload.message.slice(0, 8000),
+        detail: payload.detail?.slice(0, 16000),
+        error_code: payload.error_code?.slice(0, 100),
+        session_key: payload.session_key?.slice(0, 200),
+      }),
+    });
+  } catch {
+    // Fire-and-forget: never block or crash the Backoffice UI
+  }
 }

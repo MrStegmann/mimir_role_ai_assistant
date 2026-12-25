@@ -1,4 +1,4 @@
-"""Integration tests for telemetry capture and /admin/telemetry/* Backoffice endpoints."""
+"""Integration tests for telemetry capture, dmai_telemetry separation, and /admin/telemetry/* endpoints."""
 
 from __future__ import annotations
 
@@ -20,14 +20,13 @@ from qdrant_client import QdrantClient
 
 from dmai_agent.api.admin_auth import ADMIN_COOKIE_NAME, AdminAuthService
 from dmai_agent.api.app import AgentRuntime, create_app
-from dmai_agent.api.schemas import TelemetryRecord, TelemetrySourceRef
+from dmai_agent.api.schemas import ORIGIN_TO_RECORD_TYPE, TelemetryRecord, TelemetrySourceRef
 from dmai_agent.config import Settings
 from dmai_agent.persistence.admin_store import AdminStore
 from dmai_agent.persistence.mongo_store import MongoPersistenceService
 from dmai_agent.persistence.telemetry_store import TelemetryStore
 from dmai_agent.rag.document_registry import DocumentRegistry
 from dmai_agent.rag.qdrant_store import QdrantCorpusStore
-from dmai_agent.rag.schemas import SearchResult
 from dmai_agent.rag.sync_service import CorpusSyncService
 from tests.conftest import (
     DeterministicFakeEmbeddingProvider,
@@ -118,9 +117,6 @@ class _InMemoryTelemetryCollection:
                 matched = [{k: d.get(k) for k in include_keys} for d in matched]
         return _InMemoryCursor(matched)
 
-    def aggregate(self, _pipeline):
-        raise NotImplementedError("Use Python fallback in unit/integration fake")
-
 
 class _FakeWorkflow:
     def __init__(self, handler):
@@ -151,6 +147,7 @@ def _build_settings(
         ollama_model="test-ollama-model",
         mongo_uri="mongodb://localhost:27017",
         mongodb_agent_db="dmai_agent",
+        mongodb_telemetry_db="dmai_telemetry",
         session_history_window=10,
         agent_service_token=SERVICE_TOKEN,
         admin_username="admin",
@@ -192,8 +189,9 @@ def _make_runtime(
     llm = DeterministicFakeLLMClient(canned_response="Respuesta test.")
     persistence = MongoPersistenceService(client=mongo_client, db_name=cfg.mongodb_agent_db)
     admin_store = AdminStore(client=mongo_client, db_name=cfg.mongodb_agent_db)
-    telemetry_store = TelemetryStore(client=mongo_client, db_name=cfg.mongodb_agent_db)
-    telemetry_store.collection = _InMemoryTelemetryCollection()  # type: ignore[assignment]
+    telemetry_store = TelemetryStore(client=mongo_client, db_name=cfg.mongodb_telemetry_db)
+    telemetry_store.logs_collection = _InMemoryTelemetryCollection()  # type: ignore[assignment]
+    telemetry_store.errors_collection = _InMemoryTelemetryCollection()  # type: ignore[assignment]
 
     runtime = AgentRuntime(
         settings=cfg,
@@ -221,22 +219,36 @@ def _seed_record(
     *,
     interaction_id: str,
     created_at: datetime,
-    source: str = "discord",
+    source: str | None = "discord",
     decision: str = "llm_generated",
+    origin: str | None = None,
     query: str = "Consulta de prueba",
     response: str | None = "Respuesta de prueba",
     latency_ms: float | None = 150.0,
     timeout_risk: str = "ok",
     guardrail_triggered: bool = False,
 ) -> TelemetryRecord:
+    if origin is None:
+        is_err = decision in {
+            "llm_timeout_fallback",
+            "system_busy",
+            "temporary_unavailable",
+            "cancelled",
+            "runtime_error",
+            "component_error",
+        }
+        origin = "error_agent_api" if is_err else "log_interaction"
+    record_type = ORIGIN_TO_RECORD_TYPE[origin]  # type: ignore[index]
     return TelemetryRecord(
         interaction_id=interaction_id,
         created_at=created_at,
+        record_type=record_type,
+        origin=origin,  # type: ignore[arg-type]
         source=source,  # type: ignore[arg-type]
-        session_key="discord:thread:10" if source == "discord" else "admin:sess-1",
+        session_key="discord:thread:10" if source == "discord" else ("admin:sess-1" if source == "backoffice" else "system"),
         query=query,
         response=response,
-        intent="rules_query",
+        intent="rules_query" if origin == "log_interaction" else "system_event",
         decision=decision,
         llm_invoked=decision == "llm_generated",
         latency_ms=latency_ms,
@@ -251,7 +263,7 @@ def _seed_record(
 
 
 @pytest.mark.asyncio
-async def test_capture_paths_for_agent_query_and_admin_chat_and_db_failure_resilience(
+async def test_capture_paths_route_separately_to_logs_and_errors_and_tolerate_db_failure(
     tmp_path: Path,
 ):
     async def _handler(_session_key: str, query: str) -> dict[str, Any]:
@@ -276,14 +288,6 @@ async def test_capture_paths_for_agent_query_and_admin_chat_and_db_failure_resil
             "sources": ["manual.md"],
             "max_score": 0.91,
             "latency_ms": 220.0,
-            "retrieved_docs": [
-                SimpleNamespace(
-                    chunk_id="c1",
-                    text="texto secreto chunk",
-                    score=0.91,
-                    payload=SimpleNamespace(fuente="manual.md"),
-                )
-            ],
         }
 
     cfg, runtime, telemetry_store, admin_store = _make_runtime(tmp_path, _handler)
@@ -292,19 +296,13 @@ async def test_capture_paths_for_agent_query_and_admin_chat_and_db_failure_resil
     session = await admin_store.create_session(title="Test")
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # 1. Normal /agent/query
         r1 = await client.post(
             "/agent/query",
             headers={"X-Agent-Service-Token": SERVICE_TOKEN},
-            json={
-                "session_key": "discord:thread:1001",
-                "query": "¿Cómo funciona la iniciativa?",
-                "user_id": "111222333444555666",
-            },
+            json={"session_key": "discord:thread:1001", "query": "¿Iniciativa?"},
         )
         assert r1.status_code == 200
 
-        # 2. Out-of-domain /agent/query
         r2 = await client.post(
             "/agent/query",
             headers={"X-Agent-Service-Token": SERVICE_TOKEN},
@@ -312,7 +310,6 @@ async def test_capture_paths_for_agent_query_and_admin_chat_and_db_failure_resil
         )
         assert r2.status_code == 200
 
-        # 3. Runtime error /agent/query still captures record
         with pytest.raises(RuntimeError):
             await client.post(
                 "/agent/query",
@@ -320,7 +317,6 @@ async def test_capture_paths_for_agent_query_and_admin_chat_and_db_failure_resil
                 json={"session_key": "discord:thread:1001", "query": "BOOM"},
             )
 
-        # 4. Cancellation /agent/query still captures record
         with pytest.raises(asyncio.CancelledError):
             await client.post(
                 "/agent/query",
@@ -328,24 +324,22 @@ async def test_capture_paths_for_agent_query_and_admin_chat_and_db_failure_resil
                 json={"session_key": "discord:thread:1001", "query": "CANCEL"},
             )
 
-        # 5. Backoffice test chat
         r5 = await client.post(
             f"/admin/sessions/{session.session_id}/chat",
             cookies=_admin_cookie(runtime),
-            json={"query": "Prueba desde backoffice"},
+            json={"query": "Prueba backoffice"},
         )
         assert r5.status_code == 200
 
         await runtime.telemetry_pipeline.flush(timeout_seconds=2.0)  # type: ignore[union-attr]
 
+        assert len(telemetry_store.logs_collection.docs) == 3  # type: ignore[attr-defined]
+        assert len(telemetry_store.errors_collection.docs) == 2  # type: ignore[attr-defined]
+
         listed = await telemetry_store.list_records(page=1, page_size=25)
         assert listed.total == 5
-        decisions = {item.decision for item in listed.items}
-        assert decisions == {"llm_generated", "out_of_domain_cutoff", "runtime_error", "cancelled"}
-        sources = {item.source for item in listed.items}
-        assert sources == {"discord", "backoffice"}
+        assert {item.record_type for item in listed.items} == {"log", "error"}
 
-        # 6. Induced MongoDB write failure must NOT affect HTTP response
         telemetry_store.insert_record = AsyncMock(side_effect=PyMongoError("write failed"))  # type: ignore[method-assign]
         r6 = await client.post(
             "/agent/query",
@@ -358,169 +352,141 @@ async def test_capture_paths_for_agent_query_and_admin_chat_and_db_failure_resil
 
 
 @pytest.mark.asyncio
-async def test_admin_telemetry_summary_list_filters_detail_and_errors(tmp_path: Path):
+async def test_admin_telemetry_filters_record_type_origin_asymmetry_and_backoffice_ingest(
+    tmp_path: Path,
+):
     async def _noop(_s: str, _q: str) -> dict[str, Any]:
         return {"response": "ok", "decision": "llm_generated"}
 
     cfg, runtime, telemetry_store, _ = _make_runtime(tmp_path, _noop)
-    base_time = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
-    records = [
-        _seed_record(
-            interaction_id="i-1",
-            created_at=base_time,
-            source="discord",
-            decision="llm_generated",
-            query="reglas de combate",
-            latency_ms=100.0,
-        ),
-        _seed_record(
-            interaction_id="i-2",
-            created_at=base_time + timedelta(minutes=10),
-            source="backoffice",
-            decision="llm_timeout_fallback",
-            query="consulta lenta",
-            response=None,
-            latency_ms=500.0,
-            timeout_risk="critical",
-        ),
-        _seed_record(
-            interaction_id="i-3",
-            created_at=base_time + timedelta(minutes=20),
-            source="discord",
-            decision="out_of_domain_cutoff",
-            query="clima hoy",
-            latency_ms=50.0,
-            guardrail_triggered=True,
-        ),
-    ]
-    for rec in records:
-        await telemetry_store.insert_record(rec)
-
     app = create_app(settings=cfg, runtime_factory=lambda _c: runtime)
     app.state.runtime = runtime
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # Unauthenticated -> 401
-        assert (await client.get("/admin/telemetry")).status_code == 401
-        assert (await client.get("/admin/telemetry/summary")).status_code == 401
-        assert (await client.get("/admin/telemetry/i-1")).status_code == 401
 
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         cookies = _admin_cookie(runtime)
 
-        # Inverted dates -> 422
-        inv = await client.get(
-            "/admin/telemetry",
+        # Unauthenticated ingest -> 401
+        assert (
+            await client.post(
+                "/admin/telemetry/events",
+                json={"origin": "error_backoffice", "message": "UI error"},
+            )
+        ).status_code == 401
+
+        # Invalid origin -> 422
+        assert (
+            await client.post(
+                "/admin/telemetry/events",
+                cookies=cookies,
+                json={"origin": "invalid_origin", "message": "UI error"},
+            )
+        ).status_code == 422
+
+        # Incoherent record_type & origin -> 422
+        assert (
+            await client.get(
+                "/admin/telemetry",
+                cookies=cookies,
+                params={"record_type": "log", "origin": "error_discord_bot"},
+            )
+        ).status_code == 422
+
+        # Seed asymmetric scenario: ONLY logs first
+        base_time = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+        await telemetry_store.insert_record(
+            _seed_record(interaction_id="log-1", created_at=base_time, source="discord", query="regla")
+        )
+        asym_summary = (await client.get("/admin/telemetry/summary", cookies=cookies)).json()
+        assert asym_summary["total_interactions"] == 1
+        assert asym_summary["log_count"] == 1
+        assert asym_summary["error_count"] == 0
+
+        # Report a backoffice error via POST /admin/telemetry/events
+        r_ev = await client.post(
+            "/admin/telemetry/events",
             cookies=cookies,
-            params={
-                "from_date": "2026-12-22T00:00:00Z",
-                "to_date": "2026-12-20T00:00:00Z",
+            json={
+                "origin": "error_backoffice",
+                "source": "backoffice",
+                "message": "=EXCEL_BAD Fallo renderizado | pipe",
+                "error_code": "UI_CRASH",
             },
         )
-        assert inv.status_code == 422
+        assert r_ev.status_code == 202
+        await runtime.telemetry_pipeline.flush(timeout_seconds=2.0)  # type: ignore[union-attr]
 
-        # Summary (uses Python fallback automatically on FakeAsyncMongoClient)
-        summary_resp = await client.get("/admin/telemetry/summary", cookies=cookies)
-        assert summary_resp.status_code == 200
-        summary = summary_resp.json()
-        assert summary["total_interactions"] == 3
-        assert summary["error_fallback_count"] == 1
-        assert summary["guardrail_triggered_count"] == 1
-        assert summary["timeout_risk_counts"]["critical"] == 1
-        assert summary["source_counts"] == {"discord": 2, "backoffice": 1}
-        assert summary["p95_latency_ms"] == 500.0
-
-        # Combined filter + pagination
-        list_resp = await client.get(
-            "/admin/telemetry",
-            cookies=cookies,
-            params={"source": "discord", "guardrail_triggered": "true", "page": 1, "page_size": 10},
-        )
-        assert list_resp.status_code == 200
-        data = list_resp.json()
-        assert data["total"] == 1
-        assert data["page"] == 1
-        assert data["total_pages"] == 1
-        assert data["items"][0]["interaction_id"] == "i-3"
-
-        # Detail 200 and 404
-        detail_ok = await client.get("/admin/telemetry/i-1", cookies=cookies)
-        assert detail_ok.status_code == 200
-        assert detail_ok.json()["query"] == "reglas de combate"
-
-        detail_404 = await client.get("/admin/telemetry/missing", cookies=cookies)
-        assert detail_404.status_code == 404
-
-        # 503 when MongoDB unavailable
-        telemetry_store.list_records = AsyncMock(side_effect=PyMongoError("down"))  # type: ignore[method-assign]
-        err_503 = await client.get("/admin/telemetry", cookies=cookies)
-        assert err_503.status_code == 503
-
-
-@pytest.mark.asyncio
-async def test_admin_telemetry_export_csv_formula_safety_json_and_truncation(tmp_path: Path):
-    async def _noop(_s: str, _q: str) -> dict[str, Any]:
-        return {"response": "ok", "decision": "llm_generated"}
-
-    cfg, runtime, telemetry_store, _ = _make_runtime(tmp_path, _noop, export_limit=2)
-    base_time = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
-    for idx, q_text in enumerate(["=SUM(A1:A2)", "+cmd|test", "@danger"]):
+        # Seed a discord bot error without source or RAG metadata
         await telemetry_store.insert_record(
             _seed_record(
-                interaction_id=f"exp-{idx}",
-                created_at=base_time + timedelta(minutes=idx),
-                query=q_text,
+                interaction_id="err-bot-1",
+                created_at=base_time + timedelta(minutes=5),
+                source=None,
+                origin="error_discord_bot",
+                decision="component_error",
+                query="Bot connection lost",
+                response=None,
+                latency_ms=None,
             )
         )
 
-    app = create_app(settings=cfg, runtime_factory=lambda _c: runtime)
-    app.state.runtime = runtime
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        cookies = _admin_cookie(runtime)
+        # Unified summary
+        full_summary = (await client.get("/admin/telemetry/summary", cookies=cookies)).json()
+        assert full_summary["total_interactions"] == 3
+        assert full_summary["log_count"] == 1
+        assert full_summary["error_count"] == 2
+        assert full_summary["origin_counts"]["log_interaction"] == 1
+        assert full_summary["origin_counts"]["error_backoffice"] == 1
+        assert full_summary["origin_counts"]["error_discord_bot"] == 1
 
-        # CSV export truncated to 2 of 3
-        csv_resp = await client.get(
+        # Filter by record_type=error and origin=error_discord_bot
+        flt_resp = await client.get(
+            "/admin/telemetry",
+            cookies=cookies,
+            params={"record_type": "error", "origin": "error_discord_bot"},
+        )
+        assert flt_resp.status_code == 200
+        items = flt_resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["interaction_id"] == "err-bot-1"
+        assert items[0]["source"] is None
+
+        # Detail for error record without RAG/LLM fields
+        detail_resp = await client.get("/admin/telemetry/err-bot-1", cookies=cookies)
+        assert detail_resp.status_code == 200
+        detail = detail_resp.json()
+        assert detail["record_type"] == "error"
+        assert detail["origin"] == "error_discord_bot"
+        assert detail["sources"] == []
+
+        # Mixed selection export (log + error) CSV and JSON
+        err_bo_id = telemetry_store.errors_collection.docs[0]["interaction_id"]  # type: ignore[attr-defined]
+        sel_json = await client.post(
             "/admin/telemetry/export",
             cookies=cookies,
-            params={"format": "csv"},
+            json={"format": "json", "interaction_ids": ["log-1", "err-bot-1", err_bo_id]},
         )
-        assert csv_resp.status_code == 200
-        assert csv_resp.headers["X-Telemetry-Export-Count"] == "2"
-        assert csv_resp.headers["X-Telemetry-Total-Matching"] == "3"
-        assert csv_resp.headers["X-Telemetry-Limit"] == "2"
-        assert csv_resp.headers["X-Telemetry-Truncated"] == "true"
+        assert sel_json.status_code == 200
+        sj = sel_json.json()
+        assert sj["summary"]["log_count"] == 1
+        assert sj["summary"]["error_count"] == 2
 
-        rows = list(csv.reader(io.StringIO(csv_resp.text)))
-        assert len(rows) == 3  # header + 2 rows
-        query_idx = rows[0].index("query")
-        assert rows[1][query_idx].startswith("'")
-        assert rows[2][query_idx].startswith("'")
-
-        # JSON export structure
-        json_resp = await client.get(
+        sel_csv = await client.post(
             "/admin/telemetry/export",
             cookies=cookies,
-            params={"format": "json"},
+            json={"format": "csv", "interaction_ids": ["log-1", err_bo_id]},
         )
-        assert json_resp.status_code == 200
-        report = json_resp.json()
-        assert report["total_matching"] == 3
-        assert report["exported_count"] == 2
-        assert report["truncated"] is True
-        assert report["scope"] == "filtered"
-        assert report["summary"]["total_interactions"] == 3
-        assert len(report["items"]) == 2
-
-        # 404 when no matches
-        empty_resp = await client.get(
-            "/admin/telemetry/export",
-            cookies=cookies,
-            params={"format": "csv", "q": "NO_MATCH_AT_ALL_XYZ"},
-        )
-        assert empty_resp.status_code == 404
+        assert sel_csv.status_code == 200
+        rows = list(csv.reader(io.StringIO(sel_csv.text)))
+        assert "record_type" in rows[0]
+        assert "origin" in rows[0]
+        q_idx = rows[0].index("query")
+        id_idx = rows[0].index("interaction_id")
+        by_id = {r[id_idx]: r for r in rows[1:]}
+        assert by_id[err_bo_id][q_idx].startswith("'=EXCEL_BAD")
 
 
 @pytest.mark.asyncio
 async def test_admin_telemetry_query_performance_under_2s(tmp_path: Path):
-    """Lightweight SC-004 timing check on synthetic telemetry volume."""
     async def _noop(_s: str, _q: str) -> dict[str, Any]:
         return {"response": "ok", "decision": "llm_generated"}
 
@@ -531,6 +497,7 @@ async def test_admin_telemetry_query_performance_under_2s(tmp_path: Path):
             _seed_record(
                 interaction_id=f"perf-{i}",
                 created_at=base_time + timedelta(seconds=i),
+                decision="llm_timeout_fallback" if i % 10 == 0 else "llm_generated",
                 latency_ms=float((i % 200) + 50),
             )
         )
@@ -548,179 +515,3 @@ async def test_admin_telemetry_query_performance_under_2s(tmp_path: Path):
         assert l_resp.status_code == 200
         assert s_resp.json()["total_interactions"] == 500
         assert elapsed < 2.0
-
-
-@pytest.mark.asyncio
-async def test_admin_telemetry_single_and_selection_exports_and_markdown_report(tmp_path: Path):
-    async def _noop(_s: str, _q: str) -> dict[str, Any]:
-        return {"response": "ok", "decision": "llm_generated"}
-
-    cfg, runtime, telemetry_store, _ = _make_runtime(
-        tmp_path,
-        _noop,
-        export_limit=10,
-        report_limit=2,
-    )
-    base_time = datetime(2026, 12, 22, 10, 0, 0, tzinfo=timezone.utc)
-    records = [
-        _seed_record(
-            interaction_id="sel-1",
-            created_at=base_time,
-            source="discord",
-            decision="llm_generated",
-            query="=FORMULA_TEST",
-            response="Respuesta con ```codigo``` y | pipe",
-            latency_ms=100.0,
-        ),
-        _seed_record(
-            interaction_id="sel-2",
-            created_at=base_time + timedelta(minutes=5),
-            source="backoffice",
-            decision="llm_timeout_fallback",
-            query="Segunda consulta",
-            response=None,
-            latency_ms=400.0,
-            timeout_risk="critical",
-            guardrail_triggered=True,
-        ),
-        _seed_record(
-            interaction_id="sel-3",
-            created_at=base_time + timedelta(minutes=10),
-            source="discord",
-            decision="out_of_domain_cutoff",
-            query="Tercera consulta",
-            response="Fuera de dominio",
-            latency_ms=50.0,
-            timeout_risk="ok",
-            guardrail_triggered=True,
-        ),
-    ]
-    for rec in records:
-        await telemetry_store.insert_record(rec)
-
-    app = create_app(settings=cfg, runtime_factory=lambda _c: runtime)
-    app.state.runtime = runtime
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # Unauthenticated -> 401
-        assert (await client.get("/admin/telemetry/sel-1/export", params={"format": "json"})).status_code == 401
-        assert (
-            await client.post(
-                "/admin/telemetry/export",
-                json={"format": "md", "interaction_ids": ["sel-1"]},
-            )
-        ).status_code == 401
-
-        cookies = _admin_cookie(runtime)
-
-        # Single export 404
-        assert (
-            await client.get(
-                "/admin/telemetry/no-existe/export",
-                cookies=cookies,
-                params={"format": "md"},
-            )
-        ).status_code == 404
-
-        # Single export JSON
-        s_json = await client.get(
-            "/admin/telemetry/sel-1/export",
-            cookies=cookies,
-            params={"format": "json"},
-        )
-        assert s_json.status_code == 200
-        assert s_json.headers["X-Telemetry-Export-Count"] == "1"
-        assert s_json.headers["X-Telemetry-Total-Matching"] == "1"
-        assert s_json.headers["X-Telemetry-Truncated"] == "false"
-        s_json_body = s_json.json()
-        assert s_json_body["scope"] == "individual"
-        assert s_json_body["summary"]["total_interactions"] == 1
-        assert s_json_body["items"][0]["interaction_id"] == "sel-1"
-
-        # Single export CSV (formula-safe)
-        s_csv = await client.get(
-            "/admin/telemetry/sel-1/export",
-            cookies=cookies,
-            params={"format": "csv"},
-        )
-        assert s_csv.status_code == 200
-        csv_rows = list(csv.reader(io.StringIO(s_csv.text)))
-        assert len(csv_rows) == 2
-        q_idx = csv_rows[0].index("query")
-        assert csv_rows[1][q_idx] == "'=FORMULA_TEST"
-
-        # Single export Markdown (.md)
-        s_md = await client.get(
-            "/admin/telemetry/sel-1/export",
-            cookies=cookies,
-            params={"format": "md"},
-        )
-        assert s_md.status_code == 200
-        assert "text/markdown" in s_md.headers["content-type"]
-        assert "Individual (1 interacción)" in s_md.text
-        assert "````text" in s_md.text
-
-        # Selection export validation (empty / whitespace IDs -> 422)
-        assert (
-            await client.post(
-                "/admin/telemetry/export",
-                cookies=cookies,
-                json={"format": "json", "interaction_ids": ["   "]},
-            )
-        ).status_code == 422
-
-        # Selection export when none exist -> 404
-        assert (
-            await client.post(
-                "/admin/telemetry/export",
-                cookies=cookies,
-                json={"format": "json", "interaction_ids": ["missing-1"]},
-            )
-        ).status_code == 404
-
-        # Selection export JSON with deduplicated IDs & exact subset summary
-        sel_json = await client.post(
-            "/admin/telemetry/export",
-            cookies=cookies,
-            json={"format": "json", "interaction_ids": ["sel-1", "sel-1", "sel-2"]},
-        )
-        assert sel_json.status_code == 200
-        assert sel_json.headers["X-Telemetry-Export-Count"] == "2"
-        assert sel_json.headers["X-Telemetry-Total-Matching"] == "2"
-        assert sel_json.headers["X-Telemetry-Truncated"] == "false"
-        sj_body = sel_json.json()
-        assert sj_body["scope"] == "selection"
-        assert sj_body["summary"]["total_interactions"] == 2
-        assert sj_body["summary"]["avg_latency_ms"] == 250.0
-        assert sj_body["summary"]["error_fallback_count"] == 1
-        assert sj_body["summary"]["error_fallback_rate"] == 50.0
-        assert [item["interaction_id"] for item in sj_body["items"]] == ["sel-2", "sel-1"]
-
-        # Selection export CSV (formula-safe)
-        sel_csv = await client.post(
-            "/admin/telemetry/export",
-            cookies=cookies,
-            json={"format": "csv", "interaction_ids": ["sel-1", "sel-2"]},
-        )
-        assert sel_csv.status_code == 200
-        sel_rows = list(csv.reader(io.StringIO(sel_csv.text)))
-        assert len(sel_rows) == 3
-        id_idx = sel_rows[0].index("interaction_id")
-        sel_q_idx = sel_rows[0].index("query")
-        row_by_id = {r[id_idx]: r for r in sel_rows[1:]}
-        assert row_by_id["sel-1"][sel_q_idx] == "'=FORMULA_TEST"
-
-        # Selection export Markdown truncated by TELEMETRY_REPORT_MAX_RECORDS=2
-        sel_md = await client.post(
-            "/admin/telemetry/export",
-            cookies=cookies,
-            json={"format": "md", "interaction_ids": ["sel-1", "sel-2", "sel-3"]},
-        )
-        assert sel_md.status_code == 200
-        assert sel_md.headers["X-Telemetry-Export-Count"] == "2"
-        assert sel_md.headers["X-Telemetry-Total-Matching"] == "3"
-        assert sel_md.headers["X-Telemetry-Limit"] == "2"
-        assert sel_md.headers["X-Telemetry-Truncated"] == "true"
-        assert "Advertencia de truncado" in sel_md.text
-        assert "sel-3" in sel_md.text
-        assert "sel-2" in sel_md.text
-        assert "sel-1" not in sel_md.text

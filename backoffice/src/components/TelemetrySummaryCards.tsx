@@ -71,6 +71,8 @@ export function TelemetrySummaryCards({ summary, isLoading }: TelemetrySummaryCa
   }
 
   const total = summary?.total_interactions ?? 0;
+  const logCount = summary?.log_count ?? 0;
+  const errorCount = summary?.error_count ?? 0;
   const warnings = summary?.timeout_risk_counts?.warning ?? 0;
   const criticals = summary?.timeout_risk_counts?.critical ?? 0;
 
@@ -79,11 +81,15 @@ export function TelemetrySummaryCards({ summary, isLoading }: TelemetrySummaryCa
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
         <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Total interacciones</span>
+            <span>Total registros</span>
             <Activity className="h-4 w-4 text-amber-400" />
           </div>
           <p className="mt-2 text-2xl font-bold text-slate-100" data-testid="kpi-total">
             {total}
+          </p>
+          <p className="mt-0.5 text-xs text-slate-400" data-testid="kpi-logs-vs-errors">
+            <span className="text-sky-300">{logCount} logs</span> ·{" "}
+            <span className="text-rose-300">{errorCount} errores</span>
           </p>
         </div>
 
@@ -136,7 +142,7 @@ export function TelemetrySummaryCards({ summary, isLoading }: TelemetrySummaryCa
       </div>
 
       {summary && (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <DistributionBars
             title="Distribución por decisión"
             counts={summary.decision_counts}
@@ -144,7 +150,13 @@ export function TelemetrySummaryCards({ summary, isLoading }: TelemetrySummaryCa
             barClass="bg-amber-400/80"
           />
           <DistributionBars
-            title="Distribución por origen"
+            title="Distribución por origen (origin)"
+            counts={summary.origin_counts ?? {}}
+            total={total}
+            barClass="bg-rose-400/80"
+          />
+          <DistributionBars
+            title="Distribución por canal"
             counts={summary.source_counts}
             total={total}
             barClass="bg-sky-400/80"

@@ -34,12 +34,12 @@ function formatDate(iso?: string): string {
 }
 
 function formatMs(val?: number | null): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return "—";
+  if (val === null || val === undefined || Number.isNaN(val)) return "No aplica";
   return `${val.toFixed(1)} ms`;
 }
 
 function formatRatio(val?: number | null): string {
-  if (val === null || val === undefined || Number.isNaN(val)) return "—";
+  if (val === null || val === undefined || Number.isNaN(val)) return "No aplica";
   return `${(val * 100).toFixed(1)}%`;
 }
 
@@ -212,10 +212,21 @@ export function TelemetryDetailPage() {
               </div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
-              <div className="text-[11px] uppercase tracking-wide text-slate-400">Origen</div>
-              <div className="mt-1">
-                <span className="rounded border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-xs font-medium text-indigo-300">
-                  {record.source}
+              <div className="text-[11px] uppercase tracking-wide text-slate-400">
+                Tipo / Origen
+              </div>
+              <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`rounded border px-2 py-0.5 text-[11px] font-semibold uppercase ${
+                    record.record_type === "error"
+                      ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                      : "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
+                  }`}
+                >
+                  {record.record_type}
+                </span>
+                <span className="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-200">
+                  {record.origin}
                 </span>
               </div>
             </div>
@@ -239,7 +250,19 @@ export function TelemetryDetailPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+              <div className="text-[11px] uppercase tracking-wide text-slate-400">Canal</div>
+              <div className="mt-1 text-xs text-slate-200">
+                {record.source ? (
+                  <span className="rounded border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-xs font-medium text-indigo-300">
+                    {record.source}
+                  </span>
+                ) : (
+                  <span className="italic text-slate-500">No aplica</span>
+                )}
+              </div>
+            </div>
             <div className="rounded-lg border border-slate-800 bg-slate-900/70 p-3">
               <div className="text-[11px] uppercase tracking-wide text-slate-400">Sesión</div>
               <div className="mt-1 break-all font-mono text-xs text-slate-200">
@@ -251,7 +274,7 @@ export function TelemetryDetailPage() {
                 Usuario seudonimizado (user_id_hash)
               </div>
               <div className="mt-1 break-all font-mono text-xs text-slate-200">
-                {record.user_id_hash || "—"}
+                {record.user_id_hash || "No aplica"}
               </div>
             </div>
           </div>
@@ -387,7 +410,7 @@ export function TelemetryDetailPage() {
               Fuentes recuperadas ({record.retrieved_count})
             </h2>
             {record.sources.length === 0 ? (
-              <p className="text-xs text-slate-400">No se recuperaron fuentes en este turno.</p>
+              <p className="text-xs text-slate-400">No aplica</p>
             ) : (
               <div className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-900/70">
                 <table className="w-full text-left text-xs">
@@ -422,7 +445,7 @@ export function TelemetryDetailPage() {
           <section className="space-y-2">
             <h2 className="text-sm font-semibold text-slate-100">Herramientas y flujos ejecutados</h2>
             {record.executed_tools.length === 0 ? (
-              <p className="text-xs text-slate-400">No se ejecutaron herramientas en este turno.</p>
+              <p className="text-xs text-slate-400">No aplica</p>
             ) : (
               <div className="flex flex-wrap gap-2">
                 {record.executed_tools.map((tool) => (

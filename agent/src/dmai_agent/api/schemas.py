@@ -417,12 +417,64 @@ class AdminChatResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+TelemetryRecordType = Literal["log", "error"]
+TelemetryOrigin = Literal[
+    "log_interaction",
+    "log_agent_api",
+    "error_agent_api",
+    "error_discord_bot",
+    "error_backoffice",
+]
+ORIGIN_TO_RECORD_TYPE: dict[TelemetryOrigin, TelemetryRecordType] = {
+    "log_interaction": "log",
+    "log_agent_api": "log",
+    "error_agent_api": "error",
+    "error_discord_bot": "error",
+    "error_backoffice": "error",
+}
 TelemetrySource = Literal["discord", "backoffice"]
 TelemetryTimeoutRisk = Literal["ok", "warning", "critical"]
 TelemetryFailureType = Literal["security", "content", "structural", "validation", "runtime"]
 TelemetryGuardrailLayer = Literal["input", "tool_guard", "output_verifier", "runtime"]
 TelemetryExportScope = Literal["filtered", "individual", "selection"]
 TelemetryExportFormat = Literal["csv", "json", "md"]
+
+
+class TelemetryEventIngestRequest(BaseModel):
+    """Request payload for centralized telemetry ingestion (POST /telemetry/events and POST /admin/telemetry/events)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    origin: TelemetryOrigin
+    source: TelemetrySource | None = None
+    session_key: str | None = Field(default=None, max_length=200)
+    user_id: str | None = Field(default=None, max_length=128)
+    message: str = Field(..., min_length=1, max_length=8000)
+    detail: str | None = Field(default=None, max_length=16000)
+    error_code: str | None = Field(default=None, max_length=100)
+    guardrail_layer: TelemetryGuardrailLayer | None = None
+    failure_type: TelemetryFailureType | None = None
+    latency_ms: float | None = Field(default=None, ge=0.0)
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def _clean_message(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("message debe ser una cadena.")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("message no puede estar vacío.")
+        return cleaned
+
+
+class TelemetryEventIngestResponse(BaseModel):
+    """Response payload for 202 Accepted centralized telemetry ingestion."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    accepted: bool = True
+    record_type: TelemetryRecordType
+    origin: TelemetryOrigin
 
 
 class TelemetrySourceRef(BaseModel):
@@ -436,13 +488,15 @@ class TelemetrySourceRef(BaseModel):
 
 
 class TelemetryRecord(BaseModel):
-    """Full interaction telemetry document persisted in MongoDB 'interaction_telemetry'."""
+    """Full interaction/event telemetry document persisted in dmai_telemetry (telemetry_logs or telemetry_errors)."""
 
     model_config = ConfigDict(extra="forbid")
 
     interaction_id: str
     created_at: datetime
-    source: TelemetrySource
+    record_type: TelemetryRecordType = "log"
+    origin: TelemetryOrigin = "log_interaction"
+    source: TelemetrySource | None = None
     session_key: str
     user_id_hash: str | None = Field(default=None, max_length=64)
     query: str
@@ -479,7 +533,9 @@ class TelemetryListItem(BaseModel):
 
     interaction_id: str
     created_at: datetime
-    source: TelemetrySource
+    record_type: TelemetryRecordType = "log"
+    origin: TelemetryOrigin = "log_interaction"
+    source: TelemetrySource | None = None
     session_key: str
     user_id_hash: str | None = None
     query_preview: str
@@ -513,6 +569,8 @@ class TelemetrySummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     total_interactions: int
+    log_count: int = 0
+    error_count: int = 0
     avg_latency_ms: float | None = None
     p95_latency_ms: float | None = None
     error_fallback_count: int
@@ -520,6 +578,7 @@ class TelemetrySummary(BaseModel):
     guardrail_triggered_count: int
     timeout_risk_counts: dict[str, int]
     decision_counts: dict[str, int]
+    origin_counts: dict[str, int] = Field(default_factory=dict)
     source_counts: dict[str, int]
 
 

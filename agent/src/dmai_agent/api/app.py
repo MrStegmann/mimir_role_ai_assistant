@@ -19,6 +19,7 @@ from dmai_agent.api.admin_auth import AdminAuthService, router as admin_auth_rou
 from dmai_agent.api.admin_chat import router as admin_chat_router
 from dmai_agent.api.admin_documents import router as admin_documents_router
 from dmai_agent.api.admin_telemetry import router as admin_telemetry_router
+from dmai_agent.api.telemetry_ingest import router as telemetry_ingest_router
 from dmai_agent.api.schemas import (
     AgentQueryRequest,
     AgentQueryResponse,
@@ -180,7 +181,7 @@ class AgentRuntime:
         if self.telemetry_store is None:
             self.telemetry_store = TelemetryStore(
                 uri=self.settings.mongo_uri,
-                db_name=self.settings.mongodb_agent_db,
+                db_name=self.settings.mongodb_telemetry_db,
                 client=shared_mongo_client,
                 retention_days=self.settings.telemetry_retention_days,
                 write_serializer=self.write_serializer,
@@ -444,6 +445,7 @@ def create_app(
     application.include_router(admin_documents_router)
     application.include_router(admin_chat_router)
     application.include_router(admin_telemetry_router)
+    application.include_router(telemetry_ingest_router)
 
     @application.get("/health/live", response_model=LivenessResponse)
     async def get_health_live() -> LivenessResponse:

@@ -1,9 +1,13 @@
 import { Download, RotateCcw, Search } from "lucide-react";
-import type {
-  TelemetryExportFormat,
-  TelemetryFilterParams,
-  TelemetrySource,
-  TelemetryTimeoutRisk,
+import {
+  ORIGIN_TO_RECORD_TYPE,
+  TELEMETRY_ORIGINS,
+  type TelemetryExportFormat,
+  type TelemetryFilterParams,
+  type TelemetryOrigin,
+  type TelemetryRecordType,
+  type TelemetrySource,
+  type TelemetryTimeoutRisk,
 } from "../api/telemetry";
 
 interface TelemetryFiltersBarProps {
@@ -59,11 +63,58 @@ export function TelemetryFiltersBar({
     onChange({ ...filters, [key]: value });
   };
 
+  const activeType = filters.record_type ?? "all";
+  const availableOrigins =
+    activeType === "all"
+      ? TELEMETRY_ORIGINS
+      : TELEMETRY_ORIGINS.filter((orig) => ORIGIN_TO_RECORD_TYPE[orig] === activeType);
+
+  const handleTypeChange = (nextType: "all" | TelemetryRecordType) => {
+    const nextOrigin =
+      filters.origin &&
+      nextType !== "all" &&
+      ORIGIN_TO_RECORD_TYPE[filters.origin as TelemetryOrigin] !== nextType
+        ? ""
+        : filters.origin;
+    onChange({ ...filters, record_type: nextType, origin: nextOrigin });
+  };
+
   const exportDisabled = exportingFormat !== null || totalInteractions === 0 || Boolean(dateError);
 
   return (
     <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/70 p-4">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <label className="flex flex-col gap-1 text-xs text-slate-400">
+          <span>Tipo</span>
+          <select
+            aria-label="Tipo"
+            value={activeType}
+            onChange={(e) => handleTypeChange(e.target.value as "all" | TelemetryRecordType)}
+            className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+          >
+            <option value="all">Todos</option>
+            <option value="log">Logs</option>
+            <option value="error">Errores</option>
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-1 text-xs text-slate-400">
+          <span>Origen</span>
+          <select
+            aria-label="Origen"
+            value={filters.origin ?? ""}
+            onChange={(e) => update("origin", e.target.value as TelemetryOrigin | "")}
+            className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+          >
+            <option value="">Todos</option>
+            {availableOrigins.map((orig) => (
+              <option key={orig} value={orig}>
+                {orig}
+              </option>
+            ))}
+          </select>
+        </label>
+
         <label className="flex flex-col gap-1 text-xs text-slate-400">
           <span>Desde</span>
           <input
@@ -87,9 +138,9 @@ export function TelemetryFiltersBar({
         </label>
 
         <label className="flex flex-col gap-1 text-xs text-slate-400">
-          <span>Origen</span>
+          <span>Canal</span>
           <select
-            aria-label="Origen"
+            aria-label="Canal"
             value={filters.source ?? ""}
             onChange={(e) => update("source", e.target.value as TelemetrySource | "")}
             className="rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"

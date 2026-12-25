@@ -13,10 +13,14 @@ from pymongo.errors import PyMongoError
 
 from dmai_agent.api.admin_auth import get_current_admin
 from dmai_agent.api.schemas import (
+    ORIGIN_TO_RECORD_TYPE,
+    TelemetryEventIngestRequest,
+    TelemetryEventIngestResponse,
     TelemetryExportFormat,
     TelemetryExportReport,
     TelemetryExportScope,
     TelemetryListResponse,
+    TelemetryOrigin,
     TelemetryRecord,
     TelemetrySelectionExportRequest,
     TelemetrySource,
@@ -28,6 +32,7 @@ from dmai_agent.persistence.telemetry_store import (
     TelemetryFilters,
     TelemetryStore,
     compute_summary_from_records,
+    validate_record_type_and_origin,
 )
 
 router = APIRouter(
@@ -41,6 +46,8 @@ _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _CSV_COLUMNS = [
     "interaction_id",
     "created_at",
+    "record_type",
+    "origin",
     "source",
     "session_key",
     "user_id_hash",
@@ -90,6 +97,8 @@ def _build_filters(
     *,
     from_date: datetime | None,
     to_date: datetime | None,
+    record_type: Literal["all", "log", "error"] = "all",
+    origin: TelemetryOrigin | None = None,
     source: TelemetrySource | None,
     decision: str | None,
     timeout_risk: TelemetryTimeoutRisk | None,
@@ -104,9 +113,19 @@ def _build_filters(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="from_date no puede ser posterior a to_date.",
             )
+    try:
+        rt, orig = validate_record_type_and_origin(record_type, origin)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
     return TelemetryFilters(
         from_date=from_date,
         to_date=to_date,
+        record_type=rt,
+        origin=orig,
         source=source,
         decision=decision.strip() if decision and decision.strip() else None,
         timeout_risk=timeout_risk,
@@ -140,6 +159,8 @@ def _render_csv(records: list[TelemetryRecord]) -> str:
             [
                 _csv_safe(rec.interaction_id),
                 _csv_safe(rec.created_at.isoformat()),
+                _csv_safe(rec.record_type),
+                _csv_safe(rec.origin),
                 _csv_safe(rec.source),
                 _csv_safe(rec.session_key),
                 _csv_safe(rec.user_id_hash),
@@ -173,11 +194,35 @@ def _render_csv(records: list[TelemetryRecord]) -> str:
     return buffer.getvalue()
 
 
+@router.post(
+    "/events",
+    response_model=TelemetryEventIngestResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def ingest_backoffice_telemetry_event(
+    payload: TelemetryEventIngestRequest,
+    request: Request,
+) -> TelemetryEventIngestResponse:
+    """Ingest a sanitized error/event reported by the authenticated Backoffice."""
+    record_type = ORIGIN_TO_RECORD_TYPE[payload.origin]
+    runtime = request.app.state.runtime
+    pipeline = getattr(runtime, "telemetry_pipeline", None)
+    if pipeline is not None:
+        pipeline.enqueue_event(payload)
+    return TelemetryEventIngestResponse(
+        accepted=True,
+        record_type=record_type,
+        origin=payload.origin,
+    )
+
+
 @router.get("/summary", response_model=TelemetrySummary)
 async def get_telemetry_summary(
     request: Request,
     from_date: datetime | None = Query(default=None),
     to_date: datetime | None = Query(default=None),
+    record_type: Literal["all", "log", "error"] = Query(default="all"),
+    origin: TelemetryOrigin | None = Query(default=None),
     source: TelemetrySource | None = Query(default=None),
     decision: str | None = Query(default=None),
     timeout_risk: TelemetryTimeoutRisk | None = Query(default=None),
@@ -188,6 +233,8 @@ async def get_telemetry_summary(
     filters = _build_filters(
         from_date=from_date,
         to_date=to_date,
+        record_type=record_type,
+        origin=origin,
         source=source,
         decision=decision,
         timeout_risk=timeout_risk,
@@ -209,6 +256,8 @@ async def list_telemetry(
     request: Request,
     from_date: datetime | None = Query(default=None),
     to_date: datetime | None = Query(default=None),
+    record_type: Literal["all", "log", "error"] = Query(default="all"),
+    origin: TelemetryOrigin | None = Query(default=None),
     source: TelemetrySource | None = Query(default=None),
     decision: str | None = Query(default=None),
     timeout_risk: TelemetryTimeoutRisk | None = Query(default=None),
@@ -217,10 +266,12 @@ async def list_telemetry(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
 ) -> TelemetryListResponse:
-    """Return a paginated, filterable list of recorded LLM interactions."""
+    """Return a paginated, filterable list of recorded LLM interactions and events."""
     filters = _build_filters(
         from_date=from_date,
         to_date=to_date,
+        record_type=record_type,
+        origin=origin,
         source=source,
         decision=decision,
         timeout_risk=timeout_risk,
@@ -311,6 +362,8 @@ async def export_telemetry(
     format: Literal["csv", "json"] = Query(...),
     from_date: datetime | None = Query(default=None),
     to_date: datetime | None = Query(default=None),
+    record_type: Literal["all", "log", "error"] = Query(default="all"),
+    origin: TelemetryOrigin | None = Query(default=None),
     source: TelemetrySource | None = Query(default=None),
     decision: str | None = Query(default=None),
     timeout_risk: TelemetryTimeoutRisk | None = Query(default=None),
@@ -321,6 +374,8 @@ async def export_telemetry(
     filters = _build_filters(
         from_date=from_date,
         to_date=to_date,
+        record_type=record_type,
+        origin=origin,
         source=source,
         decision=decision,
         timeout_risk=timeout_risk,

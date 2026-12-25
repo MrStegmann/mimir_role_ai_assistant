@@ -225,3 +225,11 @@ Task: "T031 - vitest + build en backoffice/"
 - Todo el código nuevo o modificado debe respetar la Constitución v4.1.0 (sin nuevas dependencias externas, sin valores hardcodeados para Ollama/Mongo/Qdrant, sin TinyDB ni almacenamiento en archivos locales, sin exponer credenciales ni IDs reales de Discord).
 - Se recomienda alinear posteriormente `.specify/memory/constitution.md` (Principio IV) para reflejar la base de datos lógica separada `MONGODB_TELEMETRY_DB=dmai_telemetry` con colecciones `telemetry_logs` y `telemetry_errors` (actualmente sigue citando `interaction_telemetry` dentro de `dmai_agent`).
 - El formato de `tasks.md` sigue estrictamente `- [ ] TXXX [P?] [US?] Descripción con ruta de archivo`.
+
+## Phase 9: Convergence
+
+- [X] T033 Align `.specify/memory/constitution.md` (Principio IV) to replace `interaction_telemetry` inside `dmai_agent` with `MONGODB_TELEMETRY_DB` (`dmai_telemetry`) and separated collections `telemetry_logs` and `telemetry_errors` per Constitution IV (contradicts)
+- [X] T034 Wire `reportBackofficeError(...)` from `backoffice/src/api/telemetry.ts` into a global error handler/error boundary or failed Backoffice request paths so client errors emit `origin="error_backoffice"` to `POST /admin/telemetry/events` per FR-001, FR-016, US1/AC2 (partial)
+- [X] T035 Add `timeZone: "UTC"` to `formatDate()` in `backoffice/src/pages/TelemetryPage.tsx` so table timestamps match UTC formatting in `TelemetryDetailPage.tsx` per FR-002, FR-009, US2/AC1, US3/AC1 (partial)
+- [X] T036 [P] Add `MONGODB_TELEMETRY_DB=${MONGODB_TELEMETRY_DB:-dmai_telemetry}` and `TELEMETRY_REPORT_MAX_RECORDS=${TELEMETRY_REPORT_MAX_RECORDS:-500}` under `services.api-agent.environment` in `docker-compose.yml` per FR-016, plan: Deployment / Env (partial)
+- [X] T037 [P] Restore edge-case test coverage in `agent/tests/integration/test_admin_telemetry_api.py` (`401` on `/admin/telemetry*`, inverted dates `422`, `503` storage unavailable, single/selection `.md` truncation) and `backoffice/src/__tests__/telemetry.test.tsx` (`404` on `/telemetry/:interactionId`, `503` retry state, and `Volver atrás` filter preservation) per FR-010, FR-014, US3/AC5, Constitution V (partial)

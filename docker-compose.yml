@@ -19,6 +19,7 @@ services:
       # MongoDB & Sesión (Dominio Agente)
       - MONGO_URI=${MONGO_URI}
       - MONGODB_AGENT_DB=${MONGODB_AGENT_DB:-dmai_agent}
+      - MONGODB_TELEMETRY_DB=${MONGODB_TELEMETRY_DB:-dmai_telemetry}
       - SESSION_HISTORY_WINDOW=${SESSION_HISTORY_WINDOW:-10}
       # Embeddings locales (PyTorch + Hugging Face)
       - HF_HOME=/root/.cache/huggingface
@@ -67,6 +68,7 @@ services:
       - TELEMETRY_MAX_RESPONSE_CHARS=${TELEMETRY_MAX_RESPONSE_CHARS:-16000}
       - TELEMETRY_WRITE_TIMEOUT_SECONDS=${TELEMETRY_WRITE_TIMEOUT_SECONDS:-3.0}
       - TELEMETRY_EXPORT_MAX_RECORDS=${TELEMETRY_EXPORT_MAX_RECORDS:-5000}
+      - TELEMETRY_REPORT_MAX_RECORDS=${TELEMETRY_REPORT_MAX_RECORDS:-500}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

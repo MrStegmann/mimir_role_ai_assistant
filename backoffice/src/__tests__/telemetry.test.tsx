@@ -331,4 +331,100 @@ describe("Telemetry Backoffice Section (dmai_telemetry)", () => {
       expect(screen.getByRole("button", { name: "Exportar JSON" })).toBeDisabled();
     });
   });
+
+  it("shows 404 state on unknown interaction detail", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/admin/auth/me")) return mockAuthResponse();
+      return new Response(JSON.stringify({ detail: "Registro no encontrado" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    renderApp(["/telemetry/missing-id"]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Registro no encontrado")).toBeInTheDocument();
+    });
+  });
+
+  it("shows 503 error banner and retries on click", async () => {
+    let attempts = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/admin/auth/me")) return mockAuthResponse();
+      attempts += 1;
+      if (attempts <= 2) {
+        return new Response(JSON.stringify({ detail: "Almacenamiento no disponible" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/admin/telemetry/summary")) {
+        return new Response(JSON.stringify(MOCK_SUMMARY), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(MOCK_PAGE_1), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    renderApp(["/telemetry"]);
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("Almacenamiento no disponible");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reintentar" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kpi-total")).toHaveTextContent("3");
+    });
+  });
+
+  it("preserves filters when returning from detail page via 'Volver atrás'", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/admin/auth/me")) return mockAuthResponse();
+      if (url.includes("/admin/telemetry/summary")) {
+        return new Response(JSON.stringify(MOCK_SUMMARY), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/admin/telemetry/err-3")) {
+        return new Response(JSON.stringify(MOCK_ERROR_DETAIL), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(MOCK_PAGE_2), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    renderApp(["/telemetry?record_type=error&origin=error_discord_bot"]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Timeout en discord-bot")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText("Timeout en discord-bot"));
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Detalle de interacción" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Volver atrás" }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Tipo")).toHaveValue("error");
+      expect(screen.getByLabelText("Origen")).toHaveValue("error_discord_bot");
+    });
+  });
 });

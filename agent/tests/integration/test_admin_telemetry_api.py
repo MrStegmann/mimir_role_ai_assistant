@@ -486,6 +486,91 @@ async def test_admin_telemetry_filters_record_type_origin_asymmetry_and_backoffi
 
 
 @pytest.mark.asyncio
+async def test_admin_telemetry_edge_cases_auth_dates_503_and_md_truncation(tmp_path: Path):
+    async def _noop(_s: str, _q: str) -> dict[str, Any]:
+        return {"response": "ok", "decision": "llm_generated"}
+
+    cfg, runtime, telemetry_store, _ = _make_runtime(tmp_path, _noop, report_limit=2)
+    base_time = datetime(2026, 12, 25, 10, 0, 0, tzinfo=timezone.utc)
+    for i in range(3):
+        await telemetry_store.insert_record(
+            _seed_record(
+                interaction_id=f"md-{i}",
+                created_at=base_time + timedelta(minutes=i),
+                query=f"Pregunta {i}",
+                response=f"Respuesta {i}",
+            )
+        )
+
+    app = create_app(settings=cfg, runtime_factory=lambda _c: runtime)
+    app.state.runtime = runtime
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        cookies = _admin_cookie(runtime)
+
+        # 401 without admin session on all /admin/telemetry* routes
+        assert (await client.get("/admin/telemetry")).status_code == 401
+        assert (await client.get("/admin/telemetry/summary")).status_code == 401
+        assert (await client.get("/admin/telemetry/export", params={"format": "csv"})).status_code == 401
+        assert (await client.get("/admin/telemetry/md-0")).status_code == 401
+        assert (await client.get("/admin/telemetry/md-0/export", params={"format": "md"})).status_code == 401
+        assert (
+            await client.post(
+                "/admin/telemetry/export",
+                json={"format": "md", "interaction_ids": ["md-0"]},
+            )
+        ).status_code == 401
+
+        # 422 on inverted dates
+        inverted = {
+            "from_date": "2026-12-26T00:00:00Z",
+            "to_date": "2026-12-25T00:00:00Z",
+        }
+        assert (await client.get("/admin/telemetry", cookies=cookies, params=inverted)).status_code == 422
+        assert (await client.get("/admin/telemetry/summary", cookies=cookies, params=inverted)).status_code == 422
+        assert (
+            await client.get(
+                "/admin/telemetry/export",
+                cookies=cookies,
+                params={**inverted, "format": "json"},
+            )
+        ).status_code == 422
+
+        # Single .md export
+        single_md = await client.get(
+            "/admin/telemetry/md-0/export",
+            cookies=cookies,
+            params={"format": "md"},
+        )
+        assert single_md.status_code == 200
+        assert "text/markdown" in single_md.headers["content-type"]
+        assert single_md.headers["x-telemetry-export-count"] == "1"
+        assert single_md.headers["x-telemetry-truncated"] == "false"
+
+        # Selection .md export truncation (report_limit=2, requesting 3 records)
+        sel_md = await client.post(
+            "/admin/telemetry/export",
+            cookies=cookies,
+            json={"format": "md", "interaction_ids": ["md-0", "md-1", "md-2"]},
+        )
+        assert sel_md.status_code == 200
+        assert sel_md.headers["x-telemetry-export-count"] == "2"
+        assert sel_md.headers["x-telemetry-total-matching"] == "3"
+        assert sel_md.headers["x-telemetry-limit"] == "2"
+        assert sel_md.headers["x-telemetry-truncated"] == "true"
+
+        # 503 when telemetry storage is unavailable
+        original_store = runtime.telemetry_store
+        runtime.telemetry_store = None
+        try:
+            assert (await client.get("/admin/telemetry", cookies=cookies)).status_code == 503
+            assert (await client.get("/admin/telemetry/summary", cookies=cookies)).status_code == 503
+            assert (await client.get("/admin/telemetry/md-0", cookies=cookies)).status_code == 503
+        finally:
+            runtime.telemetry_store = original_store
+
+
+@pytest.mark.asyncio
 async def test_admin_telemetry_query_performance_under_2s(tmp_path: Path):
     async def _noop(_s: str, _q: str) -> dict[str, Any]:
         return {"response": "ok", "decision": "llm_generated"}

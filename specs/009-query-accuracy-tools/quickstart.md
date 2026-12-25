@@ -1,41 +1,41 @@
 # Quickstart Validation Guide: Query Accuracy Tools (`009-query-accuracy-tools`)
 
-**Date**: 2026-12-23 | **Spec**: [spec.md](spec.md) | **Contracts**: [contracts/tools-contracts.md](contracts/tools-contracts.md)
+**Date**: 2026-12-25 | **Spec**: [spec.md](spec.md) | **Contracts**: [contracts/tools-contracts.md](contracts/tools-contracts.md)
 
 ## Prerequisites
 
 - Python environment managed with `uv` inside `agent/`.
-- For end-to-end calibration only: running Ollama (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`), MongoDB (`MONGO_URI`, `MONGODB_DB`), and Qdrant (`QDRANT_URI`) configured in `.env`.
-- **No reingestion or migration required** (works directly on the existing Qdrant collection and MongoDB CSV catalogs).
+- For live checks only: running Ollama (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`), MongoDB (`MONGO_URI`, `MONGODB_AGENT_DB`), and Qdrant (`QDRANT_URI`) configured in `.env`.
+- `docs/manual/*.csv` and `docs/manual/_manifest.csv_meta.yaml` are treated as the read-only canonical source of truth.
 
-## 1. Run Targeted Unit & Regression Tests (Offline)
+## 1. Run Targeted Offline Unit & Regression Tests
 
 From `agent/`:
 
 ```powershell
-uv run pytest tests/unit/test_rules_search_tool.py tests/unit/test_catalog_info_tool.py tests/unit/test_math_tool.py tests/unit/test_csv_mongo_tool.py -v
+uv run pytest tests/unit/test_rules_search_tool.py tests/unit/test_catalog_info_tool.py tests/unit/test_math_tool.py tests/unit/test_csv_mongo_tool.py tests/unit/test_chunkers_csv.py -v
 ```
 
 ### Expected Outcomes
-1. **`search_rules_manual`**:
-   - Valid `tipo`/`categoria`/`doc_id` pass strict `SearchFilter` to `HybridRetriever.search`.
-   - Invalid `tipo`/`categoria`/`doc_id` return `error="invalid_filter"` without calling Qdrant.
-   - `filter_source="inferred"` with 0 results retries **once** unfiltered and sets `broadened_fallback=True`.
-   - `filter_source="explicit"` with 0 results does **not** retry and returns empty results.
-2. **`list_manual_sources`**:
-   - Returns narrative (`md`/`txt`) and tabular (`csv`) sources grouped separately.
-   - Contains only `doc_id`, `file_type`, `status`, `chunk_count`, and `version` (`"vX.Y"` or `"no especificada"`).
-   - Never leaks `filename`, local paths, or `error_message`; runs with `llm_invoked=False`.
-3. **`math_eval`**:
-   - Evaluates arithmetic, comparisons, allowed functions (`floor`, `ceil`, `round`, `min`, `max`, `abs`), and dice expected values (`3d6` → `10.5`).
-   - Always populates plain-text `steps` with zero LaTeX delimiters (`$`, `\[`, `\]`, `\(`).
-   - Safely rejects `len > 200`, `abs(exp) > 100`, attribute access, unknown functions, code execution attempts, and division by zero.
-4. **`count_catalog_stats`**:
-   - Exact `total_count` and `breakdown` match stored records across the full collection (including with filters and 0-match cases).
-   - `include_distinct=True` returns exact sorted deduplicated values.
-   - Unknown or `_`/`$`-prefixed columns return `error="invalid_column"`.
 
-## 2. Run Existing `rules_rag` & Workflow Test Suite
+1. **Features 1–4 (`search_rules_manual`, `list_manual_sources`, `math_eval`, `count_catalog_stats`)**:
+   - `RulesSearchTool` validates filters, honors `top_k` (`1..20`), and retries once only when `filter_source="inferred"`.
+   - `CatalogInfoTool` groups `narrative_documents` vs. `tabular_catalogs` with `VERSION_RE` / `"no especificada"`, zero paths, and `llm_invoked=False`.
+   - `MathTool` enforces `200` chars, `|exp| <= 100`, `<= 1000d10000`, returns plain Spanish steps with zero LaTeX, and rejects unsafe inputs.
+   - `count_catalog_stats` returns exact totals, grouped breakdowns (preserving `"(sin especificar)"` for empty `niveles_max`), and deduplicated `distinct_values`.
+
+2. **US5 — Canonical CSV Normalization & False-Positive Prevention**:
+   - **No legacy headers**: tool prompts and schemas contain zero active references to `Tipo de hechizo`, `Maná`, or `Ranuras de hechizo` (SC-005).
+   - **Strict rejection**: passing `Tipo de hechizo`, `Maná`, or `Ranuras de hechizo` in `filters` returns `error="invalid_column"` in both `query_csv_collection` and `count_catalog_stats`.
+   - **Exact normalized matching**: `coste_recurso="1"` does **not** match `10`, `11`, or `12`; `es_sanacion="true"`, `tipo="activa"`, `tipo="trampa"`, `dominio="elemental"`, `escuela="luz_sagrada"`, `escuela="sombras"`, `recurso="mana"`, `polaridad="negativo"` return exact matches only (SC-006).
+   - **Canonical alias convergence**: `"luz"`/`"luz sagrada"` → `luz_sagrada`, `"sombra"`/`"sombras"` → `sombras`, `"magia arcana"` → `arcano`, `"magia vil"` → `vil`.
+   - **Multivalue token matching**: filtering `etiquetas` (`|`), `incompatible_ids` (`;`), or `iconos_trp3` (`;`) matches whole tokens only.
+   - **Per-catalog `spells` vs. `runes`**: `runes` accepts `agua`, `aire`, `fuego`, `tierra` on `escuela` and `elemental` on `dominio`; passing `escuela="elemental"` on `runes` fails closed with `error="unregistered_magic_type"` and a hint mentioning `dominio` (SC-007).
+   - **Superseded exclusion**: querying `magic_runes` or `catalogo_runas_magicas` returns `error="collection_not_found"`, and neither appears in `list_csv_collections` or wildcard searches.
+   - **Draft handling**: querying `heroics_examples` with default `include_draft=false` returns `0` rows and `catalog_status="draft"` with an explicit draft notice; passing `include_draft=true` returns the draft rows (SC-008).
+   - **Canonical power sort**: `spells` sorts by `tipo_hechizo` (`truco < rapido < basico < potente < cataclismo`), `coste_recurso`, `ranuras_hechizo`.
+
+## 2. Run Related `rules_rag` & Workflow Regressions
 
 From `agent/`:
 
@@ -44,13 +44,12 @@ uv run pytest tests/unit/test_rules_rag_retrieval.py tests/unit/test_rules_rag_s
 ```
 
 ### Expected Outcome
-- All existing tests pass without modification (backward compatibility of optional tool parameters preserved).
+- All existing tests pass cleanly.
 
-## 3. End-to-End Verification (Live Stack — Calibration Run 6)
+## 3. Manual Smoke Check Against Live Stack (Optional)
 
-After deployment with the live stack:
-1. Ask a source-inventory question (*"¿Qué manuales y fuentes tienes disponibles?"*) → verify grouped deterministic response in `< 1 s` with no paths or filenames.
-2. Ask a rule vs. example collision question (equivalent to `TC-D01`) and a combat-interruption question (equivalent to `TC-B02`) → verify normative rules are cited without contamination.
-3. Ask a formula/dice-average question (equivalent to `TC-C01` / `TC-C02` / `TC-D03`) → verify exact result with concise plain-text steps and no LaTeX.
-4. Ask a global catalog count question (equivalent to `TC-F01`) → verify exact total and grouped breakdown, with deterministic `count_catalog_stats` tool execution completing in `< 1.5 s` (end-to-end latency includes LLM planner/synthesis unless short-circuited).
-5. Run the 19-case calibration suite and compare against Corrida 5 baseline (`23/38` strict, `31/38` benevolent, `937.6 s`) to verify **SC-001** (`>= 30/38` strict, `>= 35/38` benevolent) and **SC-005** (`<= 840 s`).
+1. Query `runes` with `escuela="fuego"` and `dominio="elemental"` → returns matching runes without `unregistered_magic_type`.
+2. Query `runes` with `escuela="elemental"` → returns `unregistered_magic_type` hinting at `dominio`.
+3. Query `spells` with `coste_recurso="1"` → verifies no `10`/`11`/`12` rows leak into results.
+4. Query `heroics_examples` without `include_draft` → verifies `0` rows and explicit `draft` status message.
+5. Query `magic_runes` → verifies `collection_not_found`.

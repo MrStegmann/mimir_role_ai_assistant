@@ -55,7 +55,7 @@ async def test_csv_catalog_store_import_query_update_delete(
     assert meta["collection_name"] == "spells"
     assert meta["row_count"] == 2
     assert "Maná" in meta["columns"]
-    assert "Escuela" in meta["columns"]
+    assert "escuela" in meta["columns"]
 
     # Collection exists with exact rows
     listed = await store.list_collections()
@@ -438,12 +438,12 @@ async def test_unified_spells_collection_multiple_schools_and_scoped_delete(
     assert listed[0]["row_count"] == 2
     assert "Maná" in listed[0]["columns"]
     assert "Espíritu" in listed[0]["columns"]
-    assert "Escuela" in listed[0]["columns"]
+    assert "escuela" in listed[0]["columns"]
 
     # Both schools live in the same 'spells' collection
     _, shadow_rows = await store.query_collection("spells", search_text="Toque corruptor")
     assert len(shadow_rows) == 1
-    assert shadow_rows[0]["Escuela"] == "sombra"
+    assert shadow_rows[0]["escuela"] == "sombras"
 
     # Deleting arcane_spells only removes arcane rows, keeping shadow_spells intact
     deleted = await store.delete_csv_collection("arcane_spells")
@@ -572,9 +572,9 @@ async def test_magia_vil_import_distinct_values_and_catalog_summary(
     assert [r["Nombre"] for r in chi_rows] == ["Onda de Chi"]
 
     # Boundary match: "vil" only returns vil rows
-    _, vil_rows = await store.query_collection("spells", filters={"Escuela": "vil"})
+    _, vil_rows = await store.query_collection("spells", filters={"escuela": "vil"})
     assert len(vil_rows) == 3
-    assert all(r["Escuela"] == "vil" for r in vil_rows)
+    assert all(r["escuela"] == "vil" for r in vil_rows)
 
     tool = MongoCsvTool(store=store)
     summary = await tool.build_catalog_summary_text()
@@ -590,7 +590,7 @@ async def test_resolve_query_magia_vil_top_list_and_unregistered_magic_type(
     await store.import_csv_text(
         filename="hechizos_vil.csv",
         raw_text=(
-            "Nombre,Tipo,Tipo de hechizo,Utilidad,Maná,Efecto\n"
+            "Nombre,Tipo,tipo_hechizo,Utilidad,coste_recurso,Efecto\n"
             "Fuego Vil Menor,Vil,Truco,Ofensiva,0,1d4\n"
             "Descarga Vil,Vil,Básico,Ofensiva,4,1d8\n"
             "Maldición de Agonía,Vil,Potente,Ofensiva,7,2d6\n"
@@ -602,7 +602,7 @@ async def test_resolve_query_magia_vil_top_list_and_unregistered_magic_type(
     await store.import_csv_text(
         filename="hechizos_de_chi.csv",
         raw_text=(
-            "Nombre,Tipo,Tipo de hechizo,Utilidad,Espíritu,Efecto\n"
+            "Nombre,Tipo,tipo_hechizo,Utilidad,coste_recurso,Efecto\n"
             "Palma del Tigre,Chi,Cataclismo,Ofensiva,20,5d8\n"
         ),
     )
@@ -620,7 +620,7 @@ async def test_resolve_query_magia_vil_top_list_and_unregistered_magic_type(
     )
     assert status is None
     assert len(items) == 5
-    assert all("Escuela: vil" in item.text for item in items)
+    assert all("escuela: vil" in item.text for item in items)
     assert "Apocalipsis Vil" in items[0].text
     assert "Lluvia de Fuego Vil" in items[1].text
 
@@ -990,9 +990,9 @@ async def test_redesigned_snake_case_spell_csv_no_duplicate_escuela_and_ranks_by
     assert schools == ["arcano"]
     status, filt = resolve_requested_magic_school("lista 5 hechizos de magia arcana", schools)
     assert status == "registered"
-    assert filt == {"Escuela": "arcano"}
+    assert filt == {"escuela": "arcano"}
 
-    # Ranking with canonical and legacy sort_by aliases puts Cataclismo ahead of Truco
+    # Ranking with canonical sort_by puts Cataclismo ahead of Truco; legacy headers no longer auto-map
     _, rows_canonical = await store.query_collection(
         "spells",
         sort_by="tipo_hechizo,coste_recurso",
@@ -1007,7 +1007,7 @@ async def test_redesigned_snake_case_spell_csv_no_duplicate_escuela_and_ranks_by
         sort_order="desc",
         limit=3,
     )
-    assert [r["nombre"] for r in rows_legacy_alias] == ["Meteoro", "Bola de fuego", "Afiladura mágica"]
+    assert [r["nombre"] for r in rows_legacy_alias] == ["Afiladura mágica", "Meteoro", "Bola de fuego"]
 
 
 @pytest.mark.asyncio
@@ -1075,10 +1075,23 @@ async def test_count_catalog_stats_totals_breakdown_filters_distinct_and_validat
     assert data_filt["total_count"] == 3
     assert set(data_filt["breakdown"].keys()) == {"Básico", "Cataclismo", "Rápido"}
 
-    # Zero-match query
-    raw_zero, _ = await tool.execute(
+    # Unregistered magic school fails closed in count_catalog_stats
+    raw_unreg, ev_unreg = await tool.execute(
         "count_catalog_stats",
         {"collection": "spells", "filters": {"Escuela": "Inexistente"}},
+    )
+    data_unreg = json.loads(raw_unreg)
+    assert data_unreg["error"] == "unregistered_magic_type"
+    assert data_unreg["total_count"] == 0
+    assert ev_unreg == []
+
+    # Zero-match query with valid registered filters
+    raw_zero, _ = await tool.execute(
+        "count_catalog_stats",
+        {
+            "collection": "spells",
+            "filters": {"Escuela": "Luz Sagrada", "Tipo de hechizo": "Cataclismo"},
+        },
     )
     data_zero = json.loads(raw_zero)
     assert data_zero["error"] is None
@@ -1227,7 +1240,7 @@ def test_escuela_prefix_resolves_registered_school_and_rejects_unregistered() ->
         ["arcano", "sombra", "vil"],
     )
     assert status == "registered"
-    assert filt == {"Escuela": "arcano"}
+    assert filt == {"escuela": "arcano"}
 
     # Legacy multi-word capitalized label still resolves cleanly
     status_legacy, filt_legacy = resolve_requested_magic_school(
@@ -1235,7 +1248,7 @@ def test_escuela_prefix_resolves_registered_school_and_rejects_unregistered() ->
         ["Magia Arcana", "Magia Vil"],
     )
     assert status_legacy == "registered"
-    assert filt_legacy == {"Escuela": "Magia Arcana"}
+    assert filt_legacy == {"escuela": "Magia Arcana"}
 
     # Explicit "escuela de <school>" syntax also resolves
     status_de, filt_de = resolve_requested_magic_school(
@@ -1243,7 +1256,7 @@ def test_escuela_prefix_resolves_registered_school_and_rejects_unregistered() ->
         ["arcano", "sombra"],
     )
     assert status_de == "registered"
-    assert filt_de == {"Escuela": "sombra"}
+    assert filt_de == {"escuela": "sombra"}
 
     # Explicit unregistered school still fails closed (plural and singular with "escuela")
     for unknown_q in (
@@ -1253,4 +1266,368 @@ def test_escuela_prefix_resolves_registered_school_and_rejects_unregistered() ->
         u_status, u_filt = resolve_requested_magic_school(unknown_q, ["arcano", "sombra", "vil"])
         assert u_status == "unregistered", f"Expected unregistered for {unknown_q}"
         assert u_filt is None
+
+
+
+# ---------------------------------------------------------------------------
+# US5 Regression Tests: Canonical CSV Normalization & False-Positive Prevention
+# ---------------------------------------------------------------------------
+
+
+def test_us5_no_legacy_headers_in_prompts_or_tool_schemas() -> None:
+    """SC-005: Prompts and tool schemas must contain zero active legacy headers."""
+    from dmai_agent.tools.csv_mongo_tool import (
+        CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT,
+        CSV_TOOL_PLANNER_SYSTEM_PROMPT,
+    )
+
+    legacy_headers = ("Tipo de hechizo", "Maná", "Ranuras de hechizo")
+    schema_blob = json.dumps(MongoCsvTool.get_tool_definitions(), ensure_ascii=False)
+    for surface_name, text in (
+        ("planner_prompt", CSV_TOOL_PLANNER_SYSTEM_PROMPT),
+        ("json_fallback_prompt", CSV_TOOL_JSON_FALLBACK_SYSTEM_PROMPT),
+        ("tool_definitions", schema_blob),
+    ):
+        for header in legacy_headers:
+            assert header not in text, f"Legacy header '{header}' leaked into {surface_name}"
+
+
+@pytest.mark.asyncio
+async def test_us5_strict_invalid_column_rejection_for_legacy_and_reserved_keys(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    """Legacy column names and _/$-prefixed keys must fail with invalid_column."""
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="spells.csv",
+        raw_text=(
+            "id,nombre,escuela,tipo_hechizo,coste_recurso,ranuras_hechizo,es_sanacion,etiquetas\n"
+            "spell:luz_sagrada:destello,Destello,luz_sagrada,basico,1,1,true,luz|curacion\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+
+    for bad_col in ("Tipo de hechizo", "Maná", "Ranuras de hechizo", "_doc_id", "$where"):
+        q_raw, q_ev = await tool.execute(
+            "query_csv_collection",
+            {"collection": "spells", "filters": {bad_col: "1"}},
+        )
+        q_data = json.loads(q_raw)
+        assert q_data["error"] == "invalid_column", f"Expected invalid_column for {bad_col}"
+        assert bad_col in q_data["rejected_columns"]
+        assert q_ev == []
+
+        s_raw, s_ev = await tool.execute(
+            "count_catalog_stats",
+            {"collection": "spells", "filters": {bad_col: "1"}},
+        )
+        s_data = json.loads(s_raw)
+        assert s_data["error"] == "invalid_column", f"Expected invalid_column in stats for {bad_col}"
+        assert s_ev == []
+
+
+@pytest.mark.asyncio
+async def test_us5_exact_matching_numeric_boolean_categorical_and_multivalue_tokens(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    """SC-006: Prevent substring false positives on exact and delimited multivalue columns."""
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="spells.csv",
+        raw_text=(
+            "id,nombre,escuela,tipo_hechizo,coste_recurso,ranuras_hechizo,es_sanacion,etiquetas\n"
+            "spell:luz_sagrada:a,Toque de Luz,luz_sagrada,truco,1,1,true,luz|curacion\n"
+            "spell:luz_sagrada:b,Pilar Solar,luz_sagrada,cataclismo,10,4,false,luz_radiante|fuego\n"
+            "spell:sombras:c,Dolor,sombras,basico,11,2,false,sombra|dot\n"
+            "spell:sombras:d,Plaga,sombras,potente,12,3,false,sombras|area\n"
+        ),
+    )
+    await store.import_csv_text(
+        filename="rasgos_positivos.csv",
+        raw_text=(
+            "id,nombre,polaridad,niveles_max,incompatible_ids\n"
+            "trait:pos:agil,Ágil,positivo,3,trait:neg:torpe;trait:neg:lento\n"
+            "trait:pos:rapido,Rápido,positivo,,trait:neg:lento_extremo\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+
+    # Numeric exact match: "1" must NOT match "10", "11", or "12"
+    raw_cost1, _ = await tool.execute(
+        "query_csv_collection",
+        {"collection": "spells", "filters": {"coste_recurso": "1"}},
+    )
+    data_cost1 = json.loads(raw_cost1)
+    assert [r["nombre"] for r in data_cost1["rows"]] == ["Toque de Luz"]
+
+    # Boolean exact match
+    raw_heal, _ = await tool.execute(
+        "query_csv_collection",
+        {"collection": "spells", "filters": {"es_sanacion": "true"}},
+    )
+    assert [r["nombre"] for r in json.loads(raw_heal)["rows"]] == ["Toque de Luz"]
+
+    # Multivalue token match on pipe-delimited 'etiquetas': "luz" must NOT match "luz_radiante"
+    raw_tag_luz, _ = await tool.execute(
+        "query_csv_collection",
+        {"collection": "spells", "filters": {"etiquetas": "luz"}},
+    )
+    assert [r["nombre"] for r in json.loads(raw_tag_luz)["rows"]] == ["Toque de Luz"]
+
+    # Multivalue token match on semicolon-delimited 'incompatible_ids':
+    # "trait:neg:lento" must NOT match "trait:neg:lento_extremo"
+    raw_inc, _ = await tool.execute(
+        "query_csv_collection",
+        {"collection": "rasgos", "filters": {"incompatible_ids": "trait:neg:lento"}},
+    )
+    assert [r["nombre"] for r in json.loads(raw_inc)["rows"]] == ["Ágil"]
+
+    # Empty niveles_max preserved as "(sin especificar)" in count_catalog_stats breakdown
+    raw_stats, _ = await tool.execute(
+        "count_catalog_stats",
+        {"collection": "rasgos", "group_by_column": "niveles_max"},
+    )
+    stats_data = json.loads(raw_stats)
+    assert stats_data["total_count"] == 2
+    assert stats_data["breakdown"] == {"(sin especificar)": 1, "3": 1}
+
+    # Canonical snake_case alias convergence for escuela ("luz" -> luz_sagrada, "sombra" -> sombras)
+    raw_alias_luz, _ = await tool.execute(
+        "query_csv_collection",
+        {"collection": "spells", "filters": {"escuela": "luz"}},
+    )
+    assert len(json.loads(raw_alias_luz)["rows"]) == 2
+    raw_alias_sombra, _ = await tool.execute(
+        "query_csv_collection",
+        {"collection": "spells", "filters": {"escuela": "sombra"}},
+    )
+    assert len(json.loads(raw_alias_sombra)["rows"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_us5_runes_escuela_vs_dominio_and_elemental_hint(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    """SC-007: runes accepts agua/aire/fuego/tierra on escuela and elemental on dominio; rejects escuela=elemental."""
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="runes.csv",
+        raw_text=(
+            "id,nombre,escuela,dominio,tipo,utilidad,es_sanacion,recurso\n"
+            "rune:fuego:ignis,Runa de Ignis,fuego,elemental,activa,ofensiva,false,mana\n"
+            "rune:agua:marea,Runa de Marea,agua,elemental,trampa,control,false,mana\n"
+            "rune:aire:brisa,Runa de Brisa,aire,elemental,activa,movilidad,false,mana\n"
+            "rune:tierra:roca,Runa de Roca,tierra,elemental,activa,defensiva,false,mana\n"
+            "rune:arcano:sello,Sello Arcano,arcano,arcano,activa,utilidad,false,mana\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+
+    for elem in ("agua", "aire", "fuego", "tierra"):
+        raw_ok, _ = await tool.execute(
+            "query_csv_collection",
+            {"collection": "runes", "filters": {"escuela": elem}},
+        )
+        data_ok = json.loads(raw_ok)
+        assert data_ok["total_returned"] == 1
+        assert data_ok["rows"][0]["escuela"] == elem
+
+    # dominio="elemental" returns all 4 elemental runes
+    raw_dom, _ = await tool.execute(
+        "query_csv_collection",
+        {"collection": "runes", "filters": {"dominio": "elemental"}},
+    )
+    assert json.loads(raw_dom)["total_returned"] == 4
+
+    # escuela="elemental" on runes fails closed with hint pointing to 'dominio'
+    raw_err, ev_err = await tool.execute(
+        "query_csv_collection",
+        {"collection": "runes", "filters": {"escuela": "elemental"}},
+    )
+    err_data = json.loads(raw_err)
+    assert err_data["error"] == "unregistered_magic_type"
+    assert "dominio" in err_data["details"].lower()
+    assert ev_err == []
+
+    # count_catalog_stats shares validation for runes.escuela / runes.dominio
+    raw_stats_ok, _ = await tool.execute(
+        "count_catalog_stats",
+        {"collection": "runes", "filters": {"dominio": "elemental"}},
+    )
+    stats_ok = json.loads(raw_stats_ok)
+    assert stats_ok["error"] is None
+    assert stats_ok["total_count"] == 4
+
+    raw_stats_err, ev_stats_err = await tool.execute(
+        "count_catalog_stats",
+        {"collection": "runes", "filters": {"escuela": "elemental"}},
+    )
+    stats_err = json.loads(raw_stats_err)
+    assert stats_err["error"] == "unregistered_magic_type"
+    assert "dominio" in stats_err["details"].lower()
+    assert stats_err["total_count"] == 0
+    assert ev_stats_err == []
+
+
+@pytest.mark.asyncio
+async def test_us5_superseded_catalogs_excluded_and_draft_catalog_gated(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    """SC-008: magic_runes/catalogo_runas_magicas excluded; heroics_examples draft gated by include_draft."""
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="runes.csv",
+        raw_text="id,nombre,escuela,dominio\nrune:fuego:a,Ignis,fuego,elemental\n",
+    )
+    await store.import_csv_text(
+        filename="heroics-examples.csv",
+        raw_text=(
+            "id,nombre,personaje,tipo,iconos_trp3\n"
+            "hero:1,Salto Heroico,Alden,activa,ability_leap;spell_fire\n"
+        ),
+        manifest_entry={"doc_id": "heroics_examples", "status": "draft", "version": "1.0"},
+    )
+    # Simulate leftover superseded metadata entry in MongoDB
+    await store.metadata_col.insert_one(
+        {
+            "doc_id": "catalogo_runas_magicas",
+            "collection_name": "catalogo_runas_magicas",
+            "filename": "catalogo_runas_magicas.csv",
+            "columns": ["nombre"],
+            "row_count": 10,
+            "status": "superseded",
+        }
+    )
+
+    tool = MongoCsvTool(store=store)
+
+    # Excluded from listings
+    list_raw, _ = await tool.execute("list_csv_collections", {})
+    listed_names = {c["collection_name"] for c in json.loads(list_raw)["collections"]}
+    assert "runes" in listed_names
+    assert "magic_runes" not in listed_names
+    assert "catalogo_runas_magicas" not in listed_names
+
+    # Direct queries return collection_not_found
+    for old_id in ("magic_runes", "catalogo_runas_magicas"):
+        raw_old, _ = await tool.execute("query_csv_collection", {"collection": old_id})
+        data_old = json.loads(raw_old)
+        assert data_old["error"] == "collection_not_found"
+        assert "runes" in data_old["available_collections"]
+
+    # Draft catalog returns 0 rows / total_count=0 with catalog_status="draft" by default
+    draft_q_raw, _ = await tool.execute("query_csv_collection", {"collection": "heroics_examples"})
+    draft_q = json.loads(draft_q_raw)
+    assert draft_q["error"] is None
+    assert draft_q["catalog_status"] == "draft"
+    assert draft_q["total_returned"] == 0
+    assert draft_q["rows"] == []
+    assert "draft" in draft_q["message"].lower()
+
+    draft_s_raw, _ = await tool.execute("count_catalog_stats", {"collection": "heroics_examples"})
+    draft_s = json.loads(draft_s_raw)
+    assert draft_s["error"] is None
+    assert draft_s["catalog_status"] == "draft"
+    assert draft_s["total_count"] == 0
+    assert "draft" in draft_s["message"].lower()
+
+    # Opt-in include_draft=True returns draft rows and matches whole ';' token in iconos_trp3
+    optin_raw, _ = await tool.execute(
+        "query_csv_collection",
+        {
+            "collection": "heroics_examples",
+            "filters": {"iconos_trp3": "ability_leap"},
+            "include_draft": True,
+        },
+    )
+    optin = json.loads(optin_raw)
+    assert optin["total_returned"] == 1
+    assert optin["rows"][0]["nombre"] == "Salto Heroico"
+
+    optin_stats_raw, _ = await tool.execute(
+        "count_catalog_stats",
+        {"collection": "heroics_examples", "include_draft": True},
+    )
+    assert json.loads(optin_stats_raw)["total_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_us5_convergence_rune_validation_signals_and_canonical_defaults(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    """T042–T044: rune-targeted pre-checks, canonical planner keywords, and lowercase 'escuela'."""
+    for kw_query in (
+        "¿Qué runas de fuego hay?",
+        "Muéstrame las runas del dominio elemental",
+        "Lista habilidades de fuerza",
+        "¿Qué rasgos negativos existen?",
+        "¿Hay aptitudes heroicas de ejemplo?",
+        "Dame los ejemplos heroicos",
+    ):
+        assert MongoCsvTool._has_csv_planner_signal(kw_query) is True, f"Missing signal for: {kw_query}"
+
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="spells.csv",
+        raw_text=(
+            "id,nombre,escuela,tipo_hechizo\n"
+            "s1,Descarga Arcana,arcano,basico\n"
+        ),
+    )
+    await store.import_csv_text(
+        filename="runes.csv",
+        raw_text=(
+            "id,nombre,escuela,dominio,tipo\n"
+            "r1,Runa de Llama,fuego,elemental,inmediata\n"
+            "r2,Runa de Agua,agua,elemental,aura\n"
+        ),
+    )
+    tool = MongoCsvTool(store=store)
+
+    class _NoopLLM:
+        supports_tools = False
+
+        async def generate(self, system_prompt: str, user_prompt: str, **kwargs: Any) -> str:
+            return '{"tool_calls": []}'
+
+    # Rune queries with rune school (fuego) and rune domain (elemental) must NOT fail as unregistered
+    _, status_fuego = await tool.resolve_query_with_status(_NoopLLM(), "Muéstrame runas de fuego")
+    assert status_fuego is None
+
+    _, status_elem = await tool.resolve_query_with_status(_NoopLLM(), "¿Qué runas elementales existen?")
+    assert status_elem is None
+
+    # T046: "runas de dominio elemental" resolves against runes.dominio instead of failing closed
+    from dmai_agent.tools.csv_mongo_tool import resolve_requested_magic_school
+
+    dom_status, dom_filter = resolve_requested_magic_school(
+        "runas de dominio elemental",
+        ["fuego", "agua", "elemental"],
+    )
+    assert dom_status == "registered"
+    assert dom_filter == {"dominio": "elemental"}
+
+    _, status_dom_phrase = await tool.resolve_query_with_status(
+        _NoopLLM(), "Muéstrame las runas de dominio elemental"
+    )
+    assert status_dom_phrase is None
+
+    bad_dom_status, bad_dom_filter = resolve_requested_magic_school(
+        "runas de dominio inexistente",
+        ["fuego", "agua", "elemental"],
+    )
+    assert bad_dom_status == "unregistered"
+    assert bad_dom_filter is None
+
+    # Truly unregistered rune magic type fails closed
+    _, status_unknown = await tool.resolve_query_with_status(_NoopLLM(), "Lista runas de cronomancia")
+    assert status_unknown == "unregistered_magic_type"
+
+    # Canonical lowercase 'escuela' default when importing spell CSV without an escuela column
+    meta_no_escuela = await store.import_csv_text(
+        filename="hechizos_arcano_min.csv",
+        raw_text="nombre,coste_recurso\nChispa Arcana,2\n",
+    )
+    assert "escuela" in meta_no_escuela["columns"]
+    assert "Escuela" not in meta_no_escuela["columns"]
 

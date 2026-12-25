@@ -1,8 +1,8 @@
 # Interface Contracts: Query Accuracy Tools (`009-query-accuracy-tools`)
 
-**Date**: 2026-12-23 | **Spec**: [spec.md](spec.md)
+**Date**: 2026-12-25 | **Spec**: [spec.md](spec.md)
 
-All four tools are internal Python/LLM tool interfaces inside `api-agent` (`dmai_agent.tools.*`) using OpenAI/Ollama-compatible function schemas and Pydantic v2 models. No new public HTTP endpoints are added; existing `POST /chat` and `/admin/chat` inherit the improved accuracy automatically.
+All tools are internal Python/LLM tool interfaces inside `api-agent` (`dmai_agent.tools.*`) using OpenAI/Ollama-compatible function schemas and Pydantic v2 models. No new public HTTP endpoints are added.
 
 ---
 
@@ -10,33 +10,12 @@ All four tools are internal Python/LLM tool interfaces inside `api-agent` (`dmai
 
 **Module**: `agent/src/dmai_agent/tools/rules_search_tool.py`
 
-### Function Tool Schema (Ollama / OpenAI)
-```json
-{
-  "type": "function",
-  "function": {
-    "name": "search_rules_manual",
-    "description": "Busca reglas del manual en Qdrant aplicando filtros opcionales de tipo de contenido, categoría temática o doc_id para evitar colisiones entre ejemplos y reglas normativas.",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "query": { "type": "string", "description": "Consulta de búsqueda sobre reglas del manual." },
-        "tipo": { "type": "string", "description": "Tipo permitido: regla, hechizo, clase, profesion, equipo, heroica, rasgo, habilidad." },
-        "categoria": { "type": "string", "description": "Categoría permitida del vocabulario controlado (ej. combate, magia_arcana, reglas_sistema)." },
-        "doc_id": { "type": "string", "description": "Identificador normalizado de documento [a-z0-9_]+." },
-        "top_k": { "type": "integer", "description": "Máximo de resultados (1..20, por defecto 5)." }
-      },
-      "required": ["query"]
-    }
-  }
-}
-```
-
-### Error & Fallback Behavior
-- Unknown `tipo`, unknown `categoria`, or invalid `doc_id` → returns `{"error": "invalid_filter", "message": "...", "results": []}` without invoking Qdrant.
-- `filter_source="inferred"` and 0 matches → executes **one** unfiltered retry, returns `broadened_fallback: true` with Spanish fallback note.
-- `filter_source="explicit"` and 0 matches → returns `results: []`, `broadened_fallback: false`.
-- Qdrant exception/timeout → returns `{"error": "service_unavailable", "message": "...", "results": []}`.
+- **Parameters**: `query` (required `str`), `tipo?` (`VALID_TIPOS`), `categoria?` (`VALID_CATEGORIAS`), `doc_id?` (`^[a-z0-9_]+$`), `top_k?` (`int`, `1..20`, default `5`).
+- **Behavior**:
+  - Invalid filter → `error="invalid_filter"`, no Qdrant call.
+  - `filter_source="inferred"` & 0 results → single unfiltered retry, `broadened_fallback=true`, `_BROADENED_FALLBACK_MESSAGE`.
+  - `filter_source="explicit"` & 0 results → no retry, `broadened_fallback=false`.
+  - Qdrant failure/timeout (`15.0s`) → `error="service_unavailable"`.
 
 ---
 
@@ -44,27 +23,12 @@ All four tools are internal Python/LLM tool interfaces inside `api-agent` (`dmai
 
 **Module**: `agent/src/dmai_agent/tools/catalog_info_tool.py`
 
-### Function Tool Schema (Ollama / OpenAI)
-```json
-{
-  "type": "function",
-  "function": {
-    "name": "list_manual_sources",
-    "description": "Devuelve el catálogo público determinista de documentos narrativos del manual y catálogos tabulares registrados, agrupados por tipo, sin exponer rutas internas.",
-    "parameters": {
-      "type": "object",
-      "properties": {},
-      "required": []
-    }
-  }
-}
-```
-
-### Player-Facing Response Format
-- Generated deterministically (`llm_invoked=False`, `< 1 s`).
-- Grouped clearly under **Documentos narrativos del manual** (`md`/`txt`) and **Catálogos tabulares** (`csv`).
-- Each line includes only: `doc_id`, `file_type`, `status`, `chunk_count` (fragmentos/registros), and `version` (`vX.Y` or `"no especificada"`).
-- Never contains `filename`, filesystem paths, or internal error messages.
+- **Parameters**: `{}` (none).
+- **Behavior**:
+  - Deterministic (`llm_invoked=False`, `< 1 s`).
+  - Projects `ManualSourceEntry(doc_id, file_type, status, chunk_count, version)` (`extra="forbid"`, `VERSION_RE` or `"no especificada"`), grouped into `narrative_documents` (`md|txt`) and `tabular_catalogs` (`csv`).
+  - Never exposes `filename`, filesystem paths, or internal errors.
+  - Missing/failing `DocumentRegistry` → `error="service_unavailable"`.
 
 ---
 
@@ -72,60 +36,79 @@ All four tools are internal Python/LLM tool interfaces inside `api-agent` (`dmai
 
 **Module**: `agent/src/dmai_agent/tools/math_tool.py`
 
-### Function Tool Schema (Ollama / OpenAI)
+- **Parameters**: `expression` (required `str`, `<= 200` chars).
+- **Bounds**: `MAX_EXPRESSION_LENGTH=200`, `MAX_EXPONENT_ABS=100`, `MAX_DICE_COUNT=1000`, `MAX_DICE_SIDES=10000`.
+- **Response**: `{"expression": "...", "result": ..., "steps": [...], "error": null}` (plain Spanish steps, zero LaTeX).
+- **Error codes**: `empty_expression`, `expression_too_long`, `exponent_too_large`, `invalid_dice_notation`, `division_by_zero`, `disallowed_function`, `unsupported_syntax`.
+
+---
+
+## Tool 4: `query_csv_collection` & `count_catalog_stats`
+
+**Module**: `agent/src/dmai_agent/tools/csv_mongo_tool.py`
+
+### `query_csv_collection` Schema Updates (US5)
 ```json
 {
   "type": "function",
   "function": {
-    "name": "math_eval",
-    "description": "Evalúa de forma exacta y segura expresiones aritméticas, comparaciones numéricas, funciones permitidas (floor, ceil, round, min, max, abs) y valor esperado de notaciones de dados (ej. 3d6 -> 10.5).",
+    "name": "query_csv_collection",
+    "description": "Consulta filas exactas de una colección CSV canónica en MongoDB (spells, skills, runes, rasgos, heroics_examples).",
     "parameters": {
       "type": "object",
       "properties": {
-        "expression": { "type": "string", "description": "Expresión numérica o con notación de dados (máx. 200 caracteres)." }
+        "collection": {
+          "type": "string",
+          "description": "Colección activa ('spells', 'skills', 'runes', 'rasgos'), 'heroics_examples' (estado draft) o '*' para buscar en colecciones activas."
+        },
+        "search_text": {
+          "type": "string",
+          "description": "Texto o nombre concreto a buscar en campos de texto libre."
+        },
+        "filters": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Filtros por nombres de columna canónicos exactos (insensible a mayúsculas y tildes). Ej.: {'escuela': 'luz_sagrada', 'tipo_hechizo': 'potente'} o {'dominio': 'elemental'}."
+        },
+        "sort_by": {
+          "type": "string",
+          "description": "Columna(s) canónicas para ordenar (separadas por coma), ej. 'tipo_hechizo,coste_recurso' o 'ranuras_hechizo'."
+        },
+        "sort_order": { "type": "string", "enum": ["desc", "asc"] },
+        "limit": { "type": "integer", "description": "Máximo de filas (1..50, por defecto 15)." },
+        "include_draft": { "type": "boolean", "description": "Si es true, permite consultar registros en estado draft (ej. heroics_examples). Por defecto false." }
       },
-      "required": ["expression"]
+      "required": []
     }
   }
 }
 ```
 
-### Response JSON
-```json
-{
-  "expression": "3d6 + 2",
-  "result": 12.5,
-  "steps": ["3d6 (promedio) = 3 * (6 + 1) / 2 = 10.5", "10.5 + 2 = 12.5"],
-  "error": null
-}
-```
-- Player-facing responses **always** include concise `steps` alongside `result` in plain text with **no LaTeX delimiters**.
-- Disallowed syntax, functions, attributes, `len > 200`, `abs(exponent) > 100`, or division by zero return `result: null` and a controlled `error` code.
-
----
-
-## Tool 4: `count_catalog_stats`
-
-**Module**: `agent/src/dmai_agent/tools/csv_mongo_tool.py` (registered alongside `list_csv_collections` and `query_csv_collection`)
-
-### Function Tool Schema (Ollama / OpenAI)
+### `count_catalog_stats` Schema Updates (US5)
 ```json
 {
   "type": "function",
   "function": {
     "name": "count_catalog_stats",
-    "description": "Calcula conteos exactos totales, desgloses agrupados por una columna permitida y valores distintos sobre la colección completa en MongoDB.",
+    "description": "Calcula conteos exactos totales, desgloses agrupados y valores distintos sobre una colección CSV canónica en MongoDB.",
     "parameters": {
       "type": "object",
       "properties": {
-        "collection": { "type": "string", "description": "Nombre de colección CSV en MongoDB (ej. 'spells', 'rasgos')." },
-        "group_by_column": { "type": "string", "description": "Columna opcional permitida para agrupar o listar valores distintos." },
+        "collection": {
+          "type": "string",
+          "description": "Nombre de colección CSV en MongoDB (ej. 'spells', 'skills', 'runes', 'rasgos')."
+        },
+        "group_by_column": {
+          "type": "string",
+          "description": "Columna canónica permitida para agrupar o listar valores distintos."
+        },
         "filters": {
           "type": "object",
           "additionalProperties": { "type": "string" },
-          "description": "Filtros opcionales por columnas permitidas."
+          "description": "Filtros exactos por columnas canónicas permitidas (o token completo en columnas multivalor)."
         },
-        "include_distinct": { "type": "boolean", "description": "Si es true, incluye la lista ordenada y sin duplicados de valores de group_by_column." }
+        "include_distinct": { "type": "boolean" },
+        "include_draft": { "type": "boolean", "description": "Si es true, incluye registros en estado draft. Por defecto false." }
       },
       "required": ["collection"]
     }
@@ -133,7 +116,13 @@ All four tools are internal Python/LLM tool interfaces inside `api-agent` (`dmai
 }
 ```
 
-### Error Behavior
-- Missing collection → `{"error": "collection_not_found", "available_collections": [...]}`.
-- Unknown or `_`/`$`-prefixed `group_by_column` or filter key → `{"error": "invalid_column", "rejected_columns": [...], "message": "..."}` (never silently drops an invalid `group_by_column` or ignores invalid filter criteria in stats mode).
-- Zero matching records → `{"collection": "...", "total_count": 0, "breakdown": {}, "error": null}`.
+### Canonical Error & Status Contracts (US5)
+| Condition | Error / Status | Expected Behavior |
+| :--- | :--- | :--- |
+| Obsolete column name (`Tipo de hechizo`, `Maná`, `Ranuras de hechizo`, etc.) or `_`/`$`-prefixed key | `error="invalid_column"` | Rejected strictly with `rejected_columns: [...]`; never auto-mapped or silently dropped. |
+| Direct query to superseded catalog (`magic_runes`, `catalogo_runas_magicas`) | `error="collection_not_found"` | Excluded from listings, wildcard searches, and stats; returns active `available_collections`. |
+| Unregistered `escuela` on `spells` or `runes` | `error="unregistered_magic_type"` | Returns registered values from that specific collection (`spells.escuela` or `runes.escuela`). |
+| `escuela: "elemental"` on `runes` | `error="unregistered_magic_type"` | Returns Spanish hint that `elemental` belongs to the `dominio` field on `runes`. |
+| `collection="heroics_examples"` with `include_draft=false` (default) | `catalog_status="draft"`, `error=null` | Returns `rows: []` / `total_count: 0` with explicit Spanish notice that the catalog is in `draft` status unless `include_draft=true`. |
+| Zero matching rows for literal search/filter | `error=null` | Returns `rows: []` / `total_count: 0` (no arbitrary top-N fallback). |
+| MongoDB failure | `error="service_unavailable"` | Player-safe Spanish message, zero internal traces. |

@@ -58,10 +58,10 @@ _ESCUELA_DISPLAY_LABELS: dict[str, str] = {
     "magia_arcana": "arcano",
     "vil": "vil",
     "magia_vil": "vil",
-    "sombras": "sombra",
-    "sombra": "sombra",
-    "luz": "luz",
-    "luz_sagrada": "luz",
+    "sombras": "sombras",
+    "sombra": "sombras",
+    "luz": "luz_sagrada",
+    "luz_sagrada": "luz_sagrada",
     "elune": "elune",
     "chi": "chi",
     "elemental": "elemental",
@@ -192,23 +192,23 @@ def _escape_md_block(value: str | None) -> str:
 def format_single_spell(doc: SearchResult) -> str:
     """Format a single spell SearchResult into the exact deterministic Markdown template."""
     fields = parse_csv_result_fields(doc)
-    nombre = _escape_md_inline(_get_field(fields, "Nombre", "Hechizo"))
-    tipo = _escape_md_inline(_get_field(fields, "Tipo"))
-    categoria = _escape_md_inline(_get_field(fields, "Tipo de hechizo", "tipo_hechizo", "Categoría"))
-    utilidad = _escape_md_inline(_get_field(fields, "Utilidad"))
-    ranuras = _escape_md_cell(_get_field(fields, "Ranuras de hechizo", "ranuras_hechizo", "Ranuras"))
+    nombre = _escape_md_inline(_get_field(fields, "nombre", "Nombre", "Hechizo"))
+    tipo = _escape_md_inline(_get_field(fields, "tipo", "Tipo"))
+    categoria = _escape_md_inline(_get_field(fields, "tipo_hechizo", "Tipo de hechizo", "Categoría"))
+    utilidad = _escape_md_inline(_get_field(fields, "utilidad", "Utilidad"))
+    ranuras = _escape_md_cell(_get_field(fields, "ranuras_hechizo", "Ranuras de hechizo", "Ranuras"))
     cost_label, cost_value = _detect_cost(fields)
     cost_label_esc = _escape_md_cell(cost_label)
     cost_value_esc = _escape_md_cell(cost_value)
-    acciones = _escape_md_cell(_get_field(fields, "Acciones"))
+    acciones = _escape_md_cell(_get_field(fields, "acciones", "Acciones"))
     aoo = _escape_md_cell(
-        _bool_es(_get_field(fields, "Ataque Oportunidad", "ataque_oportunidad", "Ataque de Oportunidad"))
+        _bool_es(_get_field(fields, "ataque_oportunidad", "Ataque Oportunidad", "Ataque de Oportunidad"))
     )
-    canalizable = _escape_md_cell(_bool_es(_get_field(fields, "Canalizable")))
-    duracion = _escape_md_cell(_duration_es(_get_field(fields, "Turnos", "Duración", "duracion_turnos")))
-    enfriamiento = _escape_md_cell(_cooldown_es(_get_field(fields, "Enfriamiento")))
-    efecto = _escape_md_block(_get_field(fields, "Efecto", "Efecto Principal"))
-    descripcion = _escape_md_inline(_get_field(fields, "Descripción", "Descripcion"))
+    canalizable = _escape_md_cell(_bool_es(_get_field(fields, "canalizable", "Canalizable")))
+    duracion = _escape_md_cell(_duration_es(_get_field(fields, "turnos", "Turnos", "Duración", "duracion_turnos")))
+    enfriamiento = _escape_md_cell(_cooldown_es(_get_field(fields, "enfriamiento", "Enfriamiento")))
+    efecto = _escape_md_block(_get_field(fields, "efecto", "Efecto", "Efecto Principal"))
+    descripcion = _escape_md_inline(_get_field(fields, "descripcion", "Descripción", "Descripcion"))
 
     rendered = (
         f"### {nombre}\n\n"
@@ -241,14 +241,14 @@ def format_spell_list(docs: Sequence[SearchResult]) -> str:
             "| --- | --- | --- | --- | --- |",
         ]
     for fields in parsed:
-        nombre = _escape_md_cell(_get_field(fields, "Nombre", "Hechizo"))
-        escuela = _escape_md_cell(_humanize_escuela(_get_field(fields, "Escuela")))
-        tipo = _escape_md_cell(_get_field(fields, "Tipo"))
-        categoria = _escape_md_cell(_get_field(fields, "Tipo de hechizo", "tipo_hechizo", "Categoría"))
+        nombre = _escape_md_cell(_get_field(fields, "nombre", "Nombre", "Hechizo"))
+        escuela = _escape_md_cell(_humanize_escuela(_get_field(fields, "escuela", "Escuela")))
+        tipo = _escape_md_cell(_get_field(fields, "tipo", "Tipo"))
+        categoria = _escape_md_cell(_get_field(fields, "tipo_hechizo", "Tipo de hechizo", "Categoría"))
         cost_label, cost_value = _detect_cost(fields)
         coste = _escape_md_cell(f"{cost_value} ({cost_label})" if cost_value != _MISSING else _MISSING)
         if has_utilidad:
-            utilidad = _escape_md_cell(_get_field(fields, "Utilidad"))
+            utilidad = _escape_md_cell(_get_field(fields, "utilidad", "Utilidad"))
             lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} | {utilidad} |")
         else:
             lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} |")

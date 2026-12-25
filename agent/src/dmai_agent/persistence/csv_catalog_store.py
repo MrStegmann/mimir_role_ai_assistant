@@ -10,9 +10,10 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from loguru import logger
@@ -30,24 +31,204 @@ UNIFIED_SPELLS_COLLECTION = "spells"
 UNIFIED_RASGOS_COLLECTION = "rasgos"
 UNIFIED_RASGOS_DOC_IDS = frozenset({"rasgos_positivos", "rasgos_negativos"})
 DUPLICATE_SPELL_DOC_IDS = frozenset({"grimorio_de_hechizos_de_elune"})
-SUPERSEDED_RUNE_DOC_IDS = frozenset({"magic_runes"})
+SUPERSEDED_CATALOG_IDS = frozenset({"magic_runes", "catalogo_runas_magicas"})
+SUPERSEDED_RUNE_DOC_IDS = SUPERSEDED_CATALOG_IDS
 EXCLUDED_CSV_DIRS = frozenset({"archive"})
 NON_ACTIVE_STATUSES = frozenset({"draft", "superseded", "quarantined"})
+
+SPELLS_ESCUELA_VALUES = frozenset(
+    {
+        "arcano",
+        "chi",
+        "elemental",
+        "elune",
+        "luz_sagrada",
+        "naturaleza",
+        "nigromancia",
+        "sombras",
+        "vil",
+    }
+)
+RUNES_DOMINIO_VALUES = SPELLS_ESCUELA_VALUES
+RUNES_ESCUELA_VALUES = frozenset(
+    {
+        "agua",
+        "aire",
+        "arcano",
+        "chi",
+        "elune",
+        "fuego",
+        "luz_sagrada",
+        "naturaleza",
+        "nigromancia",
+        "sombras",
+        "tierra",
+        "vil",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CanonicalCatalogSchema:
+    """Declarative schema and match-mode registry for a canonical CSV catalog."""
+
+    collection: str
+    status: Literal["active", "draft"]
+    exact_columns: frozenset[str]
+    multivalue_token_columns: dict[str, str]
+    free_text_columns: frozenset[str]
+    controlled_enums: dict[str, frozenset[str]]
+
+    @property
+    def all_columns(self) -> frozenset[str]:
+        return (
+            self.exact_columns
+            | frozenset(self.multivalue_token_columns.keys())
+            | self.free_text_columns
+        )
+
+    def match_mode(self, col_name: str) -> tuple[str, str | None]:
+        """Return (mode, delimiter) where mode is 'exact', 'multivalue_token', or 'free_text'."""
+        norm = _strip_accents(col_name.strip().lower())
+        if norm in self.multivalue_token_columns:
+            return "multivalue_token", self.multivalue_token_columns[norm]
+        if norm in self.exact_columns:
+            return "exact", None
+        return "free_text", None
+
+
+CANONICAL_CATALOG_SCHEMAS: dict[str, CanonicalCatalogSchema] = {
+    "spells": CanonicalCatalogSchema(
+        collection="spells",
+        status="active",
+        exact_columns=frozenset(
+            {
+                "id",
+                "escuela",
+                "utilidad",
+                "es_sanacion",
+                "tipo_hechizo",
+                "ranuras_hechizo",
+                "recurso_tipo",
+                "coste_recurso",
+                "acciones",
+                "ataque_oportunidad",
+                "canalizable",
+                "turnos",
+                "enfriamiento",
+            }
+        ),
+        multivalue_token_columns={"etiquetas": "|"},
+        free_text_columns=frozenset({"nombre", "efecto", "descripcion"}),
+        controlled_enums={"escuela": SPELLS_ESCUELA_VALUES},
+    ),
+    "skills": CanonicalCatalogSchema(
+        collection="skills",
+        status="active",
+        exact_columns=frozenset(
+            {
+                "id",
+                "atributo",
+                "talento",
+                "tipo",
+                "utilidad",
+                "es_sanacion",
+                "ranuras",
+                "acciones",
+                "ataque_oportunidad",
+                "duracion_turnos",
+                "enfriamiento",
+            }
+        ),
+        multivalue_token_columns={"etiquetas": "|"},
+        free_text_columns=frozenset({"nombre", "descripcion", "efecto"}),
+        controlled_enums={},
+    ),
+    "runes": CanonicalCatalogSchema(
+        collection="runes",
+        status="active",
+        exact_columns=frozenset(
+            {
+                "id",
+                "escuela",
+                "dominio",
+                "tipo",
+                "utilidad",
+                "es_sanacion",
+                "recurso",
+            }
+        ),
+        multivalue_token_columns={"etiquetas": "|"},
+        free_text_columns=frozenset(
+            {
+                "nombre",
+                "activacion",
+                "descripcion_base",
+                "preparacion",
+                "salvacion",
+                "image_url",
+                "trazado_tipo_1",
+                "trazado_tipo_2",
+                "trazado_tipo_3",
+                "trazado_tipo_4",
+                "escalado_tipo_1",
+                "escalado_tipo_2",
+                "escalado_tipo_3",
+                "escalado_tipo_4",
+            }
+        ),
+        controlled_enums={
+            "escuela": RUNES_ESCUELA_VALUES,
+            "dominio": RUNES_DOMINIO_VALUES,
+        },
+    ),
+    "rasgos": CanonicalCatalogSchema(
+        collection="rasgos",
+        status="active",
+        exact_columns=frozenset({"id", "polaridad", "niveles_max", "tipo_escala"}),
+        multivalue_token_columns={"incompatible_ids": ";"},
+        free_text_columns=frozenset({"nombre", "incompatibilidades", "descripcion"}),
+        controlled_enums={},
+    ),
+    "heroics_examples": CanonicalCatalogSchema(
+        collection="heroics_examples",
+        status="draft",
+        exact_columns=frozenset(
+            {
+                "id",
+                "personaje",
+                "tipo",
+                "acciones_coste",
+                "accion_tipo",
+                "enfriamiento_valor",
+                "enfriamiento_unidad",
+            }
+        ),
+        multivalue_token_columns={"iconos_trp3": ";"},
+        free_text_columns=frozenset({"nombre", "descripcion"}),
+        controlled_enums={},
+    ),
+}
 
 CATEGORIA_ESCUELA_LABELS: dict[str, str] = {
     "magia_arcana": "arcano",
     "elune": "elune",
     "chi": "chi",
     "elemental": "elemental",
-    "luz_sagrada": "luz",
+    "luz_sagrada": "luz_sagrada",
     "naturaleza": "naturaleza",
     "nigromancia": "nigromancia",
-    "sombras": "sombra",
+    "sombras": "sombras",
     "magia_vil": "vil",
 }
 _CATEGORIA_ESCUELA_LABELS = CATEGORIA_ESCUELA_LABELS
 
 _EXACT_BOUNDARY_FILTER_COLUMNS = frozenset({"escuela"})
+_MULTIVALUE_LIST_FIELD_MAP: dict[str, str] = {
+    "etiquetas": "etiquetas_list",
+    "incompatible_ids": "incompatible_ids_list",
+    "iconos_trp3": "iconos_trp3_list",
+}
 
 # Reserved system collections that a CSV filename must never overwrite.
 RESERVED_COLLECTIONS = frozenset(
@@ -110,34 +291,19 @@ def _compute_cell_sort_key(value: Any) -> tuple[int, float, str]:
 
 
 _SORT_COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
-    "tipo de hechizo": ("tipo_hechizo", "tipo de hechizo"),
-    "tipo_hechizo": ("tipo_hechizo", "tipo de hechizo"),
-    "mana": ("coste_recurso", "mana"),
-    "espiritu": ("coste_recurso", "espiritu"),
-    "cordura": ("coste_recurso", "cordura"),
-    "chi": ("coste_recurso", "chi"),
-    "coste_recurso": ("coste_recurso", "mana", "espiritu", "cordura", "chi"),
-    "ranuras de hechizo": ("ranuras_hechizo", "ranuras de hechizo"),
-    "ranuras_hechizo": ("ranuras_hechizo", "ranuras de hechizo"),
+    "tipo_hechizo": ("tipo_hechizo",),
+    "coste_recurso": ("coste_recurso",),
+    "ranuras_hechizo": ("ranuras_hechizo",),
 }
 
 
 def pick_power_sort_columns(columns: list[str]) -> list[str]:
-    """Return ordered priority columns for ranking rows by power/cost/tier."""
+    """Return ordered canonical priority columns for ranking spells by power/cost/slots."""
     col_lookup = {_strip_accents(c.lower()): c for c in columns}
     preferred_keys = (
         "tipo_hechizo",
-        "tipo de hechizo",
         "coste_recurso",
-        "mana",
-        "espiritu",
-        "cordura",
-        "chi",
         "ranuras_hechizo",
-        "ranuras de hechizo",
-        "coste de ranuras",
-        "efecto",
-        "niveles",
     )
     chosen: list[str] = []
     for key in preferred_keys:
@@ -152,7 +318,13 @@ def _strip_accents(text: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
-def build_accent_insensitive_regex(term: str, *, word_boundary: bool = False) -> str:
+def build_accent_insensitive_regex(
+    term: str,
+    *,
+    word_boundary: bool = False,
+    exact: bool = False,
+    token_delimiter: str | None = None,
+) -> str:
     """Build a safe regex matching term regardless of Spanish accents/case."""
     normalized = _strip_accents(term.strip().lower())
     parts: list[str] = []
@@ -162,7 +334,14 @@ def build_accent_insensitive_regex(term: str, *, word_boundary: bool = False) ->
         else:
             parts.append(re.escape(ch))
     body = "".join(parts)
-    if word_boundary and body:
+    if not body:
+        return body
+    if token_delimiter:
+        delim = re.escape(token_delimiter)
+        return rf"(?:^|{delim})\s*{body}\s*(?:{delim}|$)"
+    if exact:
+        return rf"^{body}$"
+    if word_boundary:
         return rf"(?<![a-zA-ZáéíóúàèìòùäëïöüâêîôûñÑ0-9]){body}(?![a-zA-ZáéíóúàèìòùäëïöüâêîôûñÑ0-9])"
     return body
 
@@ -414,12 +593,12 @@ class CsvCatalogStore:
             escuela_col = next((c for c in columns if c.lower() == "escuela"), None)
             if categoria == "general" and escuela_col is None:
                 logger.warning(
-                    f"CSV de hechizos '{filename}' cayó en categoría 'general'; revisa su clasificación o añade columna 'Escuela'.",
+                    f"CSV de hechizos '{filename}' cayó en categoría 'general'; revisa su clasificación o añade columna 'escuela'.",
                     doc_id=doc_id,
                 )
             escuela_label = CATEGORIA_ESCUELA_LABELS.get(categoria, categoria)
             if escuela_col is None:
-                escuela_col = "Escuela"
+                escuela_col = "escuela"
                 columns = [*columns, escuela_col]
             for row in rows:
                 row["_doc_id"] = doc_id
@@ -563,9 +742,16 @@ class CsvCatalogStore:
 
             items: list[dict[str, Any]] = []
             for cname, entries in grouped.items():
+                if _strip_accents(cname.lower()) in SUPERSEDED_CATALOG_IDS:
+                    continue
                 if len(entries) == 1:
                     entry = dict(entries[0])
+                    if _strip_accents(str(entry.get("doc_id") or "").lower()) in SUPERSEDED_CATALOG_IDS:
+                        continue
                     entry.setdefault("source_doc_ids", [entry.get("doc_id")])
+                    if not entry.get("status"):
+                        schema = CANONICAL_CATALOG_SCHEMAS.get(cname)
+                        entry["status"] = schema.status if schema else "active"
                     items.append(entry)
                     continue
 
@@ -576,6 +762,7 @@ class CsvCatalogStore:
                 filenames: list[str] = []
                 total_rows = 0
                 latest_updated = None
+                statuses: set[str] = set()
 
                 for entry in entries:
                     total_rows += int(entry.get("row_count") or 0)
@@ -583,6 +770,8 @@ class CsvCatalogStore:
                         source_doc_ids.append(str(entry["doc_id"]))
                     if entry.get("filename"):
                         filenames.append(str(entry["filename"]))
+                    if entry.get("status"):
+                        statuses.add(str(entry["status"]))
                     for col_name in entry.get("columns") or []:
                         if col_name not in seen_cols:
                             seen_cols.add(col_name)
@@ -594,6 +783,7 @@ class CsvCatalogStore:
                     if updated_at is not None and (latest_updated is None or updated_at > latest_updated):
                         latest_updated = updated_at
 
+                merged_status = "active" if "active" in statuses or not statuses else sorted(statuses)[0]
                 items.append(
                     {
                         "doc_id": cname,
@@ -603,6 +793,7 @@ class CsvCatalogStore:
                         "columns": merged_cols,
                         "row_count": total_rows,
                         "sample_entries": sample_entries,
+                        "status": merged_status,
                         "updated_at": latest_updated,
                     }
                 )
@@ -614,7 +805,7 @@ class CsvCatalogStore:
     async def list_distinct_values(
         self,
         collection_name: str,
-        field: str = "Escuela",
+        field: str = "escuela",
     ) -> list[str]:
         """Return sorted unique non-empty values for a field in a CSV collection."""
         meta = await self.resolve_collection_metadata(collection_name)
@@ -653,9 +844,11 @@ class CsvCatalogStore:
         """Resolve a collection name, doc_id, or filename (exact or normalized) to its metadata."""
         if not collection_hint or not collection_hint.strip():
             return None
-        collections = await self.list_collections()
         raw = collection_hint.strip().lower()
         normalized_hint = _strip_accents(raw).replace(".csv", "").replace("-", "_").replace(" ", "_")
+        if normalized_hint in SUPERSEDED_CATALOG_IDS:
+            return None
+        collections = await self.list_collections()
 
         # 1. Exact match on collection_name, doc_id, filename, or source_doc_ids
         for meta in collections:
@@ -700,6 +893,8 @@ class CsvCatalogStore:
             return None, []
 
         resolved_name = str(meta["collection_name"])
+        if str(meta.get("status") or "active") == "draft" and not include_draft:
+            return meta, []
         columns: list[str] = list(meta.get("columns") or [])
         bounded_limit = max(1, min(int(limit), 50))
         reverse = str(sort_order or "desc").strip().lower() != "asc"
@@ -711,6 +906,7 @@ class CsvCatalogStore:
                 search_text=search_text,
                 filters=filters,
                 include_draft=include_draft,
+                collection_name=resolved_name,
             )
 
             # Fetch full matching set when sorting (CSV collections are small, typically <200 rows)
@@ -727,6 +923,7 @@ class CsvCatalogStore:
                     search_text=search_text,
                     filters=filters,
                     include_draft=include_draft,
+                    collection_name=resolved_name,
                 )[:fetch_limit]
 
             clean_rows = [{k: v for k, v in dict(doc).items() if k != "_id"} for doc in raw_docs]
@@ -818,12 +1015,25 @@ class CsvCatalogStore:
                 "rejected_columns": rejected_columns,
             }
 
+        if str(meta.get("status") or "active") == "draft" and not include_draft:
+            return {
+                "meta": meta,
+                "collection": resolved_name,
+                "total_count": 0,
+                "group_by_column": canonical_group_col,
+                "filters": allowed_filters,
+                "breakdown": {},
+                "distinct_values": [] if (include_distinct and canonical_group_col) else None,
+                "rejected_columns": [],
+            }
+
         col = self._db[resolved_name]
         mongo_filter = self._build_mongo_filter(
             columns=columns,
             search_text=None,
             filters=allowed_filters or None,
             include_draft=include_draft,
+            collection_name=resolved_name,
         )
 
         use_mongo_pipeline = self._collection_supports_regex(col) and hasattr(col, "aggregate")
@@ -888,6 +1098,7 @@ class CsvCatalogStore:
                 search_text=None,
                 filters=allowed_filters or None,
                 include_draft=include_draft,
+                collection_name=resolved_name,
             )
             total_count = len(matched)
             if canonical_group_col is not None:
@@ -980,12 +1191,28 @@ class CsvCatalogStore:
         return allowed, rejected
 
     @staticmethod
+    def _resolve_filter_match_mode(
+        target_col: str,
+        collection_name: str | None = None,
+    ) -> tuple[str, str | None]:
+        """Resolve (mode, delimiter) for a filter column using CanonicalCatalogSchema when available."""
+        if collection_name:
+            schema = CANONICAL_CATALOG_SCHEMAS.get(collection_name)
+            if schema is not None:
+                return schema.match_mode(target_col)
+        norm_col = _strip_accents(target_col.lower())
+        if norm_col in _EXACT_BOUNDARY_FILTER_COLUMNS:
+            return "exact", None
+        return "free_text", None
+
+    @staticmethod
     def _build_mongo_filter(
         *,
         columns: list[str],
         search_text: str | None,
         filters: dict[str, str] | None,
         include_draft: bool = False,
+        collection_name: str | None = None,
     ) -> dict[str, Any]:
         clauses: list[dict[str, Any]] = []
 
@@ -994,9 +1221,30 @@ class CsvCatalogStore:
 
         allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
         for target_col, val in allowed_filters.items():
-            use_boundary = _strip_accents(target_col.lower()) in _EXACT_BOUNDARY_FILTER_COLUMNS
-            pattern = build_accent_insensitive_regex(val, word_boundary=use_boundary)
-            clauses.append({target_col: {"$regex": pattern, "$options": "i"}})
+            mode, delimiter = CsvCatalogStore._resolve_filter_match_mode(
+                target_col, collection_name=collection_name
+            )
+            if mode == "multivalue_token" and delimiter:
+                token_pattern = build_accent_insensitive_regex(val, token_delimiter=delimiter)
+                exact_pattern = build_accent_insensitive_regex(val, exact=True)
+                list_field = _MULTIVALUE_LIST_FIELD_MAP.get(_strip_accents(target_col.lower()))
+                if list_field:
+                    clauses.append(
+                        {
+                            "$or": [
+                                {list_field: {"$regex": exact_pattern, "$options": "i"}},
+                                {target_col: {"$regex": token_pattern, "$options": "i"}},
+                            ]
+                        }
+                    )
+                else:
+                    clauses.append({target_col: {"$regex": token_pattern, "$options": "i"}})
+            elif mode == "exact":
+                pattern = build_accent_insensitive_regex(val, exact=True)
+                clauses.append({target_col: {"$regex": pattern, "$options": "i"}})
+            else:
+                pattern = build_accent_insensitive_regex(val)
+                clauses.append({target_col: {"$regex": pattern, "$options": "i"}})
 
         if search_text and search_text.strip():
             pattern = build_accent_insensitive_regex(search_text)
@@ -1019,21 +1267,24 @@ class CsvCatalogStore:
         search_text: str | None,
         filters: dict[str, str] | None,
         include_draft: bool = False,
+        collection_name: str | None = None,
     ) -> list[dict[str, Any]]:
         allowed_filters, _ = CsvCatalogStore.validate_filter_columns(columns, filters)
-        compiled_filters: list[tuple[str, re.Pattern[str]]] = [
-            (
-                target_col,
-                re.compile(
-                    build_accent_insensitive_regex(
-                        val,
-                        word_boundary=_strip_accents(target_col.lower()) in _EXACT_BOUNDARY_FILTER_COLUMNS,
-                    ),
-                    re.IGNORECASE,
-                ),
+        compiled_filters: list[tuple[str, str, re.Pattern[str], str]] = []
+        for target_col, val in allowed_filters.items():
+            mode, delimiter = CsvCatalogStore._resolve_filter_match_mode(
+                target_col, collection_name=collection_name
             )
-            for target_col, val in allowed_filters.items()
-        ]
+            if mode == "multivalue_token" and delimiter:
+                pat = re.compile(
+                    build_accent_insensitive_regex(val, token_delimiter=delimiter),
+                    re.IGNORECASE,
+                )
+            elif mode == "exact":
+                pat = re.compile(build_accent_insensitive_regex(val, exact=True), re.IGNORECASE)
+            else:
+                pat = re.compile(build_accent_insensitive_regex(val), re.IGNORECASE)
+            compiled_filters.append((target_col, mode, pat, val))
 
         search_re = (
             re.compile(build_accent_insensitive_regex(search_text), re.IGNORECASE)
@@ -1046,11 +1297,25 @@ class CsvCatalogStore:
             if not include_draft and str(row.get("_status") or "active") in NON_ACTIVE_STATUSES:
                 continue
             ok = True
-            for target_col, pat in compiled_filters:
-                val = str(row.get(target_col, ""))
-                if not pat.search(val):
-                    ok = False
-                    break
+            for target_col, mode, pat, raw_val in compiled_filters:
+                if mode == "multivalue_token":
+                    list_field = _MULTIVALUE_LIST_FIELD_MAP.get(_strip_accents(target_col.lower()))
+                    list_val = row.get(list_field) if list_field else None
+                    if isinstance(list_val, list):
+                        norm_target = _strip_accents(raw_val.strip().lower())
+                        if any(
+                            _strip_accents(str(item).strip().lower()) == norm_target
+                            for item in list_val
+                        ):
+                            continue
+                    if not pat.search(str(row.get(target_col, ""))):
+                        ok = False
+                        break
+                else:
+                    val = str(row.get(target_col, "")).strip() if mode == "exact" else str(row.get(target_col, ""))
+                    if not pat.search(val):
+                        ok = False
+                        break
             if not ok:
                 continue
             if search_re is not None:

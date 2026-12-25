@@ -265,7 +265,7 @@ def test_format_single_and_list_spell_support_redesigned_snake_case_schema() -> 
 
     rendered = format_single_spell(doc)
     assert "### Afiladura mágica" in rendered
-    assert "**Tipo:** Transmutación · **Categoría:** Truco · **Utilidad:** Ofensiva" in rendered
+    assert "**Escuela:** arcano · **Tipo:** Transmutación · **Categoría:** Truco · **Utilidad:** Ofensiva" in rendered
     assert "| Ranuras | Coste (Maná) | Acciones | Ataque de Oportunidad | Canalizable | Duración | Enfriamiento |" in rendered
     assert "| 1 | 0 | 1 | No | Sí | 3 turnos | 2 turnos |" in rendered
     assert "`+1 Daño`" in rendered
@@ -275,3 +275,103 @@ def test_format_single_and_list_spell_support_redesigned_snake_case_schema() -> 
     table = format_spell_list([doc])
     assert "| Afiladura mágica | arcano | Transmutación | Truco | 0 (Maná) | Ofensiva |" in table
     assert "No especificado en el manual" not in table
+
+
+def test_canonical_spell_without_tipo_omits_tipo_label_and_shows_escuela() -> None:
+    from dmai_agent.graph.spell_formatter import format_single_spell, format_spell_list
+
+    doc = SearchResult(
+        chunk_id="mongodb_csv_spells:78",
+        text=(
+            "Afiladura mágica | id: spell:arcano:afiladura_magica | nombre: Afiladura mágica | "
+            "escuela: arcano | utilidad: soporte | es_sanacion: false | tipo_hechizo: truco | "
+            "efecto: +1 Daño Físico | ranuras_hechizo: 1 | recurso_tipo: mana | coste_recurso: 0 | "
+            "acciones: 1 | ataque_oportunidad: false | canalizable: false | turnos: 1 | "
+            "enfriamiento: 2 | descripcion: Encantas tu arma."
+        ),
+        score=1.0,
+        payload=ChunkPayload(
+            doc_id="spells",
+            tipo="hechizo",
+            categoria="general",
+            nivel_rango="truco",
+            fuente="spells.csv :: Fila 78 (Afiladura mágica)",
+        ),
+    )
+
+    single = format_single_spell(doc)
+    assert "**Escuela:** arcano · **Categoría:** truco · **Utilidad:** soporte" in single
+    assert "**Tipo:**" not in single
+    assert "No especificado en el manual" not in single
+
+    table = format_spell_list([doc])
+    assert "| Hechizo | Escuela | Categoría | Coste | Utilidad |" in table
+    assert "| Tipo |" not in table
+    assert "| Afiladura mágica | arcano | truco | 0 (mana) | soporte |" in table
+
+
+def test_try_format_catalog_response_formats_skills_single_and_list() -> None:
+    from dmai_agent.graph.spell_formatter import try_format_catalog_response
+
+    skill = SearchResult(
+        chunk_id="mongodb_csv_skills:12",
+        text=(
+            "Agarre titánico | id: skill:fuerza:agarre_titanico | nombre: Agarre titánico | "
+            "atributo: fuerza | talento: Brutalidad | tipo: activa | utilidad: ofensivo | "
+            "ranuras: 1 | acciones: 1 | ataque_oportunidad: false | duracion_turnos: 2 | "
+            "enfriamiento: 3 | efecto: Agarra al enemigo | descripcion: Inmoviliza al objetivo."
+        ),
+        score=1.0,
+        payload=ChunkPayload(
+            doc_id="skills",
+            tipo="habilidad",
+            categoria="habilidades",
+            nivel_rango="general",
+            fuente="skills.csv :: Fila 12 (Agarre titánico)",
+        ),
+    )
+    single = try_format_catalog_response("Busca la habilidad 'Agarre titánico'", [skill])
+    assert single is not None
+    assert "### Agarre titánico" in single
+    assert "**Atributo:** fuerza · **Talento:** Brutalidad · **Tipo:** activa · **Utilidad:** ofensivo" in single
+    assert "| 1 | 1 | No | 2 turnos | 3 turnos |" in single
+
+    skill2 = skill.model_copy(update={"chunk_id": "mongodb_csv_skills:13"})
+    listing = try_format_catalog_response("Lista habilidades de fuerza", [skill, skill2])
+    assert listing is not None
+    assert "| Habilidad | Atributo | Talento | Tipo | Utilidad | Ranuras |" in listing
+    assert "| Agarre titánico | fuerza | Brutalidad | activa | ofensivo | 1 |" in listing
+
+
+def test_try_format_catalog_response_formats_runes_single_and_list() -> None:
+    from dmai_agent.graph.spell_formatter import try_format_catalog_response
+
+    rune = SearchResult(
+        chunk_id="mongodb_csv_runes:2",
+        text=(
+            "Runa de Burbuja Acuática | id: rune:agua:burbuja | nombre: Runa de Burbuja Acuática | "
+            "escuela: agua | dominio: elemental | tipo: inmediata | utilidad: soporte | "
+            "recurso: espiritu | activacion: Instantánea | preparacion: Amuleto | "
+            "salvacion: No aplica | descripcion_base: Encierra al objetivo en una burbuja. | "
+            "trazado_tipo_1: Un círculo simple | escalado_tipo_1: Permite respirar bajo el agua."
+        ),
+        score=1.0,
+        payload=ChunkPayload(
+            doc_id="runes",
+            tipo="regla",
+            categoria="runas",
+            nivel_rango="general",
+            fuente="runes.csv :: Fila 2 (Runa de Burbuja Acuática)",
+        ),
+    )
+    single = try_format_catalog_response("Busca la runa 'Runa de Burbuja Acuática'", [rune])
+    assert single is not None
+    assert "### Runa de Burbuja Acuática" in single
+    assert "**Escuela:** agua · **Dominio:** elemental · **Tipo:** inmediata · **Utilidad:** soporte · **Recurso:** espiritu" in single
+    assert "| Tipo 1 | Un círculo simple | Permite respirar bajo el agua. |" in single
+
+    rune2 = rune.model_copy(update={"chunk_id": "mongodb_csv_runes:3"})
+    listing = try_format_catalog_response("Lista runas de dominio elemental", [rune, rune2])
+    assert listing is not None
+    assert "| Runa | Escuela | Dominio | Tipo | Recurso | Utilidad |" in listing
+    assert "| Runa de Burbuja Acuática | agua | elemental | inmediata | espiritu | soporte |" in listing

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Sequence
+from typing import Any, Sequence
 
 from dmai_agent.rag.schemas import SearchResult
 
@@ -22,6 +22,16 @@ _SPELL_TOP_N_RE = re.compile(
 
 _SPELL_INTENT_RE = re.compile(
     r"\b(hechizo|hechizos|spell|spells|conjuro|conjuros|truco|trucos|sortilegio|sortilegios)\b",
+    re.IGNORECASE,
+)
+
+_SKILL_INTENT_RE = re.compile(
+    r"\b(habilidad|habilidades|skill|skills)\b",
+    re.IGNORECASE,
+)
+
+_RUNE_INTENT_RE = re.compile(
+    r"\b(runa|runas|rune|runes)\b",
     re.IGNORECASE,
 )
 
@@ -193,7 +203,8 @@ def format_single_spell(doc: SearchResult) -> str:
     """Format a single spell SearchResult into the exact deterministic Markdown template."""
     fields = parse_csv_result_fields(doc)
     nombre = _escape_md_inline(_get_field(fields, "nombre", "Nombre", "Hechizo"))
-    tipo = _escape_md_inline(_get_field(fields, "tipo", "Tipo"))
+    escuela = _escape_md_inline(_humanize_escuela(_get_field(fields, "escuela", "Escuela")))
+    tipo_raw = _get_field(fields, "tipo", "Tipo")
     categoria = _escape_md_inline(_get_field(fields, "tipo_hechizo", "Tipo de hechizo", "Categoría"))
     utilidad = _escape_md_inline(_get_field(fields, "utilidad", "Utilidad"))
     ranuras = _escape_md_cell(_get_field(fields, "ranuras_hechizo", "Ranuras de hechizo", "Ranuras"))
@@ -210,9 +221,16 @@ def format_single_spell(doc: SearchResult) -> str:
     efecto = _escape_md_block(_get_field(fields, "efecto", "Efecto", "Efecto Principal"))
     descripcion = _escape_md_inline(_get_field(fields, "descripcion", "Descripción", "Descripcion"))
 
+    meta_parts = [f"**Escuela:** {escuela}"]
+    if tipo_raw:
+        meta_parts.append(f"**Tipo:** {_escape_md_inline(tipo_raw)}")
+    meta_parts.append(f"**Categoría:** {categoria}")
+    meta_parts.append(f"**Utilidad:** {utilidad}")
+    meta_line = " · ".join(meta_parts)
+
     rendered = (
         f"### {nombre}\n\n"
-        f"> **Tipo:** {tipo} · **Categoría:** {categoria} · **Utilidad:** {utilidad}\n\n"
+        f"> {meta_line}\n\n"
         f"| Ranuras | Coste ({cost_label_esc}) | Acciones | Ataque de Oportunidad | Canalizable | Duración | Enfriamiento |\n"
         f"| :---: | :---: | :---: | :---: | :---: | :---: | :---: |\n"
         f"| {ranuras} | {cost_value_esc} | {acciones} | {aoo} | {canalizable} | {duracion} | {enfriamiento} |\n\n"
@@ -227,34 +245,164 @@ def format_single_spell(doc: SearchResult) -> str:
 def format_spell_list(docs: Sequence[SearchResult]) -> str:
     """Format multiple spells into a deterministic summary table with an offer for details."""
     parsed = [parse_csv_result_fields(doc) for doc in docs]
-    has_utilidad = any(bool(_get_field(fields, "Utilidad")) for fields in parsed)
+    has_tipo = any(bool(_get_field(fields, "tipo", "Tipo")) for fields in parsed)
+    has_utilidad = any(bool(_get_field(fields, "utilidad", "Utilidad")) for fields in parsed)
+
+    headers = ["Hechizo", "Escuela"]
+    if has_tipo:
+        headers.append("Tipo")
+    headers.extend(["Categoría", "Coste"])
     if has_utilidad:
-        lines = [
-            "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
-            "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
-    else:
-        lines = [
-            "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
-            "| Hechizo | Escuela | Tipo | Categoría | Coste |",
-            "| --- | --- | --- | --- | --- |",
-        ]
+        headers.append("Utilidad")
+
+    lines = [
+        "Aquí tienes los hechizos encontrados en el manual según tu consulta:\n",
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
     for fields in parsed:
         nombre = _escape_md_cell(_get_field(fields, "nombre", "Nombre", "Hechizo"))
         escuela = _escape_md_cell(_humanize_escuela(_get_field(fields, "escuela", "Escuela")))
-        tipo = _escape_md_cell(_get_field(fields, "tipo", "Tipo"))
         categoria = _escape_md_cell(_get_field(fields, "tipo_hechizo", "Tipo de hechizo", "Categoría"))
         cost_label, cost_value = _detect_cost(fields)
         coste = _escape_md_cell(f"{cost_value} ({cost_label})" if cost_value != _MISSING else _MISSING)
+        row = [nombre, escuela]
+        if has_tipo:
+            row.append(_escape_md_cell(_get_field(fields, "tipo", "Tipo")))
+        row.extend([categoria, coste])
         if has_utilidad:
-            utilidad = _escape_md_cell(_get_field(fields, "utilidad", "Utilidad"))
-            lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} | {utilidad} |")
-        else:
-            lines.append(f"| {nombre} | {escuela} | {tipo} | {categoria} | {coste} |")
+            row.append(_escape_md_cell(_get_field(fields, "utilidad", "Utilidad")))
+        lines.append("| " + " | ".join(row) + " |")
 
     lines.append(
         "\nSi quieres ver la ficha completa con reglas, duración y enfriamiento de alguno en concreto, dime su nombre y te la muestro."
+    )
+    return "\n".join(lines)
+
+
+def format_single_skill(doc: SearchResult) -> str:
+    """Format a single skill SearchResult into a deterministic Markdown template."""
+    fields = parse_csv_result_fields(doc)
+    nombre = _escape_md_inline(_get_field(fields, "nombre", "Nombre", "Habilidad"))
+    atributo = _escape_md_inline(_get_field(fields, "atributo", "Atributo"))
+    talento = _escape_md_inline(_get_field(fields, "talento", "Talento"))
+    tipo = _escape_md_inline(_get_field(fields, "tipo", "Tipo"))
+    utilidad = _escape_md_inline(_get_field(fields, "utilidad", "Utilidad"))
+    ranuras = _escape_md_cell(_get_field(fields, "ranuras", "Ranuras"))
+    acciones = _escape_md_cell(_get_field(fields, "acciones", "Acciones"))
+    aoo = _escape_md_cell(
+        _bool_es(_get_field(fields, "ataque_oportunidad", "Ataque Oportunidad", "Ataque de Oportunidad"))
+    )
+    duracion = _escape_md_cell(_duration_es(_get_field(fields, "duracion_turnos", "turnos", "Duración")))
+    enfriamiento = _escape_md_cell(_cooldown_es(_get_field(fields, "enfriamiento", "Enfriamiento")))
+    efecto = _escape_md_block(_get_field(fields, "efecto", "Efecto", "Efecto Principal"))
+    descripcion = _escape_md_inline(_get_field(fields, "descripcion", "Descripción", "Descripcion"))
+
+    return (
+        f"### {nombre}\n\n"
+        f"> **Atributo:** {atributo} · **Talento:** {talento} · **Tipo:** {tipo} · **Utilidad:** {utilidad}\n\n"
+        f"| Ranuras | Acciones | Ataque de Oportunidad | Duración | Enfriamiento |\n"
+        f"| :---: | :---: | :---: | :---: | :---: |\n"
+        f"| {ranuras} | {acciones} | {aoo} | {duracion} | {enfriamiento} |\n\n"
+        f"**Efecto Principal:**\n"
+        f"`{efecto}`\n\n"
+        f"**Descripción y Reglas:**\n"
+        f"{descripcion}"
+    )
+
+
+def format_skill_list(docs: Sequence[SearchResult]) -> str:
+    """Format multiple skills into a deterministic summary table with an offer for details."""
+    parsed = [parse_csv_result_fields(doc) for doc in docs]
+    lines = [
+        "Aquí tienes las habilidades encontradas en el manual según tu consulta:\n",
+        "| Habilidad | Atributo | Talento | Tipo | Utilidad | Ranuras |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for fields in parsed:
+        nombre = _escape_md_cell(_get_field(fields, "nombre", "Nombre", "Habilidad"))
+        atributo = _escape_md_cell(_get_field(fields, "atributo", "Atributo"))
+        talento = _escape_md_cell(_get_field(fields, "talento", "Talento"))
+        tipo = _escape_md_cell(_get_field(fields, "tipo", "Tipo"))
+        utilidad = _escape_md_cell(_get_field(fields, "utilidad", "Utilidad"))
+        ranuras = _escape_md_cell(_get_field(fields, "ranuras", "Ranuras"))
+        lines.append(f"| {nombre} | {atributo} | {talento} | {tipo} | {utilidad} | {ranuras} |")
+
+    lines.append(
+        "\nSi quieres ver la ficha completa con efecto, duración y enfriamiento de alguna en concreto, dime su nombre y te la muestro."
+    )
+    return "\n".join(lines)
+
+
+def format_single_rune(doc: SearchResult) -> str:
+    """Format a single rune SearchResult into a deterministic Markdown template."""
+    fields = parse_csv_result_fields(doc)
+    nombre = _escape_md_inline(_get_field(fields, "nombre", "Nombre", "Runa"))
+    escuela = _escape_md_inline(_humanize_escuela(_get_field(fields, "escuela", "Escuela")))
+    dominio = _escape_md_inline(_humanize_escuela(_get_field(fields, "dominio", "Dominio")))
+    tipo = _escape_md_inline(_get_field(fields, "tipo", "Tipo"))
+    utilidad = _escape_md_inline(_get_field(fields, "utilidad", "Utilidad"))
+    recurso = _escape_md_inline(_get_field(fields, "recurso", "Recurso"))
+    activacion = _escape_md_inline(_get_field(fields, "activacion", "Activación"))
+    preparacion = _escape_md_inline(_get_field(fields, "preparacion", "Preparación"))
+    salvacion = _escape_md_inline(_get_field(fields, "salvacion", "Salvación"))
+    descripcion = _escape_md_inline(
+        _get_field(fields, "descripcion_base", "descripcion", "Descripción", "Descripcion")
+    )
+
+    lines = [
+        f"### {nombre}",
+        "",
+        f"> **Escuela:** {escuela} · **Dominio:** {dominio} · **Tipo:** {tipo} · **Utilidad:** {utilidad} · **Recurso:** {recurso}",
+        "",
+        f"**Activación:** {activacion}",
+        f"**Preparación:** {preparacion}",
+        f"**Salvación:** {salvacion}",
+        "",
+        "**Descripción:**",
+        descripcion,
+    ]
+
+    tier_rows: list[str] = []
+    for idx in (1, 2, 3, 4):
+        trazado = _get_field(fields, f"trazado_tipo_{idx}")
+        escalado = _get_field(fields, f"escalado_tipo_{idx}")
+        if trazado or escalado:
+            tier_rows.append(
+                f"| Tipo {idx} | {_escape_md_cell(trazado)} | {_escape_md_cell(escalado)} |"
+            )
+    if tier_rows:
+        lines.extend(
+            [
+                "",
+                "| Trazado | Descripción | Escalado |",
+                "| --- | --- | --- |",
+                *tier_rows,
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+def format_rune_list(docs: Sequence[SearchResult]) -> str:
+    """Format multiple runes into a deterministic summary table with an offer for details."""
+    parsed = [parse_csv_result_fields(doc) for doc in docs]
+    lines = [
+        "Aquí tienes las runas encontradas en el manual según tu consulta:\n",
+        "| Runa | Escuela | Dominio | Tipo | Recurso | Utilidad |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for fields in parsed:
+        nombre = _escape_md_cell(_get_field(fields, "nombre", "Nombre", "Runa"))
+        escuela = _escape_md_cell(_humanize_escuela(_get_field(fields, "escuela", "Escuela")))
+        dominio = _escape_md_cell(_humanize_escuela(_get_field(fields, "dominio", "Dominio")))
+        tipo = _escape_md_cell(_get_field(fields, "tipo", "Tipo"))
+        recurso = _escape_md_cell(_get_field(fields, "recurso", "Recurso"))
+        utilidad = _escape_md_cell(_get_field(fields, "utilidad", "Utilidad"))
+        lines.append(f"| {nombre} | {escuela} | {dominio} | {tipo} | {recurso} | {utilidad} |")
+
+    lines.append(
+        "\nSi quieres ver la ficha completa con trazados y escalado de alguna en concreto, dime su nombre y te la muestro."
     )
     return "\n".join(lines)
 
@@ -285,6 +433,16 @@ def has_spell_intent(query: str) -> bool:
     return bool(_SPELL_INTENT_RE.search(query or ""))
 
 
+def has_skill_intent(query: str) -> bool:
+    """Return True if the query explicitly asks about skills."""
+    return bool(_SKILL_INTENT_RE.search(query or ""))
+
+
+def has_rune_intent(query: str) -> bool:
+    """Return True if the query explicitly asks about runes."""
+    return bool(_RUNE_INTENT_RE.search(query or ""))
+
+
 def is_analytical_or_rules_query(query: str) -> bool:
     """Return True if the query asks an analytical, comparative, or conditional mechanics question."""
     if not query:
@@ -303,37 +461,112 @@ def is_structured_csv_spell(doc: SearchResult) -> bool:
     return chunk_id.startswith("mongodb_csv_")
 
 
+def is_structured_csv_skill(doc: SearchResult) -> bool:
+    """Return True only if doc is a structured skill row from MongoCsvTool (not a Qdrant chunk)."""
+    if getattr(doc.payload, "tipo", None) != "habilidad":
+        return False
+    text = doc.text or ""
+    if "|" not in text or ":" not in text:
+        return False
+    chunk_id = str(getattr(doc, "chunk_id", "") or "")
+    return chunk_id.startswith("mongodb_csv_")
+
+
+def is_structured_csv_rune(doc: SearchResult) -> bool:
+    """Return True only if doc is a structured rune row from MongoCsvTool (not a Qdrant chunk)."""
+    if getattr(doc.payload, "categoria", None) != "runas":
+        return False
+    text = doc.text or ""
+    if "|" not in text or ":" not in text:
+        return False
+    chunk_id = str(getattr(doc, "chunk_id", "") or "")
+    return chunk_id.startswith("mongodb_csv_")
+
+
+def _try_format_typed_catalog(
+    query: str,
+    docs: Sequence[SearchResult],
+    *,
+    matched_docs: Sequence[SearchResult],
+    has_intent: bool,
+    single_fn: Any,
+    list_fn: Any,
+) -> str | None:
+    if not matched_docs:
+        return None
+    all_matched = len(matched_docs) == len(docs)
+    list_hint = is_spell_list_query(query)
+    if not has_intent and not list_hint:
+        if not all_matched or len(matched_docs) != 1:
+            return None
+    if len(matched_docs) == 1 and not list_hint:
+        return single_fn(matched_docs[0])
+    if len(matched_docs) > 1 or list_hint:
+        return list_fn(matched_docs)
+    return None
+
+
 def try_format_spell_response(query: str, docs: Sequence[SearchResult]) -> str | None:
     """Return deterministic Markdown if docs represent structured CSV spells; otherwise None."""
-    if not docs:
-        return None
-    if is_analytical_or_rules_query(query):
+    if not docs or is_analytical_or_rules_query(query):
         return None
     spell_docs = [d for d in docs if is_structured_csv_spell(d)]
-    if not spell_docs:
+    return _try_format_typed_catalog(
+        query,
+        docs,
+        matched_docs=spell_docs,
+        has_intent=has_spell_intent(query),
+        single_fn=format_single_spell,
+        list_fn=format_spell_list,
+    )
+
+
+def try_format_catalog_response(query: str, docs: Sequence[SearchResult]) -> str | None:
+    """Return deterministic Markdown for structured CSV spells, skills, or runes; otherwise None."""
+    if not docs or is_analytical_or_rules_query(query):
         return None
-    all_are_csv_spells = len(spell_docs) == len(docs)
-    list_hint = is_spell_list_query(query)
-    spell_intent = has_spell_intent(query)
-    if not spell_intent and not list_hint:
-        # Never hijack non-spell prompts with a multi-row CSV fallback dump (e.g. TC-F03).
-        if not all_are_csv_spells or len(spell_docs) != 1:
-            return None
-    if len(spell_docs) == 1 and not list_hint:
-        return format_single_spell(spell_docs[0])
-    if len(spell_docs) > 1 or list_hint:
-        return format_spell_list(spell_docs)
-    return None
+    spell_md = try_format_spell_response(query, docs)
+    if spell_md is not None:
+        return spell_md
+    skill_docs = [d for d in docs if is_structured_csv_skill(d)]
+    skill_md = _try_format_typed_catalog(
+        query,
+        docs,
+        matched_docs=skill_docs,
+        has_intent=has_skill_intent(query),
+        single_fn=format_single_skill,
+        list_fn=format_skill_list,
+    )
+    if skill_md is not None:
+        return skill_md
+    rune_docs = [d for d in docs if is_structured_csv_rune(d)]
+    return _try_format_typed_catalog(
+        query,
+        docs,
+        matched_docs=rune_docs,
+        has_intent=has_rune_intent(query),
+        single_fn=format_single_rune,
+        list_fn=format_rune_list,
+    )
 
 
 __all__ = [
     "extract_spell_list_limit",
+    "format_rune_list",
+    "format_single_rune",
+    "format_single_skill",
     "format_single_spell",
+    "format_skill_list",
     "format_spell_list",
+    "has_rune_intent",
+    "has_skill_intent",
     "has_spell_intent",
     "is_analytical_or_rules_query",
     "is_spell_list_query",
+    "is_structured_csv_rune",
+    "is_structured_csv_skill",
     "is_structured_csv_spell",
     "parse_csv_result_fields",
+    "try_format_catalog_response",
     "try_format_spell_response",
 ]

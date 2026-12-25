@@ -53,7 +53,7 @@ from dmai_agent.graph.spell_formatter import (
     extract_spell_list_limit,
     is_analytical_or_rules_query,
     is_spell_list_query,
-    try_format_spell_response,
+    try_format_catalog_response,
 )
 from dmai_agent.graph.rules_rag.state import RulesRAGState
 from dmai_agent.llm.ollama_client import DeterministicLLMClient, call_llm_generate_with_tools
@@ -487,7 +487,7 @@ class RulesRAGSubgraph:
         items = list(bundle.items) if bundle is not None else []
         attempts = int(state.get("attempts", 0)) + 1
         query = state.get("query", "")
-        deterministic_spell = try_format_spell_response(query, items)
+        deterministic_spell = try_format_catalog_response(query, items)
         if deterministic_spell is not None:
             return {
                 "draft": deterministic_spell,

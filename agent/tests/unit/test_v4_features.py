@@ -67,7 +67,7 @@ def test_format_single_spell_exact_markdown_structure() -> None:
     doc = _make_spell_doc("mongodb_csv_hechizos_de_nigromancia:1", "Descarga Necrótica Menor", omit_cooldown=True)
     md = try_format_spell_response("¿Cómo funciona Descarga Necrótica Menor?", [doc])
     assert md is not None
-    assert md.startswith("### Descarga Necrótica Menor\n\n> **Tipo:** Nigromancia · **Categoría:** Truco · **Utilidad:** Ofensiva")
+    assert md.startswith("### Descarga Necrótica Menor\n\n> **Escuela:** No especificado en el manual · **Tipo:** Nigromancia · **Categoría:** Truco · **Utilidad:** Ofensiva")
     assert "| Ranuras | Coste (Maná) | Acciones | Ataque de Oportunidad | Canalizable | Duración | Enfriamiento |" in md
     assert "| 1 | 0 | 1 | No | No | Instantáneo (0 turnos) | No especificado en el manual |" in md
     assert "**Efecto Principal:**\n`1d4 + Nigromántico (Muerte)`" in md

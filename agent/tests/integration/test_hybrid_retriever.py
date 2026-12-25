@@ -190,7 +190,7 @@ async def test_end_to_end_full_manual_ingestion_and_bola_de_fuego_query(
         qdrant_uri=":memory:",
         qdrant_collection="dmai_manual",
         mongo_uri="mongodb://localhost:27017",
-        mongodb_db="dmai_e2e_test",
+        mongodb_agent_db="dmai_e2e_test",
         ollama_base_url="http://localhost:11434",
         ollama_model="test-ollama-model",
         manual_dir=manual_dir,

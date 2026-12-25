@@ -16,9 +16,9 @@ services:
       - QDRANT_COLLECTION=${QDRANT_COLLECTION:-dmai_manual}
       - QDRANT_UPSERT_BATCH_SIZE=${QDRANT_UPSERT_BATCH_SIZE:-64}
       - MANUAL_DIR=/app/docs/manual
-      # MongoDB & Sesión
+      # MongoDB & Sesión (Dominio Agente)
       - MONGO_URI=${MONGO_URI}
-      - MONGODB_DB=${MONGODB_DB:-dmai_characters}
+      - MONGODB_AGENT_DB=${MONGODB_AGENT_DB:-dmai_agent}
       - SESSION_HISTORY_WINDOW=${SESSION_HISTORY_WINDOW:-10}
       # Embeddings locales (PyTorch + Hugging Face)
       - HF_HOME=/root/.cache/huggingface
@@ -93,9 +93,9 @@ services:
     env_file:
       - .env
     environment:
-      # MongoDB & Sesión
+      # MongoDB & Sesión (Dominio Discord)
       - MONGO_URI=${MONGO_URI}
-      - MONGODB_DB=${MONGODB_DB:-dmai_characters}
+      - MONGODB_DISCORD_DB=${MONGODB_DISCORD_DB:-dmai_discord}
       - SESSION_HISTORY_WINDOW=${SESSION_HISTORY_WINDOW:-10}
       # Cliente HTTP hacia api-agent (DISCORD_TOKEN y AGENT_SERVICE_TOKEN via env_file; canal y rol se configuran con /set-channel y /set-rol por servidor)
       - AGENT_API_URL=${DOCKER_AGENT_API_URL:-http://api-agent:8000}

@@ -133,15 +133,15 @@ def build_bot(settings: DiscordBotSettings | None = None) -> DMAIDiscordBot:
     )
     thread_store = ThreadSessionStore(
         client=mongo_client,
-        db_name=cfg.mongodb_db,
+        db_name=cfg.mongodb_discord_db,
     )
     config_store = BotConfigStore(
         client=mongo_client,
-        db_name=cfg.mongodb_db,
+        db_name=cfg.mongodb_discord_db,
     )
     history_store = SessionHistoryStore(
         client=mongo_client,
-        db_name=cfg.mongodb_db,
+        db_name=cfg.mongodb_discord_db,
         window_size=cfg.session_history_window,
     )
     agent_client = AgentClient(

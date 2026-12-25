@@ -11,7 +11,7 @@ from dmai_agent.config import Settings
 def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QDRANT_URI", "http://localhost:6333")
     monkeypatch.setenv("MONGO_URI", "mongodb://localhost:27017")
-    monkeypatch.setenv("MONGODB_DB", "dmai_test")
+    monkeypatch.setenv("MONGODB_AGENT_DB", "dmai_test")
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     monkeypatch.delenv("OLLAMA_MODEL", raising=False)
     monkeypatch.delenv("OLLAMA_TIMEOUT_SECONDS", raising=False)

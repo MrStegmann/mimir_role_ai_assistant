@@ -36,11 +36,12 @@ def _make_settings() -> Settings:
         qdrant_uri="http://localhost:6333",
         qdrant_collection="dmai_manual",
         mongo_uri="mongodb://localhost:27017",
-        mongodb_db="dmai_test",
+        mongodb_agent_db="dmai_test",
         ollama_base_url="http://localhost:11434",
         ollama_model="test-ollama-model",
         ollama_timeout_seconds=30.0,
         ollama_temperature=0.0,
+        agent_service_token="t" * 40,
     )
 
 
@@ -87,7 +88,11 @@ async def test_lifespan_single_load_and_non_blocking_health_during_slow_inferenc
     async with app.router.lifespan_context(app):
         assert load_count == 1
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"X-Agent-Service-Token": "t" * 40},
+        ) as client:
             query_task = asyncio.create_task(
                 client.post(
                     "/agent/query",
@@ -128,7 +133,8 @@ async def test_lifespan_single_load_and_non_blocking_health_during_slow_inferenc
             assert query_resp.status_code == 200
             qdata = query_resp.json()
             assert qdata["llm_invoked"] is True
-            assert "Fuentes del manual:" in qdata["response"]
+            assert qdata["sources"]
+            assert "Fuentes del manual:" not in qdata["response"]
 
     assert load_count == 1
     assert slow_llm.closed is True
@@ -173,7 +179,11 @@ async def test_e2e_dual_mode_query_and_context_endpoints_and_degraded_persistenc
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"X-Agent-Service-Token": "t" * 40},
+        ) as client:
             # 1. Invalid session_key returns 422
             bad_resp = await client.post(
                 "/agent/query",
@@ -398,7 +408,11 @@ async def test_e2e_dm_karma_then_cordura_stateless_rag_isolation() -> None:
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"X-Agent-Service-Token": "t" * 40},
+        ) as client:
             dm_session = "discord:dm:user42:chan99"
 
             # Turn 1: Karma
@@ -510,7 +524,11 @@ async def test_lifespan_warms_up_embedding_provider_and_retrieval_does_not_block
     async with app.router.lifespan_context(app):
         assert warmup_calls == 1
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"X-Agent-Service-Token": "t" * 40},
+        ) as client:
             ctx_task = asyncio.create_task(
                 client.post(
                     "/agent/context",

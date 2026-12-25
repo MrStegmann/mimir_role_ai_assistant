@@ -32,6 +32,11 @@ VIEW_ONLY_SHEET_RE = re.compile(
     r"^(ver|mostrar|muestrame|consultar|revisar|estado de)\s+(mi\s+)?(ficha|personaje)(\s+actual)?[!¡?. ]*$"
 )
 
+# Official manual caps for character creation (FR-007)
+MIN_ATTRIBUTE_VALUE = 0
+MAX_ATTRIBUTE_VALUE = 6
+MAX_TALENTS_COUNT = 10
+
 # Field extraction patterns supporting natural Spanish or explicit key: value syntax
 NAME_RE = re.compile(
     r"(?:nombre(?:\s+del\s+personaje)?\s*[:=]\s*|llamarlo\s+|se\s+llama\s+|mi\s+nombre\s+es\s+)([A-Za-zÁÉÍÓÚáéíóúÑñ0-9' -]{2,40})",
@@ -347,15 +352,32 @@ def apply_non_linear_updates(sheet: CharacterSheet, query: str) -> tuple[Charact
     if attr_matches:
         for attr_name, attr_val in attr_matches:
             key = attr_name.strip().capitalize()
-            updated.atributos[key] = int(attr_val)
-            changes.append(f"atributo {key}={attr_val}")
+            raw_val = int(attr_val)
+            clamped_val = max(MIN_ATTRIBUTE_VALUE, min(raw_val, MAX_ATTRIBUTE_VALUE))
+            updated.atributos[key] = clamped_val
+            if clamped_val != raw_val:
+                changes.append(f"atributo {key}={clamped_val} (ajustado al rango {MIN_ATTRIBUTE_VALUE}-{MAX_ATTRIBUTE_VALUE})")
+            else:
+                changes.append(f"atributo {key}={clamped_val}")
 
     tal_match = TALENTOS_RE.search(query)
     if tal_match:
         items = _split_list_items(tal_match.group(1))
         if items:
-            updated.talentos = items
-            changes.append(f"talentos={items}")
+            deduped: list[str] = []
+            seen_tal: set[str] = set()
+            for item in items:
+                norm_item = _norm(item)
+                if norm_item and norm_item not in seen_tal:
+                    seen_tal.add(norm_item)
+                    deduped.append(item)
+            if len(deduped) > MAX_TALENTS_COUNT:
+                deduped = deduped[:MAX_TALENTS_COUNT]
+                updated.talentos = deduped
+                changes.append(f"talentos={deduped} (limitado a máximo {MAX_TALENTS_COUNT})")
+            else:
+                updated.talentos = deduped
+                changes.append(f"talentos={deduped}")
 
     rpos_match = RASGOS_POS_RE.search(query)
     if rpos_match:

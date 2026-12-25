@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -76,9 +76,15 @@ class Settings(BaseSettings):
         ...,
         validation_alias=AliasChoices("MONGO_URI", "mongo_uri", "MONGODB_URI", "mongodb_uri"),
     )
-    mongodb_db: str = Field(
-        default="dmai_characters",
-        validation_alias=AliasChoices("MONGODB_DB", "mongodb_db"),
+    mongodb_agent_db: str = Field(
+        default="dmai_agent",
+        validation_alias=AliasChoices("MONGODB_AGENT_DB", "mongodb_agent_db"),
+        description="Base de datos lógica exclusiva de api-agent en el cluster MongoDB.",
+    )
+    mongodb_discord_db: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MONGODB_DISCORD_DB", "mongodb_discord_db"),
+        description="Opcional; leído solo para validar anti-colisión con MONGODB_AGENT_DB.",
     )
     session_history_window: int = Field(
         default=10,
@@ -334,7 +340,7 @@ class Settings(BaseSettings):
         description="Salt opcional para HMAC-SHA256 de user_id_hash (si se omite, deriva de JWT_SECRET).",
     )
 
-    @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_db", "ollama_model", mode="before")
+    @field_validator("qdrant_uri", "qdrant_collection", "mongo_uri", "mongodb_agent_db", "ollama_model", mode="before")
     @classmethod
     def _validate_non_empty_str(cls, value: Any) -> str:
         if not isinstance(value, str) or not value.strip():
@@ -532,12 +538,24 @@ class Settings(BaseSettings):
     def mongodb_uri(self) -> str:
         return self.mongo_uri
 
-    @field_validator("rag_score_threshold", "rules_rag_score_threshold", "qdrant_api", "ollama_think", mode="before")
+    @field_validator("rag_score_threshold", "rules_rag_score_threshold", "qdrant_api", "ollama_think", "mongodb_discord_db", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: Any) -> Any:
-        if isinstance(value, str) and not value.strip():
-            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped if stripped else None
         return value
+
+    @model_validator(mode="after")
+    def _validate_mongodb_domain_separation(self) -> Settings:
+        if (
+            self.mongodb_discord_db is not None
+            and self.mongodb_agent_db.strip().lower() == self.mongodb_discord_db.strip().lower()
+        ):
+            raise ValueError(
+                "MONGODB_AGENT_DB y MONGODB_DISCORD_DB deben apuntar a bases de datos distintas."
+            )
+        return self
 
 
 def get_settings() -> Settings:

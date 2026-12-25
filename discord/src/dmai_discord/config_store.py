@@ -77,7 +77,7 @@ class BotConfigStore:
             if client is None and not uri:
                 raise ValueError("MONGO_URI es obligatorio cuando no se inyecta cliente o colección.")
             if not db_name:
-                raise ValueError("MONGODB_DB es obligatorio cuando no se inyecta una colección.")
+                raise ValueError("MONGODB_DISCORD_DB es obligatorio cuando no se inyecta una colección.")
             self._client = client or AsyncIOMotorClient(
                 self.uri,
                 serverSelectionTimeoutMS=server_selection_timeout_ms,

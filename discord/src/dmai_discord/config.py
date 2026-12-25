@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -113,11 +113,16 @@ class DiscordBotSettings(BaseSettings):
         validation_alias=AliasChoices("MONGO_URI", "mongo_uri", "MONGODB_URI", "mongodb_uri"),
         description="URI de conexión a MongoDB.",
     )
-    MONGODB_DB: str = Field(
-        ...,
+    MONGODB_DISCORD_DB: str = Field(
+        default="dmai_discord",
         min_length=1,
-        validation_alias=AliasChoices("MONGODB_DB", "mongodb_db"),
-        description="Nombre de la base de datos MongoDB.",
+        validation_alias=AliasChoices("MONGODB_DISCORD_DB", "mongodb_discord_db"),
+        description="Nombre de la base de datos lógica exclusiva de discord-bot en MongoDB.",
+    )
+    MONGODB_AGENT_DB: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("MONGODB_AGENT_DB", "mongodb_agent_db"),
+        description="Opcional; leído solo para validar anti-colisión con MONGODB_DISCORD_DB.",
     )
     DISCORD_MAX_MESSAGE_LEN: int = Field(
         ...,
@@ -303,9 +308,37 @@ class DiscordBotSettings(BaseSettings):
     def mongodb_uri(self) -> str:
         return self.MONGO_URI
 
+    @field_validator("MONGODB_DISCORD_DB", mode="before")
+    @classmethod
+    def _validate_mongodb_discord_db(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("MONGODB_DISCORD_DB es obligatorio y no puede estar vacío.")
+        return value.strip()
+
+    @field_validator("MONGODB_AGENT_DB", mode="before")
+    @classmethod
+    def _validate_mongodb_agent_db(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped if stripped else None
+        return str(value).strip() or None
+
+    @model_validator(mode="after")
+    def _validate_mongodb_domain_separation(self) -> DiscordBotSettings:
+        if (
+            self.MONGODB_AGENT_DB is not None
+            and self.MONGODB_DISCORD_DB.strip().lower() == self.MONGODB_AGENT_DB.strip().lower()
+        ):
+            raise ValueError(
+                "MONGODB_DISCORD_DB y MONGODB_AGENT_DB deben apuntar a bases de datos distintas."
+            )
+        return self
+
     @property
-    def mongodb_db(self) -> str:
-        return self.MONGODB_DB
+    def mongodb_discord_db(self) -> str:
+        return self.MONGODB_DISCORD_DB
 
     @property
     def discord_max_message_len(self) -> int:

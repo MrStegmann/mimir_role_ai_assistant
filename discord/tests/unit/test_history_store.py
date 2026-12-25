@@ -14,33 +14,56 @@ from tests.conftest import FakeInMemoryCollection
 
 
 def test_session_message_record_validation() -> None:
-    """SessionMessageRecord validates session_key pattern, role literal, non-empty content, and forbids extras."""
+    """SessionMessageRecord validates scope, guild_id coherence, session_key pattern, role, content, and forbids extras."""
     rec = SessionMessageRecord(
+        scope="guild",
+        guild_id=111111111,
         session_key="discord:thread:1001",
         role="user",
         content="  Hola asistente  ",
     )
+    assert rec.scope == "guild"
+    assert rec.guild_id == 111111111
     assert rec.session_key == "discord:thread:1001"
     assert rec.content == "Hola asistente"
 
     dm_rec = SessionMessageRecord(
+        scope="dm",
+        guild_id=None,
         session_key="discord:dm:2002",
         role="assistant",
         content="Respuesta válida",
     )
+    assert dm_rec.scope == "dm"
+    assert dm_rec.guild_id is None
     assert dm_rec.session_key == "discord:dm:2002"
 
+    # guild scope requires guild_id > 0 and discord:thread:* session_key
     with pytest.raises(ValidationError):
-        SessionMessageRecord(session_key="invalid:key", role="user", content="Hola")
+        SessionMessageRecord(scope="guild", guild_id=None, session_key="discord:thread:1", role="user", content="Hola")
+    with pytest.raises(ValidationError):
+        SessionMessageRecord(scope="guild", guild_id=0, session_key="discord:thread:1", role="user", content="Hola")
+    with pytest.raises(ValidationError):
+        SessionMessageRecord(scope="guild", guild_id=123, session_key="discord:dm:1", role="user", content="Hola")
+
+    # dm scope requires guild_id=None and discord:dm:* session_key
+    with pytest.raises(ValidationError):
+        SessionMessageRecord(scope="dm", guild_id=123, session_key="discord:dm:1", role="user", content="Hola")
+    with pytest.raises(ValidationError):
+        SessionMessageRecord(scope="dm", guild_id=None, session_key="discord:thread:1", role="user", content="Hola")
 
     with pytest.raises(ValidationError):
-        SessionMessageRecord(session_key="discord:dm:1", role="system", content="Hola")  # type: ignore[arg-type]
+        SessionMessageRecord(scope="dm", session_key="invalid:key", role="user", content="Hola")
 
     with pytest.raises(ValidationError):
-        SessionMessageRecord(session_key="discord:dm:1", role="user", content="   ")
+        SessionMessageRecord(scope="dm", session_key="discord:dm:1", role="system", content="Hola")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        SessionMessageRecord(scope="dm", session_key="discord:dm:1", role="user", content="   ")
 
     with pytest.raises(ValidationError):
         SessionMessageRecord(
+            scope="dm",
             session_key="discord:dm:1",
             role="user",
             content="Hola",
@@ -51,15 +74,20 @@ def test_session_message_record_validation() -> None:
 async def test_history_store_ensure_indexes_and_error_handling(
     fake_history_collection: FakeInMemoryCollection,
 ) -> None:
-    """ensure_indexes creates idx_discord_history_session_created and degrades gracefully on PyMongoError."""
+    """ensure_indexes creates idx_discord_history_scope_guild_session_created and degrades gracefully on PyMongoError."""
     store = SessionHistoryStore(collection=fake_history_collection, window_size=10)
     ok = await store.ensure_indexes()
 
     assert ok is True
     assert len(fake_history_collection.indexes) == 1
     idx = fake_history_collection.indexes[0]
-    assert idx["name"] == "idx_discord_history_session_created"
-    assert idx["keys"] == [("session_key", ASCENDING), ("created_at", ASCENDING)]
+    assert idx["name"] == "idx_discord_history_scope_guild_session_created"
+    assert idx["keys"] == [
+        ("scope", ASCENDING),
+        ("guild_id", ASCENDING),
+        ("session_key", ASCENDING),
+        ("created_at", ASCENDING),
+    ]
 
     fake_history_collection.fail_with = PyMongoError("Simulated index error")
     assert await store.ensure_indexes() is False
@@ -73,26 +101,35 @@ async def test_history_store_cross_session_isolation(
 
     await store.append_exchange(
         session_key="discord:thread:101",
+        scope="guild",
+        guild_id=1001,
         user_content="Mi personaje es un guerrero enano.",
         assistant_content="Anotado: guerrero enano.",
     )
     await store.append_exchange(
         session_key="discord:thread:202",
+        scope="guild",
+        guild_id=2002,
         user_content="Mi personaje es una maga élfica.",
         assistant_content="Anotado: maga élfica.",
     )
     await store.append_exchange(
         session_key="discord:dm:900",
+        scope="dm",
+        guild_id=None,
         user_content="Consulta privada por DM.",
         assistant_content="Respuesta privada por DM.",
     )
 
     # Verify via fresh store (simulating restart / MongoDB read)
     fresh_store = SessionHistoryStore(collection=fake_history_collection, window_size=10)
-    h_thread_1 = await fresh_store.get_recent_messages("discord:thread:101")
-    h_thread_2 = await fresh_store.get_recent_messages("discord:thread:202")
-    h_dm = await fresh_store.get_recent_messages("discord:dm:900")
-    h_empty = await fresh_store.get_recent_messages("discord:thread:303")
+    h_thread_1 = await fresh_store.get_recent_messages("discord:thread:101", scope="guild", guild_id=1001)
+    h_thread_1_wrong_guild = await fresh_store.get_recent_messages("discord:thread:101", scope="guild", guild_id=2002)
+    h_thread_2 = await fresh_store.get_recent_messages("discord:thread:202", scope="guild", guild_id=2002)
+    h_dm = await fresh_store.get_recent_messages("discord:dm:900", scope="dm", guild_id=None)
+    h_empty = await fresh_store.get_recent_messages("discord:thread:303", scope="guild", guild_id=1001)
+
+    assert h_thread_1_wrong_guild == []
 
     assert [(m.role, m.content) for m in h_thread_1] == [
         ("user", "Mi personaje es un guerrero enano."),
@@ -119,6 +156,8 @@ async def test_history_store_sliding_window_and_monotonic_timestamps(
     for i in range(1, 5):
         u_rec, a_rec = await store.append_exchange(
             session_key="discord:thread:500",
+            scope="guild",
+            guild_id=5000,
             user_content=f"Pregunta {i}",
             assistant_content=f"Respuesta {i}",
         )
@@ -131,7 +170,7 @@ async def test_history_store_sliding_window_and_monotonic_timestamps(
 
     # Fresh store reads from MongoDB and preserves chronological sliding window of 4 messages (turns 3 & 4)
     restarted_store = SessionHistoryStore(collection=fake_history_collection, window_size=4)
-    recent = await restarted_store.get_recent_messages("discord:thread:500")
+    recent = await restarted_store.get_recent_messages("discord:thread:500", scope="guild", guild_id=5000)
     assert [(m.role, m.content) for m in recent] == [
         ("user", "Pregunta 3"),
         ("assistant", "Respuesta 3"),
@@ -147,12 +186,14 @@ async def test_history_store_graceful_degradation_on_pymongo_error(
     store = SessionHistoryStore(collection=fake_history_collection, window_size=6)
 
     # Hydrate empty session first
-    assert await store.get_recent_messages("discord:dm:777") == []
+    assert await store.get_recent_messages("discord:dm:777", scope="dm", guild_id=None) == []
 
     # Simulate MongoDB outage during write
     fake_history_collection.fail_with = PyMongoError("MongoDB unreachable")
     u_rec, a_rec = await store.append_exchange(
         session_key="discord:dm:777",
+        scope="dm",
+        guild_id=None,
         user_content="Turno durante caída de MongoDB",
         assistant_content="Respuesta mantenida en caché",
     )
@@ -161,7 +202,7 @@ async def test_history_store_graceful_degradation_on_pymongo_error(
     assert fake_history_collection.docs == []
 
     # Read still serves from bounded in-memory cache
-    cached_history = await store.get_recent_messages("discord:dm:777")
+    cached_history = await store.get_recent_messages("discord:dm:777", scope="dm", guild_id=None)
     assert [(m.role, m.content) for m in cached_history] == [
         ("user", "Turno durante caída de MongoDB"),
         ("assistant", "Respuesta mantenida en caché"),
@@ -169,13 +210,15 @@ async def test_history_store_graceful_degradation_on_pymongo_error(
 
     # Cold store reading during outage degrades gracefully to empty list
     cold_store = SessionHistoryStore(collection=fake_history_collection, window_size=6)
-    assert await cold_store.get_recent_messages("discord:dm:888") == []
+    assert await cold_store.get_recent_messages("discord:dm:888", scope="dm", guild_id=None) == []
 
 
 def test_session_message_record_normalizes_naive_and_offset_datetimes_to_utc() -> None:
     """SessionMessageRecord normalizes offset-naive datetimes as UTC and converts offset-aware datetimes to UTC."""
     naive_dt = datetime(2026, 12, 2, 14, 14, 39, 821000)
     naive_rec = SessionMessageRecord(
+        scope="dm",
+        guild_id=None,
         session_key="discord:dm:4242",
         role="user",
         content="Consulta con timestamp naive",
@@ -187,6 +230,8 @@ def test_session_message_record_normalizes_naive_and_offset_datetimes_to_utc() -
     plus_two = timezone(timedelta(hours=2))
     offset_dt = datetime(2026, 12, 2, 16, 14, 39, 821000, tzinfo=plus_two)
     offset_rec = SessionMessageRecord(
+        scope="dm",
+        guild_id=None,
         session_key="discord:dm:4242",
         role="assistant",
         content="Respuesta con offset +02:00",
@@ -207,6 +252,8 @@ async def test_history_store_hydrates_naive_mongodb_datetimes_and_appends_withou
         [
             {
                 "_id": 1,
+                "scope": "dm",
+                "guild_id": None,
                 "session_key": session_key,
                 "role": "user",
                 "content": "Pregunta anterior",
@@ -214,6 +261,8 @@ async def test_history_store_hydrates_naive_mongodb_datetimes_and_appends_withou
             },
             {
                 "_id": 2,
+                "scope": "dm",
+                "guild_id": None,
                 "session_key": session_key,
                 "role": "assistant",
                 "content": "Respuesta anterior",
@@ -224,7 +273,7 @@ async def test_history_store_hydrates_naive_mongodb_datetimes_and_appends_withou
 
     # Fresh store simulates bot restart where cache/_last_ts must hydrate from MongoDB
     restarted_store = SessionHistoryStore(collection=fake_history_collection, window_size=10)
-    hydrated = await restarted_store.get_recent_messages(session_key)
+    hydrated = await restarted_store.get_recent_messages(session_key, scope="dm", guild_id=None)
     assert [(m.role, m.content) for m in hydrated] == [
         ("user", "Pregunta anterior"),
         ("assistant", "Respuesta anterior"),
@@ -233,6 +282,8 @@ async def test_history_store_hydrates_naive_mongodb_datetimes_and_appends_withou
     # Appending a new exchange must not raise TypeError comparing naive vs aware datetimes
     user_rec, assistant_rec = await restarted_store.append_exchange(
         session_key=session_key,
+        scope="dm",
+        guild_id=None,
         user_content="Explicame como funciona la cordura en un usuario de sombras",
         assistant_content="La cordura en un usuario de sombras...",
     )
@@ -243,7 +294,7 @@ async def test_history_store_hydrates_naive_mongodb_datetimes_and_appends_withou
     assert assistant_rec.created_at > user_rec.created_at
 
     # Verify ordering in memory
-    all_recent = await restarted_store.get_recent_messages(session_key)
+    all_recent = await restarted_store.get_recent_messages(session_key, scope="dm", guild_id=None)
     assert [(m.role, m.content) for m in all_recent] == [
         ("user", "Pregunta anterior"),
         ("assistant", "Respuesta anterior"),

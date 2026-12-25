@@ -639,8 +639,8 @@ async def test_setup_hook_ensures_thread_and_history_indexes(
 
     thread_index_names = {idx["name"] for idx in fake_mongo_collection.indexes}
     history_index_names = {idx["name"] for idx in fake_history_collection.indexes}
-    assert {"uq_thread_id", "idx_owner_user_id"} <= thread_index_names
-    assert "idx_discord_history_session_created" in history_index_names
+    assert {"uq_thread_id", "idx_guild_owner_threads"} <= thread_index_names
+    assert "idx_discord_history_scope_guild_session_created" in history_index_names
     bot.tree.sync.assert_awaited_once()
 
 

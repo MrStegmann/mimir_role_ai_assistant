@@ -160,7 +160,7 @@ async def test_workflow_emits_structured_json_query_log_without_query_response_o
     assert first_extra["decision"] == "llm_generated"
     assert first_extra["queue_wait_ms"] is not None
     assert isinstance(first_extra["generation_ms"], float)
-    assert first_extra["generation_timeout_budget_ms"] == 90_000.0
+    assert first_extra["generation_timeout_budget_ms"] == 120_000.0
     assert first_extra["queue_timeout_budget_ms"] == 60_000.0
     assert first_extra["timeout_risk"] == "ok"
 

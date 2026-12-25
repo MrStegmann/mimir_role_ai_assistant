@@ -83,10 +83,26 @@ def _chunk_file(
     file_path: Path,
     file_type: Literal["md", "txt"],
     max_chars: int,
+    *,
+    canonical_doc_id: str | None = None,
+    canonical_filename: str | None = None,
 ) -> list[ChunkUnit]:
     if file_type == "txt":
-        return chunk_text_file(file_path, max_chars=max_chars)
-    return chunk_markdown_file(file_path, max_chars=max_chars)
+        chunks = chunk_text_file(file_path, max_chars=max_chars)
+    else:
+        chunks = chunk_markdown_file(file_path, max_chars=max_chars)
+    if canonical_doc_id is None and canonical_filename is None:
+        return chunks
+    normalized: list[ChunkUnit] = []
+    for chunk in chunks:
+        payload_updates: dict[str, object] = {}
+        if canonical_doc_id is not None:
+            payload_updates["doc_id"] = canonical_doc_id
+        if canonical_filename is not None and chunk.payload.fuente.startswith(file_path.name):
+            payload_updates["fuente"] = canonical_filename + chunk.payload.fuente[len(file_path.name) :]
+        new_payload = chunk.payload.model_copy(update=payload_updates)
+        normalized.append(chunk.model_copy(update={"payload": new_payload}))
+    return normalized
 
 
 async def _sync_csv_document(
@@ -306,7 +322,13 @@ async def upload_document(
         return _to_summary(record, manual_dir)
 
     try:
-        chunks = _chunk_file(tmp_path, file_type, runtime.settings.chunk_max_chars)
+        chunks = _chunk_file(
+            tmp_path,
+            file_type,
+            runtime.settings.chunk_max_chars,
+            canonical_doc_id=doc_id,
+            canonical_filename=filename,
+        )
     except Exception as exc:
         tmp_path.unlink(missing_ok=True)
         _emit_document_audit(
@@ -448,7 +470,13 @@ async def update_document(
         return _to_summary(updated, manual_dir)
 
     try:
-        chunks = _chunk_file(tmp_path, record.file_type, runtime.settings.chunk_max_chars)
+        chunks = _chunk_file(
+            tmp_path,
+            record.file_type,
+            runtime.settings.chunk_max_chars,
+            canonical_doc_id=record.doc_id,
+            canonical_filename=record.filename,
+        )
         updated = await runtime.corpus_sync.reindex_document(
             doc_id=record.doc_id,
             filename=record.filename,

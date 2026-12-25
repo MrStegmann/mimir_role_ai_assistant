@@ -42,7 +42,7 @@ def test_thread_session_record_validation() -> None:
 
 
 async def test_thread_store_ensure_indexes(fake_mongo_collection: FakeInMemoryCollection) -> None:
-    """ensure_indexes creates uq_thread_id (unique) and idx_owner_user_id indexes."""
+    """ensure_indexes creates uq_thread_id (unique) and idx_guild_owner_threads composite index."""
     store = ThreadSessionStore(collection=fake_mongo_collection)
     ok = await store.ensure_indexes()
 
@@ -50,7 +50,8 @@ async def test_thread_store_ensure_indexes(fake_mongo_collection: FakeInMemoryCo
     index_names = {idx["name"]: idx for idx in fake_mongo_collection.indexes}
     assert "uq_thread_id" in index_names
     assert index_names["uq_thread_id"]["unique"] is True
-    assert "idx_owner_user_id" in index_names
+    assert "idx_guild_owner_threads" in index_names
+    assert index_names["idx_guild_owner_threads"]["keys"] == [("guild_id", 1), ("owner_user_id", 1)]
 
 
 async def test_thread_store_register_get_and_cache_fallback(

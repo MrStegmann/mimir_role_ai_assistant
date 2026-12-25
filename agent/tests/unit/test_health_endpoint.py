@@ -24,7 +24,7 @@ def _test_settings() -> Settings:
         qdrant_uri="http://localhost:6333",
         qdrant_collection="dmai_manual",
         mongo_uri="mongodb://localhost:27017",
-        mongodb_db="dmai_test",
+        mongodb_agent_db="dmai_test",
         ollama_base_url="http://localhost:11434",
         ollama_model="test-ollama-model",
         health_component_timeout_seconds=1.0,
@@ -45,7 +45,7 @@ def _build_client(
 
     persistence = MongoPersistenceService(
         uri=settings.mongo_uri,
-        db_name=settings.mongodb_db,
+        db_name=settings.mongodb_agent_db,
         client=fake_mongo,
     )
     llm_client = DeterministicFakeLLMClient()

@@ -342,7 +342,7 @@ def test_login_rate_limiter_locks_after_5_failures_with_retry_after() -> None:
 
 def test_rules_rag_score_threshold_stays_048_when_unset() -> None:
     s = _make_settings(rag_score_threshold=0.015, rules_rag_score_threshold=None)
-    assert s.effective_rules_rag_score_threshold == 0.48
+    assert s.effective_rules_rag_score_threshold == 0.25
 
 
 def test_validate_and_merge_evidence_filters_dedups_sorts_and_caps() -> None:

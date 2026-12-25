@@ -150,7 +150,7 @@ def _build_settings(
         ollama_base_url="http://localhost:11434",
         ollama_model="test-ollama-model",
         mongo_uri="mongodb://localhost:27017",
-        mongodb_db="dmai_characters",
+        mongodb_agent_db="dmai_agent",
         session_history_window=10,
         agent_service_token=SERVICE_TOKEN,
         admin_username="admin",
@@ -182,7 +182,7 @@ def _make_runtime(
     mongo_client = FakeAsyncMongoClient()
     qdrant_client = QdrantClient(":memory:")
     qdrant_store = QdrantCorpusStore(client=qdrant_client, collection_name=cfg.qdrant_collection)
-    registry = DocumentRegistry(client=mongo_client, db_name=cfg.mongodb_db)
+    registry = DocumentRegistry(client=mongo_client, db_name=cfg.mongodb_agent_db)
     corpus_sync = CorpusSyncService(
         store=qdrant_store,
         registry=registry,
@@ -190,9 +190,9 @@ def _make_runtime(
     )
     retriever = FakeHybridRetriever(results=[])
     llm = DeterministicFakeLLMClient(canned_response="Respuesta test.")
-    persistence = MongoPersistenceService(client=mongo_client, db_name=cfg.mongodb_db)
-    admin_store = AdminStore(client=mongo_client, db_name=cfg.mongodb_db)
-    telemetry_store = TelemetryStore(client=mongo_client, db_name=cfg.mongodb_db)
+    persistence = MongoPersistenceService(client=mongo_client, db_name=cfg.mongodb_agent_db)
+    admin_store = AdminStore(client=mongo_client, db_name=cfg.mongodb_agent_db)
+    telemetry_store = TelemetryStore(client=mongo_client, db_name=cfg.mongodb_agent_db)
     telemetry_store.collection = _InMemoryTelemetryCollection()  # type: ignore[assignment]
 
     runtime = AgentRuntime(

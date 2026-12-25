@@ -98,7 +98,7 @@ async def test_zero_gap_filling_anti_contamination_prompt_and_deduplicated_sourc
     assert "Pathfinder" in system_prompt_sent
     assert "World of Warcraft" in system_prompt_sent
     assert "EXCLUSIVAMENTE" in system_prompt_sent
-    assert "NUNCA rellenes vacíos" in system_prompt_sent
+    assert "Cero relleno" in system_prompt_sent
     assert "Fuentes del manual:" not in state["response"]
 
 
@@ -614,10 +614,10 @@ async def test_sources_aligned_after_context_truncation_in_ainvoke_and_prepare_c
     assert "doc_3.md :: Sección 3" not in timeout_state["response"]
 
     # 4. Verify hardened prompt rules
-    assert "CONTRADICCIONES" in ANTI_CONTAMINATION_SYSTEM_PROMPT
+    assert "Contradicciones y versiones" in ANTI_CONTAMINATION_SYSTEM_PROMPT
     assert "v2.0" in ANTI_CONTAMINATION_SYSTEM_PROMPT
-    assert "OMITE SECCIONES QUE NO APLIQUEN" in ANTI_CONTAMINATION_SYSTEM_PROMPT
-    assert "ABSTENCIÓN ANTE TABLAS NO RELACIONADAS" in ANTI_CONTAMINATION_SYSTEM_PROMPT
+    assert "Poda estricta" in ANTI_CONTAMINATION_SYSTEM_PROMPT
+    assert "Abstención ante tablas huérfanas" in ANTI_CONTAMINATION_SYSTEM_PROMPT
 
 
 @pytest.mark.asyncio

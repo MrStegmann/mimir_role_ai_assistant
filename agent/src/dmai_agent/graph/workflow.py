@@ -68,9 +68,9 @@ DISAMBIGUATION_UNAVAILABLE_MESSAGE = (
     "No puedo comprobar las fuentes del manual y del catálogo de hechizos en este momento. "
     "Inténtalo de nuevo en unos instantes."
 )
-DEFAULT_LLM_GENERATION_TIMEOUT_SECONDS = 90.0
+DEFAULT_LLM_GENERATION_TIMEOUT_SECONDS = 120.0
 DEFAULT_INFERENCE_QUEUE_TIMEOUT_SECONDS = 60.0
-DEFAULT_REWRITE_TIMEOUT_SECONDS = 8.0
+DEFAULT_REWRITE_TIMEOUT_SECONDS = 20.0
 
 DOCUMENT_CATALOG_QUERY_PATTERN = re.compile(
     r"\b(que|cuales|lista|listar|mostrar|muestrame|tienes|hay)\b.*\b(documentos|manuales|archivos|fuentes)\b"
@@ -90,6 +90,7 @@ class AgentWorkflow:
         top_k: int = 5,
         session_history_window: int = 10,
         rewriter_history_window: int = 4,
+        summary_trigger_turns: int = 8,
         rewrite_timeout_seconds: float | None = None,
         generation_timeout_seconds: float | None = None,
         llm_generation_timeout_seconds: float | None = None,
@@ -107,6 +108,7 @@ class AgentWorkflow:
         self.top_k = top_k
         self.session_history_window = session_history_window
         self.rewriter_history_window = max(2, min(int(rewriter_history_window), 4))
+        self.summary_trigger_turns = max(2, int(summary_trigger_turns))
         self.rewrite_timeout_seconds = rewrite_timeout_seconds
         self.generation_timeout_seconds = generation_timeout_seconds
         self.llm_generation_timeout_seconds = llm_generation_timeout_seconds
@@ -180,6 +182,7 @@ class AgentWorkflow:
         session_key = state.get("session_key", "admin:default")
 
         history = list(state.get("history", []))
+        session_summary: str | None = state.get("session_summary")
         character_sheet = state.get("character_sheet")
         pending_reset = bool(state.get("pending_reset_confirmation", False))
         persistence_available = state.get("persistence_available", True)
@@ -195,6 +198,13 @@ class AgentWorkflow:
                 history = loaded_hist
                 character_sheet = loaded_sheet
                 pending_reset = loaded_pending
+                if hasattr(self.persistence, "get_session_summary"):
+                    try:
+                        loaded_summary = await self.persistence.get_session_summary(session_key)
+                        if loaded_summary is not None and getattr(loaded_summary, "summary_text", None):
+                            session_summary = str(loaded_summary.summary_text).strip() or None
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"No se pudo cargar session_summary para {session_key}: {exc}")
 
         intent, mixed_greeting = self.prefilter.classify_with_flags(query)
         # If session is waiting for reset confirmation and user replies "confirmo" or "cancelar", treat as character_creation
@@ -217,6 +227,7 @@ class AgentWorkflow:
             "intent": intent,
             "mixed_greeting": mixed_greeting,
             "history": history,
+            "session_summary": session_summary,
             "character_sheet": character_sheet,
             "document_catalog": document_catalog,
             "pending_reset_confirmation": pending_reset,
@@ -1161,6 +1172,7 @@ class AgentWorkflow:
             sheet_updates_summary=sheet_updates_summary,
             sheet_consultation_notes=sheet_consultation_notes if intent == "character_creation" else None,
             document_catalog=document_catalog or None,
+            session_summary=state.get("session_summary"),
         )
         logger.bind(
             session_key=session_key,
@@ -1866,13 +1878,28 @@ class AgentWorkflow:
                 prompt_docs = self._truncate_docs(valid_docs)
                 dropped_docs_count = max(0, len(valid_docs) - len(prompt_docs))
                 prompt_sources = extract_unique_sources(prompt_docs)
+                recalled_history: list[ConversationTurn] | None = None
+                if (
+                    self.persistence is not None
+                    and should_search_history(state["query"])
+                    and hasattr(self.persistence, "search_session_history")
+                ):
+                    search_res = await HistorySearchTool(self.persistence).search(
+                        session_key=session_key,
+                        query=state["query"],
+                        limit=3,
+                    )
+                    recalled_history = search_res.matches or None
+
                 user_prompt = build_user_context_prompt(
                     query=effective_query,
                     valid_docs=prompt_docs,
+                    history=recalled_history,
                     character_sheet=current_sheet if intent == "character_creation" else None,
                     sheet_updates_summary=sheet_updates_summary,
                     sheet_consultation_notes=sheet_consultation_notes if intent == "character_creation" else None,
                     document_catalog=document_catalog or None,
+                    session_summary=state.get("session_summary"),
                 )
                 logger.bind(
                     session_key=session_key,
@@ -2135,6 +2162,29 @@ class AgentWorkflow:
                 pending_reset_confirmation=pending_reset,
             )
             persistence_available = persistence_available and saved_ok
+            if (
+                saved_ok
+                and hasattr(self.persistence, "upsert_session_summary")
+                and len(result.get("history") or []) + 2 >= self.summary_trigger_turns
+            ):
+                try:
+                    recent = list(result.get("history") or [])[-6:]
+                    summary_lines: list[str] = []
+                    for turn in recent:
+                        role_label = "Jugador" if getattr(turn, "role", None) == "user" else "Asistente"
+                        snippet = str(getattr(turn, "content", "")).strip().replace("\n", " ")[:120]
+                        if snippet:
+                            summary_lines.append(f"{role_label}: {snippet}")
+                    summary_lines.append(f"Jugador: {query.strip()[:120]}")
+                    summary_lines.append(f"Asistente: {response_text.strip().replace(chr(10), ' ')[:120]}")
+                    await self.persistence.upsert_session_summary(
+                        session_key,
+                        summary_text=" | ".join(summary_lines)[:1200],
+                        active_topic=query.strip()[:80] or None,
+                        summarized_turn_count=len(result.get("history") or []) + 2,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"No se pudo actualizar session_summary para {session_key}: {exc}")
 
         if not persistence_available and PERSISTENCE_UNAVAILABLE_SUFFIX not in response_text:
             response_text = f"{response_text}{PERSISTENCE_UNAVAILABLE_SUFFIX}"

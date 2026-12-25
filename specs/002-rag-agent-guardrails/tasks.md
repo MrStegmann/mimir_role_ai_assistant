@@ -227,3 +227,14 @@ description: "Task list for Agente Conversacional con Guardrails Anti-Alucinaci�
 - [X] T042 Reconciliar `DeterministicLLMClient.generate()` y `generate_with_tools()` en `agent/src/dmai_agent/llm/ollama_client.py` para aceptar y reenviar `temperature`, `think` y `options` explícitos sin sobrescribir con `0.0` cuando el llamador seleccione otro perfil
 - [X] T043 [P] Definir y aplicar perfiles de inferencia por tarea (`structured_routing`: `temperature=0.0`, `think=False`, `num_predict` acotado; `conversational_rag`: temperatura baja controlada y `options` calibradas) en `agent/src/dmai_agent/graph/workflow.py` y `agent/src/dmai_agent/tools/csv_mongo_tool.py`
 - [X] T044 Añadir pruebas unitarias en `agent/tests/unit/test_ollama_client.py` verificando `options` opcionales, validación de `num_ctx <= 8192`, `think` por llamada y preservación de `temperature`/`think`/`options` explícitos en `DeterministicLLMClient`
+
+---
+
+## Phase 10: Convergence
+
+- [X] T045 Update or fix the 11 failing tests in `agent` (`tests/integration/test_api_agent.py` service auth headers, `tests/integration/test_admin_api.py` `ADMIN_PASSWORD_HASH`, `tests/unit/test_csv_mongo_tool.py` expected CSV count `20`, `tests/unit/test_harness_security.py` default threshold `0.25`, `tests/unit/test_langgraph_flow.py` updated `ANTI_CONTAMINATION_SYSTEM_PROMPT` assertions, and `tests/unit/test_v4_features.py` `Escuela` column & mixed CSV/Qdrant spell formatting) and confirm `uv run pytest` passes per Constitution V (partial)
+- [X] T046 Implement session auto-summarization persistence (or HTTP endpoint) for `session_summaries` and inject `[RESUMEN DE SESIÓN]` in `build_user_context_prompt` in `agent/src/dmai_agent/graph/prompts.py` and `agent/src/dmai_agent/graph/workflow.py` per Constitution IV (partial)
+- [X] T047 Wire on-demand `HistorySearchTool` results into the prompt/context builder (instead of discarding `history` via `_ = history` in `agent/src/dmai_agent/graph/prompts.py`) while keeping non-history queries stateless per Constitution IV (partial)
+- [X] T048 Align diverging default values for `rules_rag_score_threshold`, `context_max_chars`, and `rules_rag` timeouts across `agent/src/dmai_agent/config.py`, `agent/src/dmai_agent/graph/rules_rag/subgraph.py`, `.env.example`, and `docker-compose.yml` per spec Audit Reconciliation (partial)
+- [X] T049 Enforce numeric caps on character attributes and talents inside `agent/src/dmai_agent/graph/character_flow.py` per FR-007 (partial)
+- [ ] T050 Run live end-to-end validation of the `"¿Cómo funciona el abrazo de las sombras?"` scenario against running Ollama, Qdrant, and MongoDB services and record the outcome per quickstart.md (partial)

@@ -293,7 +293,7 @@ class CsvCatalogStore:
         server_selection_timeout_ms: int = 5000,
         write_serializer: WriteSerializer | None = None,
     ) -> None:
-        resolved_db = (db_name or "dmai_characters").strip() or "dmai_characters"
+        resolved_db = (db_name or "dmai_agent").strip() or "dmai_agent"
         self.uri = (uri or "").strip()
         self.db_name = resolved_db
         self.write_serializer = write_serializer or WriteSerializer()

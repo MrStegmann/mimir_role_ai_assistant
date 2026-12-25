@@ -81,9 +81,9 @@ def test_format_spell_list_summary_table() -> None:
     ]
     md = try_format_spell_response("Lista hechizos de nigromancia", docs)
     assert md is not None
-    assert "| Hechizo | Tipo | Categoría | Coste | Utilidad |" in md
-    assert "| Descarga Necrótica Menor | Nigromancia | Truco | 0 (Maná) | Ofensiva |" in md
-    assert "| Espora de Putrefacción | Nigromancia | Truco | 2 (Maná) | Ofensiva |" in md
+    assert "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |" in md
+    assert "| Descarga Necrótica Menor | No especificado en el manual | Nigromancia | Truco | 0 (Maná) | Ofensiva |" in md
+    assert "| Espora de Putrefacción | No especificado en el manual | Nigromancia | Truco | 2 (Maná) | Ofensiva |" in md
     assert "dime su nombre y te la muestro" in md
 
 
@@ -117,10 +117,10 @@ def test_try_format_spell_response_ignores_qdrant_chunks() -> None:
     assert try_format_spell_response("Explícame Bola de fuego", [qdrant_csv_like_chunk]) is None
 
     csv_spell = _make_spell_doc("mongodb_csv_arcane_spells:0", "Bola de fuego")
-    md = try_format_spell_response("Explícame Bola de fuego", [csv_spell, qdrant_spell_like_chunk])
+    md = try_format_spell_response("Explícame el hechizo Bola de fuego", [csv_spell, qdrant_spell_like_chunk])
     assert md is not None
     assert md.startswith("### Bola de fuego\n")
-    assert "| Hechizo | Tipo | Categoría | Coste | Utilidad |" not in md
+    assert "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |" not in md
 
 
 def test_node_based_character_workflow_progression() -> None:

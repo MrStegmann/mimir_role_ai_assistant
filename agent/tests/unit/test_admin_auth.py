@@ -37,7 +37,7 @@ def _make_settings(
         ollama_base_url="http://localhost:11434",
         ollama_model="test-ollama-model",
         mongo_uri="mongodb://localhost:27017",
-        mongodb_db="dmai_characters",
+        mongodb_agent_db="dmai_agent",
         session_history_window=10,
         agent_service_token="unit-test-service-token-at-least-32-chars",
         admin_username="admin",
@@ -56,7 +56,7 @@ async def test_sync_and_authenticate_single_admin(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path, password_hash=pw_hash)
 
     auth = AdminAuthService(settings)
-    store = AdminStore(client=FakeAsyncMongoClient(), db_name=settings.mongodb_db)
+    store = AdminStore(client=FakeAsyncMongoClient(), db_name=settings.mongodb_agent_db)
     await auth.sync_admin_user(store)
 
     stored = await store.get_admin_user("admin")

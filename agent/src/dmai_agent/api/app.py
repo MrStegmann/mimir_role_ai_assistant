@@ -110,7 +110,7 @@ class AgentRuntime:
         if self.admin_store is None:
             self.admin_store = AdminStore(
                 uri=self.settings.mongo_uri,
-                db_name=self.settings.mongodb_db,
+                db_name=self.settings.mongodb_agent_db,
                 client=shared_mongo_client,
                 write_serializer=self.write_serializer,
             )
@@ -126,7 +126,7 @@ class AgentRuntime:
             embedding_provider = getattr(self.retriever, "embedding_provider", None)
             registry = DocumentRegistry(
                 uri=self.settings.mongo_uri,
-                db_name=self.settings.mongodb_db,
+                db_name=self.settings.mongodb_agent_db,
                 client=shared_mongo_client,
                 write_serializer=self.write_serializer,
             )
@@ -144,7 +144,7 @@ class AgentRuntime:
         if self.csv_store is None:
             self.csv_store = CsvCatalogStore(
                 uri=self.settings.mongo_uri,
-                db_name=self.settings.mongodb_db,
+                db_name=self.settings.mongodb_agent_db,
                 client=shared_mongo_client,
                 write_serializer=self.write_serializer,
             )
@@ -180,7 +180,7 @@ class AgentRuntime:
         if self.telemetry_store is None:
             self.telemetry_store = TelemetryStore(
                 uri=self.settings.mongo_uri,
-                db_name=self.settings.mongodb_db,
+                db_name=self.settings.mongodb_agent_db,
                 client=shared_mongo_client,
                 retention_days=self.settings.telemetry_retention_days,
                 write_serializer=self.write_serializer,
@@ -261,12 +261,12 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
 
     persistence = MongoPersistenceService(
         uri=settings.mongo_uri,
-        db_name=settings.mongodb_db,
+        db_name=settings.mongodb_agent_db,
         write_serializer=write_serializer,
     )
     csv_store = CsvCatalogStore(
         uri=settings.mongo_uri,
-        db_name=settings.mongodb_db,
+        db_name=settings.mongodb_agent_db,
         client=persistence._client,
         write_serializer=write_serializer,
     )
@@ -279,7 +279,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
     math_tool = MathTool()
     registry = DocumentRegistry(
         uri=settings.mongo_uri,
-        db_name=settings.mongodb_db,
+        db_name=settings.mongodb_agent_db,
         client=persistence._client,
         write_serializer=write_serializer,
     )
@@ -323,7 +323,7 @@ def build_default_runtime(settings: Settings) -> AgentRuntime:
 
     admin_store = AdminStore(
         uri=settings.mongo_uri,
-        db_name=settings.mongodb_db,
+        db_name=settings.mongodb_agent_db,
         client=persistence._client,
         write_serializer=write_serializer,
     )

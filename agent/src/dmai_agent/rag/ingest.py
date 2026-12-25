@@ -48,11 +48,11 @@ async def ingest_csv_directory(
         raise FileNotFoundError(f"El directorio del manual no existe: {manual_dir}")
 
     owns_registry = registry is None
-    doc_registry = registry or DocumentRegistry(uri=cfg.mongo_uri, db_name=cfg.mongodb_db)
+    doc_registry = registry or DocumentRegistry(uri=cfg.mongo_uri, db_name=cfg.mongodb_agent_db)
     owns_csv_store = csv_store is None
     catalog_store = csv_store or CsvCatalogStore(
         uri=cfg.mongo_uri,
-        db_name=cfg.mongodb_db,
+        db_name=cfg.mongodb_agent_db,
         client=getattr(doc_registry, "_client", None),
         write_serializer=doc_registry.write_serializer,
     )
@@ -141,11 +141,11 @@ async def ingest_manual_directory(
     )
     store = QdrantCorpusStore(client=qdrant, collection_name=cfg.qdrant_collection)
     owns_registry = registry is None
-    doc_registry = registry or DocumentRegistry(uri=cfg.mongo_uri, db_name=cfg.mongodb_db)
+    doc_registry = registry or DocumentRegistry(uri=cfg.mongo_uri, db_name=cfg.mongodb_agent_db)
     owns_csv_store = csv_store is None
     catalog_store = csv_store or CsvCatalogStore(
         uri=cfg.mongo_uri,
-        db_name=cfg.mongodb_db,
+        db_name=cfg.mongodb_agent_db,
         client=getattr(doc_registry, "_client", None),
         write_serializer=doc_registry.write_serializer,
     )

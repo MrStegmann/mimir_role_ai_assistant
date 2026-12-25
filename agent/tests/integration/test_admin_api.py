@@ -42,7 +42,7 @@ def _build_test_settings(tmp_path: Path, password_hash: str) -> Settings:
         ollama_base_url="http://localhost:11434",
         ollama_model="test-ollama-model",
         mongo_uri="mongodb://localhost:27017",
-        mongodb_db="dmai_characters",
+        mongodb_agent_db="dmai_agent",
         session_history_window=10,
         admin_username="admin",
         admin_password_hash=password_hash,
@@ -56,7 +56,7 @@ def _create_test_app(
     tmp_path: Path,
     sample_search_results: list[SearchResult],
 ):
-    bootstrap = AdminAuthService(_build_test_settings(tmp_path, ""))
+    bootstrap = AdminAuthService(_build_test_settings(tmp_path, "$2b$12$" + ("a" * 53)))
     pw_hash = bootstrap.hash_password("AdminPass123!")
     cfg = _build_test_settings(tmp_path, pw_hash)
 
@@ -64,8 +64,8 @@ def _create_test_app(
     qdrant_store = QdrantCorpusStore(client=qdrant_client, collection_name=cfg.qdrant_collection)
     embedding_provider = DeterministicFakeEmbeddingProvider()
     mongo_client = FakeAsyncMongoClient()
-    admin_store = AdminStore(client=mongo_client, db_name=cfg.mongodb_db)
-    registry = DocumentRegistry(client=mongo_client, db_name=cfg.mongodb_db)
+    admin_store = AdminStore(client=mongo_client, db_name=cfg.mongodb_agent_db)
+    registry = DocumentRegistry(client=mongo_client, db_name=cfg.mongodb_agent_db)
     corpus_sync = CorpusSyncService(
         store=qdrant_store,
         registry=registry,
@@ -74,7 +74,7 @@ def _create_test_app(
 
     retriever = FakeHybridRetriever(results=sample_search_results)
     llm = DeterministicFakeLLMClient(canned_response="Respuesta basada en el manual.")
-    persistence = MongoPersistenceService(client=mongo_client, db_name=cfg.mongodb_db)
+    persistence = MongoPersistenceService(client=mongo_client, db_name=cfg.mongodb_agent_db)
     workflow = AgentWorkflow(
         retriever=retriever,
         llm_client=llm,
@@ -214,7 +214,7 @@ async def test_admin_auth_documents_and_chat_e2e(
             assert isinstance(debug_ok["generation_ms"], float)
             assert debug_ok["retrieval_scores"] == [0.032, 0.028]
             assert debug_ok["guardrail_triggered"] is False
-            assert debug_ok["generation_timeout_budget_ms"] == 90_000.0
+            assert debug_ok["generation_timeout_budget_ms"] == 120_000.0
             assert debug_ok["queue_timeout_budget_ms"] == 60_000.0
             assert debug_ok["timeout_risk"] == "ok"
 

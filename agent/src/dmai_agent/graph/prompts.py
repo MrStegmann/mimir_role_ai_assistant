@@ -145,6 +145,7 @@ def build_user_context_prompt(
     sheet_updates_summary: str | None = None,
     sheet_consultation_notes: Sequence[str] | None = None,
     document_catalog: Sequence[Mapping[str, str]] | None = None,
+    session_summary: str | None = None,
 ) -> str:
     """Assemble the user prompt with [CONTEXTO DEL MANUAL], optional authorized MongoDB context, and query."""
     nonce = generate_request_nonce()
@@ -171,6 +172,12 @@ def build_user_context_prompt(
         if len(catalog_lines) > 1:
             sections.append("\n".join(catalog_lines))
 
+    if session_summary and session_summary.strip():
+        sections.append(
+            "[RESUMEN DE SESIÓN]\n"
+            + wrap_untrusted_data("session_summary", session_summary.strip(), nonce=nonce)
+        )
+
     if character_sheet is not None:
         next_step = compute_next_suggested_step(character_sheet)
         sheet_lines = [
@@ -194,7 +201,22 @@ def build_user_context_prompt(
                 sheet_lines.append(f"- {note}")
         sections.append("\n".join(sheet_lines))
 
-    _ = history  # Intentionally unused: final RAG generation is strictly stateless with respect to chat history.
+    if history:
+        recalled_lines: list[str] = []
+        for turn in history:
+            role = getattr(turn, "role", None)
+            if role not in ("user", "assistant"):
+                continue
+            cleaned = sanitize_turn_content(getattr(turn, "content", ""))
+            if not cleaned:
+                continue
+            role_label = "Jugador" if role == "user" else "Asistente"
+            recalled_lines.append(f"{role_label}: {cleaned[:400]}")
+        if recalled_lines:
+            sections.append(
+                "[HISTORIAL RELEVANTE RECUPERADO]\n"
+                + wrap_untrusted_data("recalled_history", "\n".join(recalled_lines), nonce=nonce)
+            )
 
     sections.append(
         "[CONSULTA DEL JUGADOR]\n"

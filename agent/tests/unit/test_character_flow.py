@@ -100,7 +100,7 @@ async def test_character_creation_rule_consultation_connects_with_active_sheet(
     assert "Tu lista de **Hechizos** está pendiente" in turn2["response"]
     assert "### Conexión con tu Ficha Activa" in turn2["response"]
     assert "Raza/Linaje=Enano" in turn2["response"]
-    assert "Atributos=(Fuerza 15)" in turn2["response"]
+    assert "Atributos=(Fuerza 6)" in turn2["response"]
 
 
 def test_character_flow_official_attributes_and_manual_scales() -> None:

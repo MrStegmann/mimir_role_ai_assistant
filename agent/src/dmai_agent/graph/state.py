@@ -37,6 +37,7 @@ class AgentGraphState(TypedDict, total=False):
     intent: IntentType
     mixed_greeting: bool
     history: list[ConversationTurn]
+    session_summary: str | None
     character_sheet: CharacterSheet | None
     document_catalog: list[dict[str, str]]
     pending_reset_confirmation: bool

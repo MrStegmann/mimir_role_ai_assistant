@@ -82,7 +82,7 @@ class ThreadSessionStore:
             if client is None and not uri:
                 raise ValueError("MONGO_URI es obligatorio cuando no se inyecta cliente o colección.")
             if not db_name:
-                raise ValueError("MONGODB_DB es obligatorio cuando no se inyecta una colección.")
+                raise ValueError("MONGODB_DISCORD_DB es obligatorio cuando no se inyecta una colección.")
             self._client = client or AsyncIOMotorClient(
                 self.uri,
                 serverSelectionTimeoutMS=server_selection_timeout_ms,
@@ -95,7 +95,7 @@ class ThreadSessionStore:
         self._indexes_ensured = False
 
     async def ensure_indexes(self) -> bool:
-        """Create uq_thread_id (unique) and idx_owner_user_id indexes on discord_threads."""
+        """Create uq_thread_id (unique) and idx_guild_owner_threads composite index on discord_threads."""
         try:
             await self.collection.create_index(
                 [("thread_id", ASCENDING)],
@@ -103,9 +103,9 @@ class ThreadSessionStore:
                 name="uq_thread_id",
             )
             await self.collection.create_index(
-                [("owner_user_id", ASCENDING)],
+                [("guild_id", ASCENDING), ("owner_user_id", ASCENDING)],
                 unique=False,
-                name="idx_owner_user_id",
+                name="idx_guild_owner_threads",
             )
             self._indexes_ensured = True
             return True

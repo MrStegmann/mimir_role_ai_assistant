@@ -45,7 +45,7 @@ class AdminStore:
     ) -> None:
         if client is None and (not uri or not uri.strip()):
             raise ValueError("MONGO_URI es obligatorio cuando no se inyecta un cliente MongoDB.")
-        resolved_db = (db_name or "dmai_characters").strip() or "dmai_characters"
+        resolved_db = (db_name or "dmai_agent").strip() or "dmai_agent"
         self.uri = (uri or "").strip()
         self.db_name = resolved_db
         self.write_serializer = write_serializer or WriteSerializer()

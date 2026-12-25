@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
@@ -136,7 +136,7 @@ class DMAIDiscordBot(commands.Bot):
         self.history_store = history_store
         self.config_store = config_store or BotConfigStore(
             client=mongo_client,
-            db_name=settings.mongodb_db if mongo_client is not None else "",
+            db_name=settings.mongodb_discord_db if mongo_client is not None else "",
             collection=None if mongo_client is not None else thread_store.collection,
         )
         self.session_queue = session_queue or SessionQueueManager()
@@ -467,6 +467,8 @@ class DMAIDiscordBot(commands.Bot):
             session_key=session_key,
             query_text=content,
             user_id=message.author.id,
+            scope="dm",
+            guild_id=None,
         )
 
     async def _handle_guild_channel_message(self, message: Any, content: str) -> None:
@@ -523,6 +525,8 @@ class DMAIDiscordBot(commands.Bot):
             session_key=session_key,
             query_text=content,
             user_id=message.author.id,
+            scope="guild",
+            guild_id=guild_id,
         )
 
     async def _dispatch_authorized_query(
@@ -531,6 +535,8 @@ class DMAIDiscordBot(commands.Bot):
         session_key: str,
         query_text: str,
         user_id: int | None = None,
+        scope: Literal["guild", "dm"] = "dm",
+        guild_id: int | None = None,
     ) -> None:
         """Check rate limit, serialize per session_key, call api-agent under typing(), persist exchange, and split response."""
         if user_id is not None and self.rate_limiter is not None:
@@ -563,6 +569,8 @@ class DMAIDiscordBot(commands.Bot):
                     elif self.ollama_client is not None:
                         history = await self.history_store.get_recent_messages(
                             session_key=session_key,
+                            scope=scope,
+                            guild_id=guild_id,
                             limit=self.settings.session_history_window,
                         )
                         ollama_response = await self.ollama_client.chat(
@@ -608,6 +616,8 @@ class DMAIDiscordBot(commands.Bot):
                     session_key=session_key,
                     user_content=query_text,
                     assistant_content=response_text,
+                    scope=scope,
+                    guild_id=guild_id,
                 )
             except Exception as exc:
                 logger.exception(

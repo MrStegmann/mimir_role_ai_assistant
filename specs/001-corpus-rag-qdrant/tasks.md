@@ -157,32 +157,32 @@ description: "Task list for Preparación del Corpus, Catálogos CSV, Infraestruc
 
 ### Environment & Configuration Setup for User Story 5
 
-- [ ] T028 [P] [US5] Replace `MONGODB_DB=dmai_characters` with `MONGODB_AGENT_DB=dmai_agent` and `MONGODB_DISCORD_DB=dmai_discord` (sanitized, without legacy DB reference) in `.env.example`
-- [ ] T029 [P] [US5] Update `docker-compose.yml` to inject `MONGODB_AGENT_DB=${MONGODB_AGENT_DB:-dmai_agent}` into `api-agent` and `MONGODB_DISCORD_DB=${MONGODB_DISCORD_DB:-dmai_discord}` into `discord-bot` (removing `MONGODB_DB`) in `docker-compose.yml`
+- [X] T028 [P] [US5] Replace `MONGODB_DB=dmai_characters` with `MONGODB_AGENT_DB=dmai_agent` and `MONGODB_DISCORD_DB=dmai_discord` (sanitized, without legacy DB reference) in `.env.example`
+- [X] T029 [P] [US5] Update `docker-compose.yml` to inject `MONGODB_AGENT_DB=${MONGODB_AGENT_DB:-dmai_agent}` into `api-agent` and `MONGODB_DISCORD_DB=${MONGODB_DISCORD_DB:-dmai_discord}` into `discord-bot` (removing `MONGODB_DB`) in `docker-compose.yml`
 
 ### Tests for User Story 5
 
 > **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
 
-- [ ] T030 [P] [US5] Create unit tests for `Settings.mongodb_agent_db` default (`"dmai_agent"`), whitespace stripping, empty-value rejection, and anti-collision `ValueError` when `MONGODB_AGENT_DB` matches `MONGODB_DISCORD_DB` in `agent/tests/unit/test_mongodb_domain_config.py`
-- [ ] T031 [P] [US5] Create unit tests for `DiscordBotSettings.MONGODB_DISCORD_DB` default (`"dmai_discord"`), whitespace stripping, empty-value rejection, and anti-collision `ValueError` when `MONGODB_DISCORD_DB` matches `MONGODB_AGENT_DB` in `discord/tests/unit/test_discord_domain_config.py`
-- [ ] T032 [P] [US5] Update unit tests for `SessionMessageRecord` and `SessionHistoryStore` verifying `scope` (`"guild"` / `"dm"`), `guild_id` coherence rules, isolated queries by `(scope, guild_id, session_key)`, and index `idx_discord_history_scope_guild_session_created` in `discord/tests/unit/test_history_store.py`
-- [ ] T033 [P] [US5] Update unit tests for `ThreadSessionStore` verifying composite index `idx_guild_owner_threads` (`(guild_id, owner_user_id)`) and required `guild_id` in `discord/tests/unit/test_thread_store.py`
+- [X] T030 [P] [US5] Create unit tests for `Settings.mongodb_agent_db` default (`"dmai_agent"`), whitespace stripping, empty-value rejection, and anti-collision `ValueError` when `MONGODB_AGENT_DB` matches `MONGODB_DISCORD_DB` in `agent/tests/unit/test_mongodb_domain_config.py`
+- [X] T031 [P] [US5] Create unit tests for `DiscordBotSettings.MONGODB_DISCORD_DB` default (`"dmai_discord"`), whitespace stripping, empty-value rejection, and anti-collision `ValueError` when `MONGODB_DISCORD_DB` matches `MONGODB_AGENT_DB` in `discord/tests/unit/test_discord_domain_config.py`
+- [X] T032 [P] [US5] Update unit tests for `SessionMessageRecord` and `SessionHistoryStore` verifying `scope` (`"guild"` / `"dm"`), `guild_id` coherence rules, isolated queries by `(scope, guild_id, session_key)`, and index `idx_discord_history_scope_guild_session_created` in `discord/tests/unit/test_history_store.py`
+- [X] T033 [P] [US5] Update unit tests for `ThreadSessionStore` verifying composite index `idx_guild_owner_threads` (`(guild_id, owner_user_id)`) and required `guild_id` in `discord/tests/unit/test_thread_store.py`
 
 ### Implementation — Agent Domain (`dmai_agent`)
 
-- [ ] T034 [US5] Update `Settings` in `agent/src/dmai_agent/config.py` to define `mongodb_agent_db` (`MONGODB_AGENT_DB`, default `"dmai_agent"`, non-empty) and optional `mongodb_discord_db` (`MONGODB_DISCORD_DB`) with anti-collision `@model_validator` rejecting identical DB names per `contracts/rag-corpus-contracts.md`
-- [ ] T035 [P] [US5] Replace `"dmai_characters"` fallback default with `"dmai_agent"` (or required `db_name`) in `agent/src/dmai_agent/persistence/admin_store.py`, `agent/src/dmai_agent/persistence/csv_catalog_store.py`, `agent/src/dmai_agent/persistence/telemetry_store.py`, and `agent/src/dmai_agent/rag/document_registry.py`
-- [ ] T036 [US5] Wire `settings.mongodb_agent_db` into all `api-agent` store initializations (`MongoPersistenceService`, `AdminStore`, `DocumentRegistry`, `CsvCatalogStore`, `TelemetryStore`) in `agent/src/dmai_agent/api/app.py` and `agent/src/dmai_agent/rag/ingest.py` (depends on T034, T035)
+- [X] T034 [US5] Update `Settings` in `agent/src/dmai_agent/config.py` to define `mongodb_agent_db` (`MONGODB_AGENT_DB`, default `"dmai_agent"`, non-empty) and optional `mongodb_discord_db` (`MONGODB_DISCORD_DB`) with anti-collision `@model_validator` rejecting identical DB names per `contracts/rag-corpus-contracts.md`
+- [X] T035 [P] [US5] Replace `"dmai_characters"` fallback default with `"dmai_agent"` (or required `db_name`) in `agent/src/dmai_agent/persistence/admin_store.py`, `agent/src/dmai_agent/persistence/csv_catalog_store.py`, `agent/src/dmai_agent/persistence/telemetry_store.py`, and `agent/src/dmai_agent/rag/document_registry.py`
+- [X] T036 [US5] Wire `settings.mongodb_agent_db` into all `api-agent` store initializations (`MongoPersistenceService`, `AdminStore`, `DocumentRegistry`, `CsvCatalogStore`, `TelemetryStore`) in `agent/src/dmai_agent/api/app.py` and `agent/src/dmai_agent/rag/ingest.py` (depends on T034, T035)
 
 ### Implementation — Discord Domain (`dmai_discord`)
 
-- [ ] T037 [US5] Update `DiscordBotSettings` in `discord/src/dmai_discord/config.py` to define `MONGODB_DISCORD_DB` (default `"dmai_discord"`, non-empty) and optional `MONGODB_AGENT_DB` with anti-collision `@model_validator` rejecting identical DB names per `contracts/rag-corpus-contracts.md`
-- [ ] T038 [P] [US5] Update `BotConfigStore` error messages to reference `MONGODB_DISCORD_DB` and keep `uq_guild_id` unique index on `discord_bot_config` enforcing `BotConfigRecord.guild_id` (`data-model.md`) in `discord/src/dmai_discord/config_store.py`
-- [ ] T039 [P] [US5] Update `ThreadSessionStore` in `discord/src/dmai_discord/thread_store.py` to reference `MONGODB_DISCORD_DB` and add composite index `idx_guild_owner_threads` on `(guild_id, owner_user_id)` enforcing `ThreadSessionRecord.guild_id` and `ThreadSessionRecord.owner_user_id` (`data-model.md`)
-- [ ] T040 [US5] Update `SessionMessageRecord` and `SessionHistoryStore` in `discord/src/dmai_discord/history_store.py` to add `SessionMessageRecord.scope` and `SessionMessageRecord.guild_id` (`data-model.md`) with validation (`"guild"` requires `guild_id > 0` and `discord:thread:<id>`; `"dm"` requires `guild_id=None` and `discord:dm:<id>`), create index `idx_discord_history_scope_guild_session_created`, and require `scope`/`guild_id` filtering in `get_recent_messages` and `append_exchange`
-- [ ] T041 [US5] Wire `cfg.mongodb_discord_db` into `ThreadSessionStore`, `BotConfigStore`, and `SessionHistoryStore` in `discord/src/dmai_discord/main.py` (depends on T037, T038, T039, T040)
-- [ ] T042 [US5] Update all `history_store.get_recent_messages` and `history_store.append_exchange` call sites in `discord/src/dmai_discord/bot.py` to pass explicit `scope="guild"` with `guild_id=<guild.id>` for server threads and `scope="dm"` with `guild_id=None` for DMs, and replace `settings.mongodb_db` with `settings.mongodb_discord_db` (depends on T040, T041)
+- [X] T037 [US5] Update `DiscordBotSettings` in `discord/src/dmai_discord/config.py` to define `MONGODB_DISCORD_DB` (default `"dmai_discord"`, non-empty) and optional `MONGODB_AGENT_DB` with anti-collision `@model_validator` rejecting identical DB names per `contracts/rag-corpus-contracts.md`
+- [X] T038 [P] [US5] Update `BotConfigStore` error messages to reference `MONGODB_DISCORD_DB` and keep `uq_guild_id` unique index on `discord_bot_config` enforcing `BotConfigRecord.guild_id` (`data-model.md`) in `discord/src/dmai_discord/config_store.py`
+- [X] T039 [P] [US5] Update `ThreadSessionStore` in `discord/src/dmai_discord/thread_store.py` to reference `MONGODB_DISCORD_DB` and add composite index `idx_guild_owner_threads` on `(guild_id, owner_user_id)` enforcing `ThreadSessionRecord.guild_id` and `ThreadSessionRecord.owner_user_id` (`data-model.md`)
+- [X] T040 [US5] Update `SessionMessageRecord` and `SessionHistoryStore` in `discord/src/dmai_discord/history_store.py` to add `SessionMessageRecord.scope` and `SessionMessageRecord.guild_id` (`data-model.md`) with validation (`"guild"` requires `guild_id > 0` and `discord:thread:<id>`; `"dm"` requires `guild_id=None` and `discord:dm:<id>`), create index `idx_discord_history_scope_guild_session_created`, and require `scope`/`guild_id` filtering in `get_recent_messages` and `append_exchange`
+- [X] T041 [US5] Wire `cfg.mongodb_discord_db` into `ThreadSessionStore`, `BotConfigStore`, and `SessionHistoryStore` in `discord/src/dmai_discord/main.py` (depends on T037, T038, T039, T040)
+- [X] T042 [US5] Update all `history_store.get_recent_messages` and `history_store.append_exchange` call sites in `discord/src/dmai_discord/bot.py` to pass explicit `scope="guild"` with `guild_id=<guild.id>` for server threads and `scope="dm"` with `guild_id=None` for DMs, and replace `settings.mongodb_db` with `settings.mongodb_discord_db` (depends on T040, T041)
 
 **Checkpoint**: User Story 5 is complete and independently testable; `api-agent` targets only `dmai_agent` and `discord-bot` targets only `dmai_discord` with strict guild/DM isolation and zero migration of legacy DB.
 
@@ -192,8 +192,8 @@ description: "Task list for Preparación del Corpus, Catálogos CSV, Infraestruc
 
 **Purpose**: Final cross-service verification against `quickstart.md` and constitution quality gates.
 
-- [ ] T043 [P] Run pre-ingestion manual validation script `uv run --project agent python scripts/validate_manuals.py` and confirm exit code `0`
-- [ ] T044 [P] Run full test suites `uv run --project agent pytest -v` and `uv run --project discord pytest -v` and fix any regressions caused by `MONGODB_AGENT_DB` / `MONGODB_DISCORD_DB` or `scope` / `guild_id` changes
+- [X] T043 [P] Run pre-ingestion manual validation script `uv run --project agent python scripts/validate_manuals.py` and confirm exit code `0`
+- [X] T044 [P] Run full test suites `uv run --project agent pytest -v` and `uv run --project discord pytest -v` and fix any regressions caused by `MONGODB_AGENT_DB` / `MONGODB_DISCORD_DB` or `scope` / `guild_id` changes
 - [ ] T045 Verify clean initialization against `dmai_agent` and `dmai_discord` per `specs/001-corpus-rag-qdrant/quickstart.md` (0 `discord_*` collections in `dmai_agent`, 0 agent collections in `dmai_discord`, expected indexes present, negative anti-collision startup test fails with `ValueError`, legacy `dmai_characters` / `dmai-characters` untouched)
 
 ---
@@ -246,3 +246,13 @@ T039: discord/src/dmai_discord/thread_store.py
 
 - Core RAG/corpus pipeline (US1–US4) is already implemented and tested.
 - For the newly added **MongoDB Domain Separation (US5)**, the MVP is `T028`–`T042` verified by `T044`–`T045` (clean isolated initialization of `dmai_agent` and `dmai_discord` without touching the legacy database).
+
+---
+
+## Phase 11: Convergence
+
+**Purpose**: Close newly detected gaps outside existing pending Phases 8–10 (`T027`–`T045`).
+
+- [X] T046 Update the frontmatter `content_hash` in `docs/manual/gu_a_oficial_de_atributos_y_talentos_v1_0.md` to match the computed SHA-256 (`sha256:b6712bbeb652d04563aaa77bbbc16ee98f7ae488e5277bb05ebc5e4175acfb94`) and verify `scripts/validate_manuals.py` exits with `0` per FR-010, SC-001 (contradicts)
+- [X] T047 Amend `.specify/memory/constitution.md` to v4.1.0 replacing singular `MONGODB_DB` references with `MONGODB_AGENT_DB` (`dmai_agent`) and `MONGODB_DISCORD_DB` (`dmai_discord`) per plan: Constitution Check (contradicts)
+

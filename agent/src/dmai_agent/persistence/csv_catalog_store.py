@@ -34,15 +34,15 @@ EXCLUDED_CSV_DIRS = frozenset({"archive"})
 NON_ACTIVE_STATUSES = frozenset({"draft", "superseded", "quarantined"})
 
 CATEGORIA_ESCUELA_LABELS: dict[str, str] = {
-    "magia_arcana": "Magia Arcana",
-    "elune": "Elune",
-    "chi": "Chi",
-    "elemental": "Elemental",
-    "luz_sagrada": "Luz Sagrada",
-    "naturaleza": "Naturaleza",
-    "nigromancia": "Nigromancia",
-    "sombras": "Sombras",
-    "magia_vil": "Magia Vil",
+    "magia_arcana": "arcano",
+    "elune": "elune",
+    "chi": "chi",
+    "elemental": "elemental",
+    "luz_sagrada": "luz",
+    "naturaleza": "naturaleza",
+    "nigromancia": "nigromancia",
+    "sombras": "sombra",
+    "magia_vil": "vil",
 }
 _CATEGORIA_ESCUELA_LABELS = CATEGORIA_ESCUELA_LABELS
 

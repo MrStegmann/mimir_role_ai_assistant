@@ -31,5 +31,7 @@
 
 ## Notes
 
-- Validated against all user stories (`HU-1.1`, `HU-1.2`) and technical tasks (`T-1.1.1` through `T-1.2.3`) in `docs/scrum/sprint-1/TODO/` and aligned with `.specify/memory/constitution.md` (v2.0.0: Qdrant y MongoDB siempre por URI, sin TinyDB, cero exposición de datos sensibles).
-- Ready for `/speckit-converge` / `/speckit-implement`.
+- Validated against all user stories (`HU-1.1`, `HU-1.2`) and technical tasks (`T-1.1.1` through `T-1.2.3`) in `docs/scrum/sprint-1/TODO/` and aligned with `.specify/memory/constitution.md` (v4.0.0: Qdrant y MongoDB siempre por URI, sin TinyDB, cero exposición de datos sensibles).
+- **Updated 2026-12-25**: Incorporated MongoDB structural domain separation (User Story 5, `FR-011`–`FR-016`, `SC-006`–`SC-009`) separating Agent DB vs. Discord DB and guild-scoped isolation.
+- Note on legacy DB naming discrepancy (`dmai_characters` vs. `dmai-characters`) documented in spec for resolution during migration/planning.
+- Ready for `/speckit-clarify` or `/speckit-plan`.

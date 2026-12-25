@@ -1,78 +1,60 @@
-# Phase 0 Research: Preparación del Corpus e Infraestructura de Búsqueda Híbrida
+# Phase 0 Research: Preparación del Corpus, Catálogos CSV, Búsqueda Híbrida y Separación MongoDB por Dominio
 
-**Feature**: `001-corpus-rag-qdrant` | **Date**: 2026-11-27
+**Feature**: `001-corpus-rag-qdrant` | **Date**: 2026-12-25
 
 ## 1. Segmentación Estructural de Markdown y Texto (`markdown-it-py`)
 
-- **Decision**: Usar `markdown-it-py` (con soporte de tablas GFM activado mediante `MarkdownIt("commonmark").enable("table")`) para parsear el árbol de tokens de cada archivo `.md` en `docs/manual/` y agruparlos por jerarquía de encabezados (`#`, `##`, `###`, ...), aplicando respaldo de segmentación por párrafos para archivos `.txt` o documentos sin encabezados.
-- **Rationale**: A diferencia de un *splitter* por caracteres o tokens ciego, `markdown-it-py` identifica de forma determinista los límites exactos de encabezados (`heading_open`/`heading_close`), tablas (`table_open`/`table_close`), listas y bloques cercados (`fence`). Esto garantiza 0 cortes dentro de tablas o bloques de estadísticas (FR-002, SC-001) y permite construir la ruta de encabezados padre (p. ej., `Guía Oficial de Combate > 3. Distancias > Tabla de Alcances`) como prefijo contextual de cada unidad (FR-001).
-- **Oversized Prose Handling**: Solo cuando una sección puramente narrativa (sin nodos `table` ni `fence`/bloque de estadísticas) supera `chunk_max_chars` (configurable en `Settings`, por defecto `1800` caracteres), se divide en límites de párrafo (`\n\n`) repitiendo la ruta de encabezados padre al inicio de cada sub-unidad. Si una sección contiene una tabla o bloque de estadísticas extenso, se mantiene íntegra en una sola unidad.
+- **Decision**: Usar `markdown-it-py` (`MarkdownIt("commonmark").enable("table")`) para parsear el AST de cada `.md`, eliminar frontmatter YAML, agrupar por jerarquía de encabezados (`#`, `##`, `###`, ...), coalescer subsecciones consecutivas `###`/`####` bajo `##` (`_coalesce_h2_subsections`) cuando quepan en `CHUNK_MAX_CHARS` (`1800`), y aplicar respaldo por párrafos para `.txt` sin encabezados.
+- **Oversized Tables & Fenced Blocks (Audit 2026-12-24)**:
+  - Bloques `fence` / `code_block` se mantienen **atómicos** (nunca se parten entre chunks).
+  - Cuando una tabla GFM supera `CHUNK_MAX_CHARS`, `_split_markdown_table` la divide por grupos de filas repitiendo cabecera y separador para conservar legibilidad tabular.
+  - Secciones extensas de prosa/listas se dividen en límites de línea conservando subviñetas indentadas y repitiendo el encabezado padre.
+- **Rationale**: Evita fragmentar mecánicas completas bajo un mismo `##` sin exceder el presupuesto de tokens/caracteres del retriever y del LLM.
 - **Alternatives considered**:
-  - *Expresiones regulares puras*: Frágiles ante tablas sin borde exterior, listas anidadas o bloques de código/estadísticas con líneas en blanco.
-  - *LangChain `MarkdownHeaderTextSplitter` + `RecursiveCharacterTextSplitter`*: El segundo paso puede partir tablas o bloques de estadísticas si exceden el tamaño límite, violando FR-002.
+  - *Expresiones regulares puras*: Frágiles ante tablas y bloques anidados.
+  - *Splitters por caracteres ciegos*: Rompen filas de tablas o separan código/estadísticas.
 
-## 2. Segmentación Estructural de CSV (`csv.DictReader` UTF-8)
+## 2. Catálogos CSV en MongoDB (Fuera de Qdrant)
 
-- **Decision**: Usar el módulo estándar `csv.DictReader` con `encoding="utf-8-sig"`, `newline=""`, ignorando filas completamente vacías y formateando cada fila válida como líneas `Columna: Valor` precedidas por una cabecera contextual (`Documento: <título/doc_id> | Entrada: <Nombre>`).
-- **Rationale**: Los catálogos reales en `docs/manual/` (p. ej., `arcane_spells.csv`, `rasgos_positivos.csv`, `heroics-examples.csv`) contienen comillas dobles, comas internas y texto en español con tildes. `csv.DictReader` con `newline=""` maneja de forma nativa campos entrecomillados y saltos de línea internos sin mezclar ni truncar filas (FR-004). El formato clave-valor conserva los términos exactos del manual para la rama léxica/dispersa.
+- **Decision**: Los archivos `.csv` en `docs/manual/` (UTF-8-SIG) **no** se indexan en Qdrant. Durante `ingest.py` y cargas administrativas (`admin_documents.py`), cualquier `doc_id` correspondiente a un `.csv` se purga de Qdrant (`delete_by_doc_id`) y se carga estructurado en la base de datos del Agente en MongoDB mediante `CsvCatalogStore` (`csv_catalog_metadata`, colecciones unificadas `spells` y `rasgos`, y colecciones dinámicas `<doc_id>` con prefijo `csv_` ante colisión con nombres reservados).
+- **Rationale**: Los catálogos tabulares (hechizos, rasgos, runas) requieren consultas deterministas exactas, filtros estructurados y formato oficial sin ruido semántico ni riesgo de vectores huérfanos en Qdrant.
 - **Alternatives considered**:
-  - *`pandas.read_csv`*: Dependencia pesada innecesaria para archivos CSV de cientos de filas y con riesgo de coerción de tipos (p. ej. convertir `"-"` o `"1"` en NaN/int).
+  - *Indexar filas CSV como chunks en Qdrant*: Superado tras la auditoría 2026-12-24; duplicaba fuentes de verdad y degradaba precisión exacta en hechizos/rasgos.
 
-## 3. Contrato de Metadatos, `doc_id` y Vocabulario de `categoria`
+## 3. Validador Pre-Ingesta (`scripts/validate_manuals.py`)
 
-- **Decision**: Modelar el payload con **Pydantic v2** (`ChunkPayload` y `ChunkUnit`) validado antes de la vectorización.
-  - `doc_id`: Derivado del `Path.stem` normalizado a minúsculas ASCII (`[a-z0-9_]+`, p. ej. `arcane_spells` para `arcane_spells.csv`).
-  - `tipo`: `Literal["regla", "hechizo", "clase", "profesion", "equipo", "heroica", "rasgo", "habilidad"]` inferido mediante un mapa determinista de documento/sección con validación estricta.
-  - `categoria`: Vocabulario de dominio controlado (`combate`, `magia_arcana`, `luz_sagrada`, `naturaleza`, `sombras`, `nigromancia`, `elune`, `chi`, `elemental`, `razas_linajes`, `atributos_talentos`, `habilidades`, `rasgos`, `profesiones`, `equipo`, `progresion`, `estados_heridas`, `mascotas_invocaciones`, `aptitudes_heroicas`, `reglas_sistema`, `general`) asignado por mapeo de `doc_id`/encabezado con respaldo `"general"`.
-  - `nivel_rango`: Extraído cuando el texto/fila indica rango o nivel (p. ej. `Truco`, `Rápido`, `Básico`, `Potente`, `Cataclismo`, `Nivel 1`, etc.), o `"general"` cuando no aplica.
-  - `fuente`: Formato legible `"{archivo} :: {sección_o_fila}"` (p. ej., `arcane_spells.csv :: Fila 4 (Bola de fuego)` o `gu_a_oficial_de_combate_v1_0.md :: 1. Iniciativa y Orden de Turnos`).
-- **Rationale**: Cumple exactamente con FR-006 y SC-002 rechazando cualquier unidad con campos vacíos o `tipo` inválido mediante `pydantic.ValidationError` antes de llamar al modelo de embeddings o a Qdrant.
+- **Decision**: Incorporar un script determinista `scripts/validate_manuals.py` que valide `docs/manual/*.md` antes de la ingesta: codificación UTF-8 sin BOM, finales de línea LF, ausencia de caracteres de control, frontmatter YAML obligatorio (`doc_id`, `version`, `status`, `effective_from`, `lang`, `domain`, `source_type`, `content_hash`), integridad SHA-256, exactamente 1 H1, sin saltos de nivel ni HTML residual, secciones ≤ `800` tokens estimados y unicidad de `doc_id` activo y `content_hash`.
+- **Rationale**: Detectar errores estructurales antes de vectorizar con `BAAI/bge-m3` ahorra tiempo de cómputo y previene chunks malformados en Qdrant.
+
+## 4. Contrato de Metadatos y Encabezado Semántico
+
+- **Decision**: `ChunkPayload` (`extra="forbid"`) en Pydantic v2 con campos obligatorios `doc_id` (`^[a-z0-9_]+$`), `tipo` (8 valores), `categoria` (22 valores controlados, fallback `"general"`), `nivel_rango` (fallback `"general"`), `fuente` (`"{filename} :: {section_or_row}"`), más campos opcionales `version` (default `"v1.0"`) y `status` (`"oficial" | "borrador" | "deprecado"`, default `"oficial"`). `enrich_chunk_text` antepone de forma idempotente `[Fuente: {fuente} | Tipo: {tipo} | Categoría: {categoria} | Nivel/Rango: {nivel_rango}]`.
+
+## 5. Embeddings Locales (`BAAI/bge-m3`) y Qdrant Híbrido (RRF)
+
+- **Decision**: `BgeM3EmbeddingProvider` local sobre PyTorch + `transformers` (`max_length=1024`, `batch_size=16`) generando vectores `"dense"` (1024-d, CLS pooling normalizado L2, `Distance.COSINE`) y `"sparse"` (pesos léxicos con `Modifier.NONE`). `QdrantCorpusStore` conectado siempre por URI (`QDRANT_URI`, `QDRANT_API` opcional, `check_compatibility=False`) con índices `KEYWORD` en `doc_id`, `tipo` y `categoria`. `HybridRetriever` usa dos `Prefetch` (`prefetch_limit = max(top_k * 3, 15)`), `Fusion.RRF` y filtrado post-fusión por `score_threshold`.
+
+## 6. Separación Estructural de MongoDB por Dominio (`dmai_agent` vs. `dmai_discord`)
+
+- **Decision**: Dividir la persistencia de MongoDB dentro del mismo cluster `dmai-db` (`MONGO_URI`) en **dos bases de datos lógicas independientes**:
+  - `dmai_agent` (variable `MONGODB_AGENT_DB`, default `"dmai_agent"`): exclusiva para `api-agent` y Backoffice.
+  - `dmai_discord` (variable `MONGODB_DISCORD_DB`, default `"dmai_discord"`): exclusiva para `discord-bot`.
+- **Anti-Colisión de Configuración**:
+  - `AgentSettings` (`agent/src/dmai_agent/config.py`) lee `MONGODB_AGENT_DB` (default `"dmai_agent"`). Si también está presente `MONGODB_DISCORD_DB` en el entorno y ambos valores coinciden (case-insensitive tras `.strip()`), falla en validación al arrancar (`ValueError`).
+  - `DiscordBotSettings` (`discord/src/dmai_discord/config.py`) lee `MONGODB_DISCORD_DB` (default `"dmai_discord"`). Si también está presente `MONGODB_AGENT_DB` en el entorno y ambos valores coinciden, falla en validación al arrancar (`ValueError`).
+  - Se rechaza el uso de nombres vacíos o la coincidencia accidental con el mismo nombre de DB entre ambos dominios.
+- **Estrategia de Transición (Sin Migración)**:
+  - No se ejecuta ningún script de migración ni copia desde la base de datos heredada (`dmai_characters` / `dmai-characters`).
+  - `dmai_agent` y `dmai_discord` se inicializan limpias e idempotentes mediante `ensure_indexes()` al arrancar cada servicio y mediante `ingest.py` para el corpus CSV/documentos.
+  - La base de datos heredada permanece intacta y fuera del alcance de los servicios activos.
+- **Aislamiento Multi-Servidor y DM en `dmai_discord`**:
+  - `discord_bot_config`: colección única con `guild_id` obligatorio (`> 0`) e índice único `uq_guild_id` (`(guild_id, ASC)`).
+  - `discord_threads`: colección única con `guild_id` obligatorio (`> 0`), índice único `uq_thread_id` e índice compuesto `idx_guild_owner_threads` (`(guild_id, owner_user_id)`).
+  - `discord_session_history`: colección única con campo discriminador `scope: Literal["guild", "dm"]`, campo `guild_id: int | None` (obligatorio `> 0` cuando `scope == "guild"`, estrictamente `None` cuando `scope == "dm"`), e índice compuesto `idx_discord_history_scope_guild_session_created` (`(scope, guild_id, session_key, created_at)`).
+- **Rationale**:
+  - Reutilizar el mismo cluster `dmai-db` con dos bases de datos lógicas evita sobrecoste de infraestructura mientras garantiza aislamiento completo de colecciones, índices, permisos futuros y ciclo de vida.
+  - Usar colecciones únicas con `guild_id` y `scope` (en lugar de colecciones dinámicas por servidor `guild_<id>`) evita el crecimiento no acotado de namespaces/índices en MongoDB y simplifica el mantenimiento y las consultas indexadas.
 - **Alternatives considered**:
-  - *Clasificación por LLM en tiempo de ingesta*: Lenta, no determinista y propensa a inconsistencias de vocabulario.
-
-## 4. Embeddings Locales Densos y Dispersos (`BAAI/bge-m3`)
-
-- **Decision**: Implementar un proveedor de embeddings local sobre **PyTorch + Hugging Face `transformers`** (`BAAI/bge-m3` sobre `AutoModel` + `AutoTokenizer` en PyTorch) que calcule en una sola pasada tanto el vector denso (1024 dimensiones, normalizado L2) como el vector disperso léxico (pesos por token ID sobre el vocabulario del modelo). Encapsular el proveedor detrás de una interfaz/protocolo `EmbeddingProvider` para permitir inyección de un *double* determinista ligero en pruebas unitarias sin descargar pesos de 2+ GB.
-- **Rationale**: La Constitución v2.0.0 (Principio IV y Stack Tecnológico) exige inferencia local sobre PyTorch y Hugging Face `transformers` con `BAAI/bge-m3` para vectores densos y dispersos, manteniendo compatibilidad con dispositivo CPU o CUDA configurable vía `pydantic-settings`.
-- **Alternatives considered**:
-  - *BM25/SPLADE externo en servicio separado*: Añade infraestructura adicional y se aparta de `BAAI/bge-m3` definido en la Constitución.
-  - *Solo vectores densos*: Pierde precisión en búsquedas por nombres propios exactos de hechizos o rasgos (FR-008).
-
-## 5. Conexión Qdrant siempre por URI, Búsqueda Híbrida RRF y Umbral de Relevancia
-
-- **Decision**: Instanciar `QdrantClient` siempre mediante `build_qdrant_client(qdrant_uri, qdrant_api)` conectando a través de la URI configurada en `QDRANT_URI` (con clave `QDRANT_API` opcional y `check_compatibility=False` para evitar advertencias de comprobación de versión en endpoints remotos/cloud; `:memory:` queda restringido exclusivamente a pruebas automatizadas aisladas):
-  - Colección configurada con vector denso nombrado `"dense"` (`size=1024`, `Distance.COSINE`) y vector disperso nombrado `"sparse"` (`SparseVectorParams(modifier=Modifier.NONE)` ya que `BAAI/bge-m3` produce pesos léxicos directos).
-  - Inicialización idempotente (`collection_exists` -> crear solo si no existe) y creación idempotente de índices de payload (`create_payload_index`) sobre `doc_id`, `tipo` y `categoria` con `PayloadSchemaType.KEYWORD` (FR-007, SC-003).
-  - Búsqueda híbrida mediante `client.query_points` con dos `Prefetch` (`using="dense"` y `using="sparse"`, ambos compartiendo el `query_filter` opcional por `doc_id`/`tipo`/`categoria`) y `query=FusionQuery(fusion=Fusion.RRF)` (FR-008, FR-009).
-  - Filtrado posterior estricto de `score_threshold` (`RAG_SCORE_THRESHOLD` en `Settings`): los resultados cuyo `score < score_threshold` se descartan; si ninguno califica, se devuelve `[]` y se registran las puntuaciones evaluadas con `loguru` (FR-008, Principio V).
-- **Rationale**: Consumir Qdrant siempre por URI desacopla el despliegue de contenedores locales obligatorios y permite operar de forma idéntica contra Qdrant Cloud o instancias gestionadas por URI, mientras que `query_points` con `Prefetch` + `FusionQuery(Fusion.RRF)` resuelve la fusión híbrida nativamente en el servidor.
-- **Alternatives considered**:
-  - *Contenedor local Qdrant acoplado como única vía*: Descartado por decisión arquitectónica (Constitución v2.0.0: Qdrant siempre por URI).
-  - *Dos llamadas `search` separadas + RRF en Python*: Mayor latencia de red y duplicación de lógica ya resuelta nativamente por Qdrant.
-
-## 6. Sincronización Atómica por `doc_id` entre Qdrant y MongoDB (Eliminación de TinyDB)
-
-- **Decision**: Implementar `CorpusSyncService` coordinando `QdrantCorpusStore`, `DocumentRegistry` (sobre **MongoDB** vía `MONGO_URI` y `MONGODB_DB` con `motor`) y `EmbeddingProvider`:
-  - `DocumentRegistry` persiste los metadatos de estado en la colección `documents` de MongoDB con índice único ascendente `uq_doc_id` sobre `doc_id`, eliminando por completo TinyDB y cualquier archivo JSON local.
-  - `reindex_document(doc_id, filename, file_type, chunks)`:
-    1. Valida todas las unidades con Pydantic antes de tocar Qdrant.
-    2. Asegura colección/índices en Qdrant y en la colección `documents` de MongoDB, y genera embeddings (densos + dispersos).
-    3. Elimina todos los puntos existentes en Qdrant con `Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))])` (idempotente aunque no existan puntos previos).
-    4. Inserta los nuevos puntos en lotes (`batch_size` configurable, por defecto `64`) usando IDs deterministas `uuid5(NAMESPACE_URL, f"{doc_id}:{chunk_index}")`.
-    5. Hace `upsert` atómico en la colección `documents` de MongoDB (`status="indexed"`, `chunk_count`, `updated_at`, `error_message=None`).
-    6. Ante cualquier excepción durante el proceso, captura el error, registra en `loguru`, hace `upsert` en MongoDB `documents` con `status="error"` y `error_message`, y propaga el error controlado (FR-010, SC-005).
-  - `delete_document(doc_id)`:
-    1. Elimina todos los puntos en Qdrant filtrando por `doc_id`.
-    2. Elimina el documento correspondiente en la colección `documents` de MongoDB (`delete_one({"doc_id": doc_id})`).
-  - El CLI `dmai_agent.rag.ingest` resuelve automáticamente `Settings.manual_dir` (en el directorio actual o `../docs/manual` cuando se invoca desde `agent/`) si no se especifican flags explícitos.
-- **Rationale**: Unificar el registro de documentos en MongoDB conectado por URI elimina TinyDB (`data/db.json`) y los bloqueos en memoria por proceso (`asyncio.Lock`), garantizando operaciones atómicas multi-servicio mediante `update_one(..., upsert=True)` e índices únicos en MongoDB.
-- **Alternatives considered**:
-  - *TinyDB en archivo JSON local*: Descartado y eliminado por la Constitución v2.0.0; no escala entre contenedores y fragmentaba la persistencia de aplicación.
-  - *Upsert en Qdrant sin borrado previo*: Dejaría puntos huérfanos si un documento actualizado reduce su número de chunks.
-
-### 5. Cohesión de Subsecciones Markdown en `chunkers.py` (2026-12-17)
-
-- **Decision**: Agrupar subsecciones consecutivas pequeñas (`###`, `####`) que comparten la misma sección padre (`##`) en un único `ChunkUnit` siempre que su longitud combinada no supere `CHUNK_MAX_CHARS` (por defecto `1800` caracteres).
-- **Rationale**: Mecánicas completas como `## 3. Mecánica de Clase: Abrazar las Sombras` contienen subencabezados breves para procedimiento, tabla y clarificaciones (~1.600 caracteres en total). Mantenerlos en un único chunk evita que `RAG_TOP_K` recupere solo una subsección parcial (p. ej. únicamente las clarificaciones) y entrega al LLM la regla íntegra en un solo resultado.
-- **Alternatives considered**:
-  - *Aumentar `RAG_TOP_K` únicamente*: Mitiga parcialmente pero desperdicia presupuesto de tokens y sigue exponiendo a que otros chunks compitan en RRF dejando fuera la tabla o el procedimiento.
+  - *Una colección/DB por cada servidor de Discord*: Descartado por límite práctico de colecciones/índices y complejidad operativa en clusters MongoDB.
+  - *Migración automática desde `dmai_characters`*: Descartado explícitamente por decisión de proyecto (datos antiguos mezclados con nuevos; se inicia limpio en `dmai_agent` y `dmai_discord`).
+  - *Mantener una sola DB compartida con prefijos de colección*: Descartado porque no resuelve el aislamiento estructural ni previene cruces accidentales entre servicios.

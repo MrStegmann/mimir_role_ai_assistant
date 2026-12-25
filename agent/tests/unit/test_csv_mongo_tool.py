@@ -442,7 +442,7 @@ async def test_unified_spells_collection_multiple_schools_and_scoped_delete(
     # Both schools live in the same 'spells' collection
     _, shadow_rows = await store.query_collection("spells", search_text="Toque corruptor")
     assert len(shadow_rows) == 1
-    assert shadow_rows[0]["Escuela"] == "Sombras"
+    assert shadow_rows[0]["Escuela"] == "sombra"
 
     # Deleting arcane_spells only removes arcane rows, keeping shadow_spells intact
     deleted = await store.delete_csv_collection("arcane_spells")
@@ -561,23 +561,23 @@ async def test_magia_vil_import_distinct_values_and_catalog_summary(
     )
 
     schools = await store.list_distinct_values("spells", "Escuela")
-    assert schools == ["Chi", "Magia Vil"]
+    assert schools == ["chi", "vil"]
 
     types = await store.list_distinct_values("spells", "Tipo")
     assert types == ["Chi", "Vil"]
 
-    # Boundary match: "Chi" only returns Chi, never Magia Vil
-    _, chi_rows = await store.query_collection("spells", filters={"Escuela": "Chi"})
+    # Boundary match: "chi" only returns chi, never vil
+    _, chi_rows = await store.query_collection("spells", filters={"Escuela": "chi"})
     assert [r["Nombre"] for r in chi_rows] == ["Onda de Chi"]
 
-    # Boundary match: "Magia Vil" only returns Vil rows
-    _, vil_rows = await store.query_collection("spells", filters={"Escuela": "Magia Vil"})
+    # Boundary match: "vil" only returns vil rows
+    _, vil_rows = await store.query_collection("spells", filters={"Escuela": "vil"})
     assert len(vil_rows) == 3
-    assert all(r["Escuela"] == "Magia Vil" for r in vil_rows)
+    assert all(r["Escuela"] == "vil" for r in vil_rows)
 
     tool = MongoCsvTool(store=store)
     summary = await tool.build_catalog_summary_text()
-    assert "Escuelas registradas: Chi, Magia Vil" in summary
+    assert "Escuelas registradas: chi, vil" in summary
     assert "Tipos registrados: Chi, Vil" in summary
 
 
@@ -619,7 +619,7 @@ async def test_resolve_query_magia_vil_top_list_and_unregistered_magic_type(
     )
     assert status is None
     assert len(items) == 5
-    assert all("Escuela: Magia Vil" in item.text for item in items)
+    assert all("Escuela: vil" in item.text for item in items)
     assert "Apocalipsis Vil" in items[0].text
     assert "Lluvia de Fuego Vil" in items[1].text
 
@@ -1176,4 +1176,80 @@ async def test_catalog_summary_and_planner_prompt_only_expose_declared_filter_co
     )
     assert allowed == {}
     assert rejected == ["tipo"]
+
+
+@pytest.mark.asyncio
+async def test_specific_spell_lookup_does_not_trigger_unregistered_magic_type(
+    fake_mongo_client: FakeAsyncMongoClient,
+) -> None:
+    from dmai_agent.tools.csv_mongo_tool import resolve_requested_magic_school
+
+    store = CsvCatalogStore(client=fake_mongo_client, db_name="dmai_test")
+    await store.import_csv_text(
+        filename="arcane_spells.csv",
+        raw_text=(
+            "id,nombre,escuela,tipo,utilidad,tipo_hechizo,efecto,ranuras_hechizo,recurso_tipo,coste_recurso\n"
+            "spell:arcano:bola,Bola de fuego,arcano,Evocación,Ofensiva,Básico,1d8,1,Maná,5\n"
+        ),
+    )
+
+    # Singular spell lookup must NOT be misclassified as an unregistered magic school
+    req_status, req_filter = resolve_requested_magic_school(
+        "Busca el hechizo de bola de fuego",
+        ["arcano", "chi"],
+    )
+    assert req_status is None
+    assert req_filter is None
+
+    class EmptyToolLLM:
+        supports_tools = False
+
+        async def generate(self, system_prompt: str, user_prompt: str, **kwargs: Any) -> str:
+            return '{"tool_calls": []}'
+
+    tool = MongoCsvTool(store=store)
+    items, status = await tool.resolve_query_with_status(
+        EmptyToolLLM(),
+        "Busca el hechizo de bola de fuego",
+    )
+    assert status is None
+    assert len(items) == 1
+    assert "Bola de fuego" in items[0].text
+
+
+def test_escuela_prefix_resolves_registered_school_and_rejects_unregistered() -> None:
+    from dmai_agent.tools.csv_mongo_tool import resolve_requested_magic_school
+
+    # Canonical 1-word lowercase school label
+    status, filt = resolve_requested_magic_school(
+        "Listame 5 hechizos de la escuela arcana que sean de 1 ranura de hechizo",
+        ["arcano", "sombra", "vil"],
+    )
+    assert status == "registered"
+    assert filt == {"Escuela": "arcano"}
+
+    # Legacy multi-word capitalized label still resolves cleanly
+    status_legacy, filt_legacy = resolve_requested_magic_school(
+        "Listame 5 hechizos de la escuela arcana que sean de 1 ranura de hechizo",
+        ["Magia Arcana", "Magia Vil"],
+    )
+    assert status_legacy == "registered"
+    assert filt_legacy == {"Escuela": "Magia Arcana"}
+
+    # Explicit "escuela de <school>" syntax also resolves
+    status_de, filt_de = resolve_requested_magic_school(
+        "Busca el hechizo de la escuela de sombra",
+        ["arcano", "sombra"],
+    )
+    assert status_de == "registered"
+    assert filt_de == {"Escuela": "sombra"}
+
+    # Explicit unregistered school still fails closed (plural and singular with "escuela")
+    for unknown_q in (
+        "Listame 5 hechizos de la escuela cronomancia",
+        "Busca el hechizo de la escuela cronomancia",
+    ):
+        u_status, u_filt = resolve_requested_magic_school(unknown_q, ["arcano", "sombra", "vil"])
+        assert u_status == "unregistered", f"Expected unregistered for {unknown_q}"
+        assert u_filt is None
 

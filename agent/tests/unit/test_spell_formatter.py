@@ -122,7 +122,7 @@ def test_spell_list_hint_limit_and_escuela_column() -> None:
     )
     table = format_spell_list([doc])
     assert "| Hechizo | Escuela | Tipo | Categoría | Coste | Utilidad |" in table
-    assert "| Descarga Vil | Magia Vil | Vil | Potente | 7 (Maná) | Ofensiva |" in table
+    assert "| Descarga Vil | vil | Vil | Potente | 7 (Maná) | Ofensiva |" in table
 
 
 def test_try_format_spell_response_returns_none_for_analytical_and_rules_queries_even_when_all_csv() -> None:
@@ -273,5 +273,5 @@ def test_format_single_and_list_spell_support_redesigned_snake_case_schema() -> 
     assert "No especificado en el manual" not in rendered
 
     table = format_spell_list([doc])
-    assert "| Afiladura mágica | Magia Arcana | Transmutación | Truco | 0 (Maná) | Ofensiva |" in table
+    assert "| Afiladura mágica | arcano | Transmutación | Truco | 0 (Maná) | Ofensiva |" in table
     assert "No especificado en el manual" not in table

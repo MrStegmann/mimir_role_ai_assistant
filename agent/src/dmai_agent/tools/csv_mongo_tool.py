@@ -140,22 +140,22 @@ _SEARCH_STOPWORDS = frozenset(
     }
 )
 
-# Canonical alias -> normalized Escuela label (only accepted if that Escuela exists in live MongoDB).
+# Canonical alias -> 1-word lowercase Escuela label (only accepted if that Escuela exists in live MongoDB).
 _MAGIC_SCHOOL_ALIASES: dict[str, str] = {
-    "arcano": "magia arcana",
-    "arcanos": "magia arcana",
-    "arcana": "magia arcana",
-    "arcanas": "magia arcana",
-    "magia arcana": "magia arcana",
-    "vil": "magia vil",
-    "viles": "magia vil",
-    "magia vil": "magia vil",
-    "fuego vil": "magia vil",
-    "fel": "magia vil",
-    "sombra": "sombras",
-    "sombras": "sombras",
-    "magia de sombras": "sombras",
-    "magia de sombra": "sombras",
+    "arcano": "arcano",
+    "arcanos": "arcano",
+    "arcana": "arcano",
+    "arcanas": "arcano",
+    "magia arcana": "arcano",
+    "vil": "vil",
+    "viles": "vil",
+    "magia vil": "vil",
+    "fuego vil": "vil",
+    "fel": "vil",
+    "sombra": "sombra",
+    "sombras": "sombra",
+    "magia de sombras": "sombra",
+    "magia de sombra": "sombra",
     "elune": "elune",
     "fe elune": "elune",
     "fe (elune)": "elune",
@@ -163,10 +163,10 @@ _MAGIC_SCHOOL_ALIASES: dict[str, str] = {
     "elemental": "elemental",
     "elementales": "elemental",
     "magia elemental": "elemental",
-    "luz": "luz sagrada",
-    "luz sagrada": "luz sagrada",
-    "fe luz": "luz sagrada",
-    "fe (luz)": "luz sagrada",
+    "luz": "luz",
+    "luz sagrada": "luz",
+    "fe luz": "luz",
+    "fe (luz)": "luz",
     "naturaleza": "naturaleza",
     "magia de naturaleza": "naturaleza",
     "nigromancia": "nigromancia",
@@ -201,7 +201,10 @@ _MAGIC_TYPE_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _SPELLS_DE_PHRASE_RE = re.compile(
-    r"\b(?:hechizos?|conjuros?|sortilegios?|spells?)\s+de\s+(?:la\s+|los\s+|las\s+|el\s+|lo\s+)?([a-z0-9]+(?:\s+[a-z0-9]+)?)",
+    r"\b(?P<noun>hechizos?|conjuros?|sortilegios?|spells?)\s+de\s+"
+    r"(?:la\s+|los\s+|las\s+|el\s+|lo\s+)?"
+    r"(?P<escuela>escuela\s+(?:de\s+(?:la\s+|los\s+|las\s+|el\s+|lo\s+)?)?)?"
+    r"(?P<phrase>[a-z0-9]+(?:\s+[a-z0-9]+)?)",
     re.IGNORECASE,
 )
 _SPELLS_ADJ_RE = re.compile(
@@ -219,9 +222,11 @@ _TRAILING_CLAUSE_STOPWORDS = frozenset(
 )
 
 
-_MAGIC_SCHOOL_SLUG_ALIASES: dict[str, str] = {
-    "magia arcana": "arcano",
-    "magia vil": "vil",
+_MAGIC_SCHOOL_SLUG_ALIASES: dict[str, tuple[str, ...]] = {
+    "arcano": ("magia arcana",),
+    "vil": ("magia vil",),
+    "sombra": ("sombras",),
+    "luz": ("luz sagrada",),
 }
 
 
@@ -257,9 +262,9 @@ def _match_school_against_registered(
     if canonical:
         if canonical in school_lookup:
             return ("Escuela", school_lookup[canonical])
-        slug_alias = _MAGIC_SCHOOL_SLUG_ALIASES.get(canonical)
-        if slug_alias and slug_alias in school_lookup:
-            return ("Escuela", school_lookup[slug_alias])
+        for legacy_alias in _MAGIC_SCHOOL_SLUG_ALIASES.get(canonical, ()):
+            if legacy_alias in school_lookup:
+                return ("Escuela", school_lookup[legacy_alias])
 
     if registered_types:
         type_lookup = {_norm_school_token(t): t for t in registered_types if t and t.strip()}
@@ -301,9 +306,12 @@ def resolve_requested_magic_school(
                 return "registered", {field: label}
         return "unregistered", None
 
-    # 2. Explicit "hechizos de <X>" phrases (must skip functional descriptors like "ataque", "escudo").
+    # 2. Explicit "hechizo(s) de <X>" phrases (skip functional descriptors and singular spell-name lookups).
     for match in _SPELLS_DE_PHRASE_RE.finditer(norm_q):
-        raw_phrase = _trim_phrase_trailing_noise(match.group(1))
+        noun = match.group("noun").lower()
+        is_plural = noun.endswith("s")
+        has_escuela = bool(match.group("escuela"))
+        raw_phrase = _trim_phrase_trailing_noise(match.group("phrase"))
         if not raw_phrase:
             continue
         first_word = raw_phrase.split()[0]
@@ -319,8 +327,9 @@ def resolve_requested_magic_school(
             if matched:
                 field, label = matched
                 return "registered", {field: label}
-        # Only treat as unregistered when it looks like a school name (not a verb/clause)
-        if re.match(r"^[a-z]+$", first_word) and len(first_word) >= 3:
+        # Only fail closed for explicit "escuela <X>" or plural "hechizos de <X>";
+        # singular "hechizo de <nombre>" may be a specific spell lookup (e.g. "bola de fuego").
+        if (has_escuela or is_plural) and re.match(r"^[a-z]+$", first_word) and len(first_word) >= 3:
             return "unregistered", None
 
     # 3. Known school adjectives immediately after "hechizos <adj>" (e.g., "hechizos viles", "hechizos arcanos").

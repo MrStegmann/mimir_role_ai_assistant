@@ -1,27 +1,28 @@
 ---
 
-description: "Task list for Preparación del Corpus e Infraestructura de Búsqueda Híbrida"
+description: "Task list for Preparación del Corpus, Catálogos CSV, Infraestructura de Búsqueda Híbrida y Separación MongoDB por Dominio"
 ---
 
-# Tasks: Preparación del Corpus e Infraestructura de Búsqueda Híbrida
+# Tasks: Preparación del Corpus, Catálogos CSV, Infraestructura de Búsqueda Híbrida y Separación MongoDB por Dominio
 
 **Input**: Design documents from `/specs/001-corpus-rag-qdrant/`
 **Prerequisites**: `plan.md` (required), `spec.md` (required), `research.md`, `data-model.md`, `contracts/rag-corpus-contracts.md`, `quickstart.md`
 
-**Tests**: Included per `plan.md` and `quickstart.md` (`pytest` + `pytest-asyncio` unit and integration suites).
+**Tests**: Included per `plan.md` and `quickstart.md` (`pytest` + `pytest-asyncio` unit and integration suites in `agent/` and `discord/`).
 
 **Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
 
 ## Format: `[ID] [P?] [Story] Description`
 
 - **[P]**: Can run in parallel (different files, no dependencies on incomplete tasks)
-- **[Story]**: Which user story this task belongs to (`US1`, `US2`, `US3`, `US4`)
+- **[Story]**: Which user story this task belongs to (`US1`, `US2`, `US3`, `US4`, `US5`)
 - Include exact file paths in descriptions
 
 ## Path Conventions
 
-- Repository root: `docker-compose.yml`, `.env.example`, `docs/manual/`
-- Python package (`uv`): `agent/pyproject.toml`, `agent/src/dmai_agent/`, `agent/tests/`
+- Repository root: `docker-compose.yml`, `.env.example`, `docs/manual/`, `scripts/`
+- Agent package (`uv`): `agent/pyproject.toml`, `agent/src/dmai_agent/`, `agent/tests/`
+- Discord package (`uv`): `discord/pyproject.toml`, `discord/src/dmai_discord/`, `discord/tests/`
 
 ---
 
@@ -148,14 +149,100 @@ description: "Task list for Preparación del Corpus e Infraestructura de Búsque
 
 ---
 
+## Phase 9: User Story 5 - Separación Estructural de MongoDB por Dominio (`dmai_agent` vs. `dmai_discord`) (Priority: P1)
+
+**Goal**: Separate MongoDB persistence within cluster `dmai-db` into two isolated logical databases (`dmai_agent` via `MONGODB_AGENT_DB` for `api-agent`, and `dmai_discord` via `MONGODB_DISCORD_DB` for `discord-bot`), with anti-collision config validation, guild/DM discrimination in `dmai_discord`, and zero migration from the legacy `dmai_characters` / `dmai-characters` database.
+
+**Independent Test**: Run `agent/tests/unit/test_mongodb_domain_config.py`, `discord/tests/unit/test_discord_domain_config.py`, `discord/tests/unit/test_history_store.py`, and `discord/tests/unit/test_thread_store.py`; confirm `0` cross-domain collection references and that setting `MONGODB_AGENT_DB == MONGODB_DISCORD_DB` raises `ValueError` on startup.
+
+### Environment & Configuration Setup for User Story 5
+
+- [ ] T028 [P] [US5] Replace `MONGODB_DB=dmai_characters` with `MONGODB_AGENT_DB=dmai_agent` and `MONGODB_DISCORD_DB=dmai_discord` (sanitized, without legacy DB reference) in `.env.example`
+- [ ] T029 [P] [US5] Update `docker-compose.yml` to inject `MONGODB_AGENT_DB=${MONGODB_AGENT_DB:-dmai_agent}` into `api-agent` and `MONGODB_DISCORD_DB=${MONGODB_DISCORD_DB:-dmai_discord}` into `discord-bot` (removing `MONGODB_DB`) in `docker-compose.yml`
+
+### Tests for User Story 5
+
+> **NOTE: Write these tests FIRST, ensure they FAIL before implementation**
+
+- [ ] T030 [P] [US5] Create unit tests for `Settings.mongodb_agent_db` default (`"dmai_agent"`), whitespace stripping, empty-value rejection, and anti-collision `ValueError` when `MONGODB_AGENT_DB` matches `MONGODB_DISCORD_DB` in `agent/tests/unit/test_mongodb_domain_config.py`
+- [ ] T031 [P] [US5] Create unit tests for `DiscordBotSettings.MONGODB_DISCORD_DB` default (`"dmai_discord"`), whitespace stripping, empty-value rejection, and anti-collision `ValueError` when `MONGODB_DISCORD_DB` matches `MONGODB_AGENT_DB` in `discord/tests/unit/test_discord_domain_config.py`
+- [ ] T032 [P] [US5] Update unit tests for `SessionMessageRecord` and `SessionHistoryStore` verifying `scope` (`"guild"` / `"dm"`), `guild_id` coherence rules, isolated queries by `(scope, guild_id, session_key)`, and index `idx_discord_history_scope_guild_session_created` in `discord/tests/unit/test_history_store.py`
+- [ ] T033 [P] [US5] Update unit tests for `ThreadSessionStore` verifying composite index `idx_guild_owner_threads` (`(guild_id, owner_user_id)`) and required `guild_id` in `discord/tests/unit/test_thread_store.py`
+
+### Implementation — Agent Domain (`dmai_agent`)
+
+- [ ] T034 [US5] Update `Settings` in `agent/src/dmai_agent/config.py` to define `mongodb_agent_db` (`MONGODB_AGENT_DB`, default `"dmai_agent"`, non-empty) and optional `mongodb_discord_db` (`MONGODB_DISCORD_DB`) with anti-collision `@model_validator` rejecting identical DB names per `contracts/rag-corpus-contracts.md`
+- [ ] T035 [P] [US5] Replace `"dmai_characters"` fallback default with `"dmai_agent"` (or required `db_name`) in `agent/src/dmai_agent/persistence/admin_store.py`, `agent/src/dmai_agent/persistence/csv_catalog_store.py`, `agent/src/dmai_agent/persistence/telemetry_store.py`, and `agent/src/dmai_agent/rag/document_registry.py`
+- [ ] T036 [US5] Wire `settings.mongodb_agent_db` into all `api-agent` store initializations (`MongoPersistenceService`, `AdminStore`, `DocumentRegistry`, `CsvCatalogStore`, `TelemetryStore`) in `agent/src/dmai_agent/api/app.py` and `agent/src/dmai_agent/rag/ingest.py` (depends on T034, T035)
+
+### Implementation — Discord Domain (`dmai_discord`)
+
+- [ ] T037 [US5] Update `DiscordBotSettings` in `discord/src/dmai_discord/config.py` to define `MONGODB_DISCORD_DB` (default `"dmai_discord"`, non-empty) and optional `MONGODB_AGENT_DB` with anti-collision `@model_validator` rejecting identical DB names per `contracts/rag-corpus-contracts.md`
+- [ ] T038 [P] [US5] Update `BotConfigStore` error messages to reference `MONGODB_DISCORD_DB` and keep `uq_guild_id` unique index on `discord_bot_config` enforcing `BotConfigRecord.guild_id` (`data-model.md`) in `discord/src/dmai_discord/config_store.py`
+- [ ] T039 [P] [US5] Update `ThreadSessionStore` in `discord/src/dmai_discord/thread_store.py` to reference `MONGODB_DISCORD_DB` and add composite index `idx_guild_owner_threads` on `(guild_id, owner_user_id)` enforcing `ThreadSessionRecord.guild_id` and `ThreadSessionRecord.owner_user_id` (`data-model.md`)
+- [ ] T040 [US5] Update `SessionMessageRecord` and `SessionHistoryStore` in `discord/src/dmai_discord/history_store.py` to add `SessionMessageRecord.scope` and `SessionMessageRecord.guild_id` (`data-model.md`) with validation (`"guild"` requires `guild_id > 0` and `discord:thread:<id>`; `"dm"` requires `guild_id=None` and `discord:dm:<id>`), create index `idx_discord_history_scope_guild_session_created`, and require `scope`/`guild_id` filtering in `get_recent_messages` and `append_exchange`
+- [ ] T041 [US5] Wire `cfg.mongodb_discord_db` into `ThreadSessionStore`, `BotConfigStore`, and `SessionHistoryStore` in `discord/src/dmai_discord/main.py` (depends on T037, T038, T039, T040)
+- [ ] T042 [US5] Update all `history_store.get_recent_messages` and `history_store.append_exchange` call sites in `discord/src/dmai_discord/bot.py` to pass explicit `scope="guild"` with `guild_id=<guild.id>` for server threads and `scope="dm"` with `guild_id=None` for DMs, and replace `settings.mongodb_db` with `settings.mongodb_discord_db` (depends on T040, T041)
+
+**Checkpoint**: User Story 5 is complete and independently testable; `api-agent` targets only `dmai_agent` and `discord-bot` targets only `dmai_discord` with strict guild/DM isolation and zero migration of legacy DB.
+
+---
+
+## Phase 10: Polish & Domain Separation Validation
+
+**Purpose**: Final cross-service verification against `quickstart.md` and constitution quality gates.
+
+- [ ] T043 [P] Run pre-ingestion manual validation script `uv run --project agent python scripts/validate_manuals.py` and confirm exit code `0`
+- [ ] T044 [P] Run full test suites `uv run --project agent pytest -v` and `uv run --project discord pytest -v` and fix any regressions caused by `MONGODB_AGENT_DB` / `MONGODB_DISCORD_DB` or `scope` / `guild_id` changes
+- [ ] T045 Verify clean initialization against `dmai_agent` and `dmai_discord` per `specs/001-corpus-rag-qdrant/quickstart.md` (0 `discord_*` collections in `dmai_agent`, 0 agent collections in `dmai_discord`, expected indexes present, negative anti-collision startup test fails with `ValueError`, legacy `dmai_characters` / `dmai-characters` untouched)
+
+---
+
 ## Dependencies & Execution Order
 
 ### Phase Dependencies
 
-- **Setup (Phase 1)**: No dependencies — can start immediately.
-- **Foundational (Phase 2)**: Depends on Setup completion (`T001`–`T004`) — BLOCKS all user stories.
-- **User Story 1 (Phase 3, P1)**: Depends on Foundational (`T005`–`T007`).
-- **User Story 2 (Phase 4, P1)**: Depends on Foundational (`T005`–`T007`) and integrates into US1 `chunkers.py` (`T013` depends on `T010`, `T012`).
-- **User Story 3 (Phase 5, P2)**: Depends on Foundational (`T005`–`T007`); uses `ChunkUnit`/`ChunkPayload` contracts from US1/US2.
-- **User Story 4 (Phase 6, P2)**: Depends on US1/US2 (`chunkers.py`, `metadata.py`) and US3 (`QdrantCorpusStore`, `EmbeddingProvider`).
-- **Polish (Phase 7)**: Depends on all user stories being complete.
+- **Setup (Phase 1)**: Complete (`T001`–`T004`).
+- **Foundational (Phase 2)**: Complete (`T005`–`T007`).
+- **User Story 1 (Phase 3, P1)**: Complete (`T008`–`T010`).
+- **User Story 2 (Phase 4, P1)**: Complete (`T011`–`T013`).
+- **User Story 3 (Phase 5, P2)**: Complete (`T014`–`T018`).
+- **User Story 4 (Phase 6, P2)**: Complete (`T019`–`T022`).
+- **Polish (Phase 7)**: Complete (`T023`–`T024`).
+- **Subsection Coalescing (Phase 8)**: `T025`–`T026` complete; `T027` pending (can run alongside or after Phase 9).
+- **User Story 5 (Phase 9, P1)**: Independent of `T027`; `.env.example`, `docker-compose.yml`, and tests (`T028`–`T033`) can start immediately in parallel.
+  - Agent domain chain: `T034` + `T035` → `T036`.
+  - Discord domain chain: `T037` + `T038` + `T039` + `T040` → `T041` → `T042`.
+- **Polish & Validation (Phase 10)**: Depends on Phase 9 (`T028`–`T042`) completion.
+
+### Parallel Opportunities (Phase 9)
+
+```bash
+# Config files & tests in parallel:
+T028: .env.example
+T029: docker-compose.yml
+T030: agent/tests/unit/test_mongodb_domain_config.py
+T031: discord/tests/unit/test_discord_domain_config.py
+T032: discord/tests/unit/test_history_store.py
+T033: discord/tests/unit/test_thread_store.py
+
+# Independent store updates in parallel (after config/tests):
+T035: agent persistence defaults (admin_store, csv_catalog_store, telemetry_store, document_registry)
+T038: discord/src/dmai_discord/config_store.py
+T039: discord/src/dmai_discord/thread_store.py
+```
+
+---
+
+## Implementation Strategy
+
+### Incremental Delivery for Remaining Work
+
+1. Execute **Phase 9 (US5)** to isolate MongoDB into `dmai_agent` and `dmai_discord` with strict anti-collision validation and `scope`/`guild_id` discrimination.
+2. Execute **Phase 8 (`T027`)** to verify coalesced chunks and re-ingest `docs/manual/` cleanly into Qdrant and `dmai_agent`.
+3. Execute **Phase 10 (`T043`–`T045`)** to run `validate_manuals.py`, full `pytest` suites in both `agent/` and `discord/`, and verify `quickstart.md` isolation checks.
+
+### MVP Scope
+
+- Core RAG/corpus pipeline (US1–US4) is already implemented and tested.
+- For the newly added **MongoDB Domain Separation (US5)**, the MVP is `T028`–`T042` verified by `T044`–`T045` (clean isolated initialization of `dmai_agent` and `dmai_discord` without touching the legacy database).

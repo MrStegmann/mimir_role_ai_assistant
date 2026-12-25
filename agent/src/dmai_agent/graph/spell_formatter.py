@@ -54,18 +54,19 @@ _ANALYTICAL_QUERY_RE = re.compile(
 
 
 _ESCUELA_DISPLAY_LABELS: dict[str, str] = {
-    "arcano": "Magia Arcana",
-    "magia_arcana": "Magia Arcana",
-    "vil": "Magia Vil",
-    "magia_vil": "Magia Vil",
-    "sombras": "Sombras",
-    "sombra": "Sombras",
-    "luz_sagrada": "Luz Sagrada",
-    "elune": "Elune",
-    "chi": "Chi",
-    "elemental": "Elemental",
-    "naturaleza": "Naturaleza",
-    "nigromancia": "Nigromancia",
+    "arcano": "arcano",
+    "magia_arcana": "arcano",
+    "vil": "vil",
+    "magia_vil": "vil",
+    "sombras": "sombra",
+    "sombra": "sombra",
+    "luz": "luz",
+    "luz_sagrada": "luz",
+    "elune": "elune",
+    "chi": "chi",
+    "elemental": "elemental",
+    "naturaleza": "naturaleza",
+    "nigromancia": "nigromancia",
 }
 
 

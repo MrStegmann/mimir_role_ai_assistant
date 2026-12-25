@@ -10,6 +10,13 @@
 
 **Input**: Features 1, 2, 3 y 4 descritas en `docs/EVALUACION_HERRAMIENTAS_LLM.md` (`search_rules_manual`, `list_manual_sources`, `math_eval`, `count_catalog_stats`) + actualización del corpus CSV en `docs/manual/` para normalización de headers y contenido y prevención de falsos positivos en búsquedas tabulares.
 
+## Clarifications
+
+### Session 2026-12-25
+
+- Q: When a player explicitly asks about an example heroic aptitude stored in the draft catalog (`heroics-examples.csv`), should the agent withhold those rows or return them clearly labeled as drafts? → A: Return 0 rows with a clear notice that `heroics-examples` is in `draft` status, unless draft records are explicitly requested (`include_draft=true`).
+- Q: When a caller or the model sends a legacy CSV column name (such as `Tipo de hechizo`, `Maná`, or `Ranuras de hechizo`) instead of the canonical header (`tipo_hechizo`, `coste_recurso`, `ranuras_hechizo`), should the tool map it automatically or reject it strictly? → A: Reject obsolete column names strictly with `invalid_column`, accepting only canonical headers (case- and accent-insensitive).
+
 ## Clarifications & Audit Reconciliation (2026-12-24 / 2026-12-25)
 
 - **Límites reales de `MathTool` (`tools/math_tool.py`)**: Además de `MAX_EXPRESSION_LENGTH=200` y `MAX_EXPONENT_ABS=100`, el código impone `MAX_DICE_COUNT=1000` y `MAX_DICE_SIDES=10000`. Se integra en `rules_rag` `generate_draft` mediante tool-calling nativo (`temperature=0.1`, `max_tool_rounds=3`) cuando `has_math_signal(query)` es `True`.
@@ -96,7 +103,7 @@ Como jugador, quiero que las búsquedas, filtros, ordenaciones y conteos sobre l
 ## Edge Cases
 
 - **Colisión numérica en filtros**: Filtrar `coste_recurso: "1"`, `turnos: "1"` o `enfriamiento: "1"` en `spells` o `skills` no debe devolver filas con `10`, `11` o `12`.
-- **Nombres de columna heredados en peticiones antiguas o generadas por el modelo**: Si se recibe un alias conocido (p. ej. `Escuela`, `Tipo de hechizo`, `Maná`, `Ranuras de hechizo`), se mapea únicamente cuando existe una equivalencia canónica inequívoca en el catálogo objetivo; de lo contrario se rechaza con `invalid_column` (en conteos) o se descarta registrando el rechazo (en búsquedas).
+- **Nombres de columna heredados en peticiones antiguas o generadas por el modelo**: Solo se aceptan las cabeceras canónicas reales del catálogo objetivo (insensible a mayúsculas y tildes, p. ej. `Escuela` resuelve a `escuela`); los nombres heredados que ya no existen en el CSV (p. ej. `Tipo de hechizo`, `Maná`, `Ranuras de hechizo`) se rechazan de forma estricta con `invalid_column`.
 - **Diferencia entre `spells` y `magic_runes`**: `recurso_tipo` en `spells` usa `mana`/`espiritu` (en minúsculas sin tilde), mientras que `recurso` en `magic_runes` usa `Maná`/`Espíritu`/`Cordura`; las búsquedas deben normalizar tildes y mayúsculas sin confundir columnas entre ambos catálogos.
 - **Valores vacíos o `no_especificado` en `rasgos`**: `rasgos_positivos.csv` contiene filas con `niveles_max` vacío y `tipo_escala: "no_especificado"`; los conteos deben agruparlos explícitamente sin perder registros.
 - **Búsqueda literal inexistente**: Ante una búsqueda o filtro que no tenga coincidencia literal exacta, la herramienta nunca debe devolver filas arbitrarias de relleno.
@@ -110,11 +117,11 @@ Como jugador, quiero que las búsquedas, filtros, ordenaciones y conteos sobre l
 - **FR-004**: `MongoCsvTool` DEBE proveer `list_csv_collections`, `query_csv_collection` (límite `1..50`, sin fallback top-N arbitrario ante búsqueda literal vacía) y `count_catalog_stats` con validación estricta de columnas.
 - **FR-005**: `MongoCsvTool` DEBE validar escuelas mágicas contra valores reales del catálogo objetivo en MongoDB (`spells` o `magic_runes`), devolviendo `unregistered_magic_type` cuando no existan y permitiendo las 4 escuelas elementales en `magic_runes`.
 - **FR-006**: Las herramientas DEBEN operar sobre el corpus y catálogos vigentes declarados en `_manifest.csv_meta.yaml` sin exponer rutas internas ni credenciales.
-- **FR-007**: Los esquemas de opciones, descripciones, resúmenes de catálogo e instrucciones internas de las herramientas tabulares DEBEN reflejar exclusivamente las cabeceras y enumeraciones canónicas actuales (`escuela`, `tipo_hechizo`, `coste_recurso`, `recurso_tipo`, `ranuras_hechizo`, `utilidad`, `es_sanacion`, `ataque_oportunidad`, `canalizable`, `atributo`, `talento`, `tipo`, `recurso`, `polaridad`, `tipo_escala`, `niveles_max`, `personaje`, `accion_tipo`, `enfriamiento_unidad`), eliminando referencias obsoletas (`Escuela`, `Tipo`, `Tipo de hechizo`, `Maná`).
+- **FR-007**: Los esquemas de opciones, descripciones, resúmenes de catálogo e instrucciones internas de las herramientas tabulares DEBEN reflejar y aceptar exclusivamente las cabeceras y enumeraciones canónicas actuales (`escuela`, `tipo_hechizo`, `coste_recurso`, `recurso_tipo`, `ranuras_hechizo`, `utilidad`, `es_sanacion`, `ataque_oportunidad`, `canalizable`, `atributo`, `talento`, `tipo`, `recurso`, `polaridad`, `tipo_escala`, `niveles_max`, `personaje`, `accion_tipo`, `enfriamiento_unidad`, con coincidencia insensible a mayúsculas y tildes), rechazando estrictamente nombres de columna obsoletos (`Tipo de hechizo`, `Maná`, `Ranuras de hechizo`) con `invalid_column`.
 - **FR-008**: La resolución de alias de escuelas y columnas DEBE converger a los valores canónicos reales del corpus (`luz_sagrada`, `sombras`, `arcano`, `vil`, `chi`, `elemental`, `elune`, `naturaleza`, `nigromancia`, y en runas además `agua`, `aire`, `fuego`, `tierra`), evitando discrepancias entre alias internos y datos almacenados.
 - **FR-009**: Las búsquedas y conteos filtrados por columnas categóricas, booleanas y numéricas DEBEN aplicar coincidencia exacta insensible a mayúsculas y tildes (sin subcadenas parciales), evitando falsos positivos entre valores cortos, etiquetas similares o números de distinto orden de magnitud.
 - **FR-010**: Las búsquedas sobre columnas multivalor delimitadas (`etiquetas` con `|`, `incompatible_ids` e `iconos_trp3` con `;`) DEBEN evaluarse por token completo para evitar coincidencias accidentales dentro de otros identificadores o etiquetas.
-- **FR-011**: El catálogo en estado `draft` (`heroics-examples.csv`) DEBE mantenerse excluido de consultas y estadísticas activas por defecto, informando explícitamente su condición de borrador cuando el usuario lo consulte directamente.
+- **FR-011**: El catálogo en estado `draft` (`heroics-examples.csv`) DEBE mantenerse excluido de consultas y estadísticas activas por defecto (`0` filas devueltas salvo que se solicite explícitamente incluir borradores), informando claramente que el catálogo está en estado `draft` cuando el usuario lo consulte directamente.
 - **FR-012**: La ordenación por defecto de poder/coste en `spells` y catálogos equivalentes DEBE priorizar únicamente columnas canónicas existentes (`tipo_hechizo`, `coste_recurso`, `ranuras_hechizo`), respetando el orden numérico y por rango (`truco < rapido < basico < potente < cataclismo`).
 
 ## Key Entities

@@ -30,6 +30,7 @@ UNIFIED_SPELLS_COLLECTION = "spells"
 UNIFIED_RASGOS_COLLECTION = "rasgos"
 UNIFIED_RASGOS_DOC_IDS = frozenset({"rasgos_positivos", "rasgos_negativos"})
 DUPLICATE_SPELL_DOC_IDS = frozenset({"grimorio_de_hechizos_de_elune"})
+SUPERSEDED_RUNE_DOC_IDS = frozenset({"magic_runes"})
 EXCLUDED_CSV_DIRS = frozenset({"archive"})
 NON_ACTIVE_STATUSES = frozenset({"draft", "superseded", "quarantined"})
 
@@ -337,7 +338,7 @@ class CsvCatalogStore:
                 (UNIFIED_SPELLS_COLLECTION, "escuela"),
                 (UNIFIED_RASGOS_COLLECTION, "polaridad"),
                 ("skills", "atributo"),
-                ("magic_runes", "escuela"),
+                ("runes", "escuela"),
                 ("heroics_examples", "personaje"),
             ):
                 target_col = self._db[cname]
@@ -495,6 +496,17 @@ class CsvCatalogStore:
                 for dup_id in DUPLICATE_SPELL_DOC_IDS:
                     await col.delete_many({"_doc_id": dup_id})
                     await self.metadata_col.delete_one({"doc_id": dup_id})
+            if doc_id == "runes":
+                for old_id in SUPERSEDED_RUNE_DOC_IDS:
+                    old_col = self._db[old_id]
+                    if hasattr(old_col, "drop"):
+                        try:
+                            await old_col.drop()
+                        except Exception:
+                            await old_col.delete_many({})
+                    else:
+                        await old_col.delete_many({"_doc_id": old_id})
+                    await self.metadata_col.delete_one({"doc_id": old_id})
             if rows:
                 if hasattr(col, "insert_many"):
                     await col.insert_many(rows)

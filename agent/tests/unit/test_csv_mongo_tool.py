@@ -338,24 +338,25 @@ async def test_ingest_csv_directory_imports_real_manual_csvs(
         registry=registry,
     )
     expected_csv_count = len(list(manual_dir.glob("*.csv")))
-    # grimorio_de_hechizos_de_elune.csv is excluded inside archive/
+    # 14 individual spell/skill CSVs and historical files are archived in archive/
     assert len(records) == expected_csv_count
-    assert expected_csv_count == 20
+    assert expected_csv_count == 6
     assert all(r.file_type == "csv" and r.status == "indexed" and r.chunk_count > 0 for r in records)
 
     collections = await csv_store.list_collections()
     names = {c["collection_name"] for c in collections}
     assert "spells" in names
+    assert "skills" in names
     assert "arcane_spells" not in names
     assert "shadow_spells" not in names
     assert "rasgos" in names
     assert "rasgos_positivos" not in names
     assert "rasgos_negativos" not in names
-    assert "cat_logo_de_habilidades_de_fuerza" in names
+    assert "cat_logo_de_habilidades_de_fuerza" not in names
 
-    # Verify Elune spells are indexed in 'spells' (currently 2 entries across the 20 manual CSVs)
+    # Verify Elune spell is indexed exactly once in unified 'spells'
     _, elune_rows = await csv_store.query_collection("spells", search_text="Fuego Estelar Menor")
-    assert len(elune_rows) == 2
+    assert len(elune_rows) == 1
 
     # Verify draft isolation (AC-08): heroics_examples is draft in _manifest.csv_meta.yaml
     _, hero_active = await csv_store.query_collection("heroics_examples")

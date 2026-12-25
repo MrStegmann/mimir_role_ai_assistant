@@ -215,6 +215,13 @@ def _split_semicolon_list(raw_value: Any) -> list[str]:
     return [item.strip() for item in text.split(";") if item.strip()]
 
 
+def _split_pipe_list(raw_value: Any) -> list[str]:
+    text = str(raw_value or "").strip()
+    if not text:
+        return []
+    return [item.strip() for item in text.split("|") if item.strip()]
+
+
 def derive_csv_collection_name(
     filename: str,
     sample_row: Mapping[str, Any] | None = None,
@@ -329,6 +336,9 @@ class CsvCatalogStore:
             for cname, key_field in (
                 (UNIFIED_SPELLS_COLLECTION, "escuela"),
                 (UNIFIED_RASGOS_COLLECTION, "polaridad"),
+                ("skills", "atributo"),
+                ("magic_runes", "escuela"),
+                ("heroics_examples", "personaje"),
             ):
                 target_col = self._db[cname]
                 if hasattr(target_col, "create_index"):
@@ -400,13 +410,13 @@ class CsvCatalogStore:
 
         if collection_name == UNIFIED_SPELLS_COLLECTION:
             categoria = infer_categoria(doc_id, row=sample_row)
-            if categoria == "general":
+            escuela_col = next((c for c in columns if c.lower() == "escuela"), None)
+            if categoria == "general" and escuela_col is None:
                 logger.warning(
                     f"CSV de hechizos '{filename}' cayó en categoría 'general'; revisa su clasificación o añade columna 'Escuela'.",
                     doc_id=doc_id,
                 )
             escuela_label = CATEGORIA_ESCUELA_LABELS.get(categoria, categoria)
-            escuela_col = next((c for c in columns if c.lower() == "escuela"), None)
             if escuela_col is None:
                 escuela_col = "Escuela"
                 columns = [*columns, escuela_col]
@@ -422,6 +432,8 @@ class CsvCatalogStore:
         for row in rows:
             if "utilidad" in row:
                 row["utilidad_tags"] = _canonicalize_utilidad_tags(row.get("utilidad"))
+            if "etiquetas" in row:
+                row["etiquetas_list"] = _split_pipe_list(row.get("etiquetas"))
             if "incompatible_ids" in row:
                 row["incompatible_ids_list"] = _split_semicolon_list(row.get("incompatible_ids"))
             if "iconos_trp3" in row:

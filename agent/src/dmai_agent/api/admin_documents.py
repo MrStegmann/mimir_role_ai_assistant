@@ -17,6 +17,7 @@ from dmai_agent.api.schemas import (
     DocumentSummary,
     DocumentUpdateRequest,
 )
+from dmai_agent.persistence.csv_catalog_store import load_csv_manifest
 from dmai_agent.rag.chunkers import (
     chunk_markdown_file,
     chunk_text_file,
@@ -122,7 +123,11 @@ async def _sync_csv_document(
         corpus_sync.store.delete_by_doc_id(doc_id)
     except Exception:
         pass
-    meta = await csv_store.import_csv_file(file_path)
+    manifest_by_file, _ = load_csv_manifest(file_path.parent)
+    meta = await csv_store.import_csv_file(
+        file_path,
+        manifest_entry=manifest_by_file.get(filename),
+    )
     record = DocumentRecord(
         doc_id=doc_id,
         filename=filename,
